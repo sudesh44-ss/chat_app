@@ -26,6 +26,7 @@ data class ContactProfileUiState(
     val avatarUrl: String? = null,
     val deviceContactPhotoUri: String? = null,
     val isOnline: Boolean = false,
+    val isTyping: Boolean = false,
     val lastSeenText: String = "Offline",
     val mediaItems: List<TransferEntity> = emptyList(),
     val pinnedCount: Int = 0,

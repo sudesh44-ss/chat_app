@@ -523,7 +523,7 @@ private fun EmptySectionCard(message: String) {
 private fun GroupAnnouncementsSection() {
     val announcements = remember {
         com.nexa.app.core.group.GroupStatusManager.getInstance().getAllActiveAnnouncements(
-            setOf("GRP-CORE", "GRP-FAMILY")
+            setOf("demo_group_nexa_core", "demo_group_college_friends", "GRP-CORE", "GRP-FAMILY")
         )
     }
 

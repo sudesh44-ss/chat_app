@@ -216,6 +216,8 @@ fun ContactProfileScreen(
                     avatarUrl = uiState.avatarUrl,
                     deviceContactPhotoUri = uiState.deviceContactPhotoUri,
                     isOnline = uiState.isOnline,
+                    isTyping = uiState.isTyping,
+                    statusText = uiState.lastSeenText,
                     onBack = onBack,
                     onEditDetails = { viewModel.setEditNicknameDialogVisible(true) },
                     onAvatarClick = {

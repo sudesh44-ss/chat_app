@@ -12,10 +12,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.nexa.app.R
 import com.nexa.app.core.theme.NexaGlassTokens
@@ -71,6 +74,10 @@ fun SettingsScreen(
         else -> com.nexa.app.core.theme.NexaDarkCharcoalBackground
     }
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val missedCallsCount by (remember(context) {
+        (context.applicationContext as? com.nexa.app.NexaApplication)?.database?.callDao()?.getUnseenMissedCallsCount()
+    } ?: remember { kotlinx.coroutines.flow.flowOf(0) }).collectAsState(initial = 0)
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -271,6 +278,7 @@ fun SettingsScreen(
                 NexaFloatingBottomNavigation(
                     currentDestination = BottomNavDestination.SETTINGS,
                     showPlusButton = false,
+                    missedCallsCount = missedCallsCount,
                     onNavigateHome = onNavigateHome,
                     onNavigateCalls = onNavigateCalls,
                     onNavigateProfile = onNavigateProfile

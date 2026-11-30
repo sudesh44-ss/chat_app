@@ -250,6 +250,7 @@ fun ChatScreen(
     var isVoiceRecording by remember { mutableStateOf(false) }
     var showSearchResultsSheet by remember { mutableStateOf(false) }
     var activeMediaComposerPayload by remember { mutableStateOf<MediaComposerPayload?>(null) }
+    var isBannerDismissed by remember { mutableStateOf(false) }
 
     // Client-side message reactions state map: packetId -> List<String>
     val messageReactions = remember { mutableStateMapOf<String, MutableList<String>>() }
@@ -900,6 +901,8 @@ fun ChatScreen(
             deviceContactPhotoUri = uiState.deviceContactPhotoUri,
             isGroup = isGrp,
             isFromChatHeader = true,
+            isPeerOnline = uiState.peerPresenceUiState.isGreenDotVisible,
+            isPeerTyping = uiState.peerPresenceUiState.isTyping,
             onDismiss = { showQuickProfilePopover = false },
             onPhotoClick = {
                 showQuickProfilePopover = false
@@ -1170,7 +1173,11 @@ fun ChatScreen(
                                 viewModel.onEvent(ChatUiEvent.SetProfileDialogVisible(true))
                             }
                         },
+                        onRouteClick = {
+                            isBannerDismissed = false
+                        },
                         onRouteModeSelected = { mode ->
+                            isBannerDismissed = false
                             viewModel.onEvent(ChatUiEvent.SetRouteMode(mode))
                             coroutineScope.launch {
                                 snackbarHostState.showSnackbar(
@@ -1235,29 +1242,47 @@ fun ChatScreen(
                     }
                 }
 
-                Surface(
-                    color = (if (isDark) Color(0x33FFFFFF) else Color(0x10000000)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                // In AUTO mode, show banner for 6 seconds on initial load or route transition, then smoothly auto-fade
+                LaunchedEffect(uiState.selectedRouteMode, uiState.selectedTransport) {
+                    isBannerDismissed = false
+                    if (uiState.selectedRouteMode == TransportRouteMode.AUTO) {
+                        kotlinx.coroutines.delay(6000)
+                        isBannerDismissed = true
+                    }
+                }
+
+                val showBanner = uiState.selectedRouteMode != TransportRouteMode.AUTO || !isBannerDismissed
+
+                AnimatedVisibility(
+                    visible = showBanner,
+                    enter = fadeIn(tween(300)) + expandVertically(),
+                    exit = fadeOut(tween(300)) + shrinkVertically(),
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        color = if (isDark) Color(0x33171B21) else Color(0x10000000),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, if (isDark) Color(0x2234D399) else Color(0x15000000)),
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp, vertical = 2.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = if (isDark) Color.White else Color.Black,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = bannerText,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = if (isDark) Color(0xFFDDDDDD) else Color(0xFF444444)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = if (isDark) Color(0xFF34D399) else Color(0xFF0F9D58),
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = bannerText,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = if (isDark) Color(0xFFDDDDDD) else Color(0xFF444444)
+                            )
+                        }
                     }
                 }
 
@@ -1645,6 +1670,35 @@ fun ChatScreen(
                             }
                         }
                     }
+                } else if (uiState.isSendLockedForNonAdmin) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF171B21))
+                            .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(16.dp))
+                            .padding(vertical = 14.dp, horizontal = 16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Only admins can send messages to this group",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            )
+                        }
+                    }
                 } else {
                     NexaMessageComposer(
                         text = uiState.inputText,
@@ -1994,8 +2048,14 @@ fun ChatScreen(
                                 selectedMessageForMenu = null
                                 when (action) {
                                     ContextMenuAction.REPLY -> {
-                                        replyingMessage = selectedMsg
-                                        viewModel.onEvent(ChatUiEvent.SetReplyingMessage(selectedMsg))
+                                        if (uiState.isReplyLockedForNonAdmin) {
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar("Only group admins can reply to messages in this group.")
+                                            }
+                                        } else {
+                                            replyingMessage = selectedMsg
+                                            viewModel.onEvent(ChatUiEvent.SetReplyingMessage(selectedMsg))
+                                        }
                                     }
                                     ContextMenuAction.COPY -> {
                                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -2212,8 +2272,20 @@ fun ChatScreen(
 
         // Centered Text Message Info Modal Dialog
         showMessageInfoDialog?.let { msg: Message ->
+            val receipts = remember(msg.packetId, uiState.conversationId) {
+                if (uiState.isGroup) {
+                    listOf(
+                        com.nexa.app.presentation.chat.components.GroupReceiptItem("NX-DEMO-RAHUL", "Rahul Sharma", deliveredAt = msg.timestamp + 8000L, readAt = msg.timestamp + 45000L),
+                        com.nexa.app.presentation.chat.components.GroupReceiptItem("NX-DEMO-AMIT", "Amit Verma", deliveredAt = msg.timestamp + 12000L, readAt = null),
+                        com.nexa.app.presentation.chat.components.GroupReceiptItem("NX-DEMO-NEHA", "Neha Gupta", deliveredAt = msg.timestamp + 14000L, readAt = msg.timestamp + 60000L),
+                        com.nexa.app.presentation.chat.components.GroupReceiptItem("NX-DEMO-PRIYA", "Priya Patel", deliveredAt = null, readAt = null)
+                    )
+                } else null
+            }
+
             TextMessageInfoDialog(
                 message = msg,
+                groupReceipts = receipts,
                 onDismiss = { showMessageInfoDialog = null }
             )
         }

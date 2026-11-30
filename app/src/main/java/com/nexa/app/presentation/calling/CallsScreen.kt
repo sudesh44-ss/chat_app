@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -36,6 +37,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -66,8 +69,12 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import com.nexa.app.NexaApplication
 import com.nexa.app.R
+import com.nexa.app.core.presence.DefaultPresenceRepository
+import com.nexa.app.core.presence.PeerPresenceUiState
+import com.nexa.app.core.presence.PresencePolicyEvaluator
 import com.nexa.app.data.local.entity.CallDirection
 import com.nexa.app.data.local.entity.CallHistoryStatus
+import com.nexa.app.data.local.entity.ContactEntity
 import com.nexa.app.presentation.common.avatar.NexaAvatar
 import com.nexa.app.presentation.common.avatar.PresenceAvatarBadge
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
@@ -94,13 +101,16 @@ fun CallsScreen(
     val calls by viewModel.filteredCalls.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
     val missedCount by viewModel.unreadMissedCallsCount.collectAsState()
+    val contactsList by viewModel.allContacts.collectAsState()
     val activeProfile by (viewModel.authRepository?.getActiveProfile() ?: kotlinx.coroutines.flow.flowOf(null)).collectAsState(initial = null)
 
     var showClearConfirmation by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var showNewCallDialog by remember { mutableStateOf(false) }
 
     // Quick avatar preview popover
     var popoverCallItem by remember { mutableStateOf<CallUiItem?>(null) }
+    val presenceMap by com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().observeAllPresence().collectAsState()
 
     // Long-press context menu item
     var contextMenuCallItem by remember { mutableStateOf<CallUiItem?>(null) }
@@ -165,7 +175,9 @@ fun CallsScreen(
                 missedCallsCount = 0,
                 userProfilePhotoUri = activeProfile?.avatarUrl,
                 userDisplayName = activeProfile?.fullName ?: "",
-                showPlusButton = false,
+                showPlusButton = true,
+                isPlusMenuOpen = showNewCallDialog,
+                onTogglePlusMenu = { showNewCallDialog = !showNewCallDialog },
                 onNavigateHome = onNavigateHome,
                 onNavigateCalls = { /* already on calls */ },
                 onNavigateProfile = onNavigateProfile
@@ -367,8 +379,14 @@ fun CallsScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     items(calls, key = { it.callId }) { call ->
+                        val peerPresence = presenceMap[call.peerNxId]
+                        val isPeerOnline = peerPresence?.let { it.isOnline && it.showOnlineStatus } ?: false
+                        val isPeerTyping = peerPresence?.isTyping ?: false
+
                         CallRowItem(
                             call = call,
+                            isPeerOnline = isPeerOnline,
+                            isPeerTyping = isPeerTyping,
                             onAvatarClick = { popoverCallItem = call },
                             onRowClick = { initiateCall(call.peerNxId, call.isVideo) },
                             onRowLongClick = {
@@ -430,13 +448,32 @@ fun CallsScreen(
 
     // --- QUICK CONTACT AVATAR POPOVER ---
     popoverCallItem?.let { item ->
+        val popoverPeerPresence = presenceMap[item.peerNxId]
+        val popoverPresenceUi = remember(popoverPeerPresence, item) {
+            if (popoverPeerPresence != null) {
+                com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                    actualOnline = popoverPeerPresence.isOnline,
+                    isTyping = popoverPeerPresence.isTyping,
+                    showOnlineStatus = popoverPeerPresence.showOnlineStatus,
+                    onlinePrivacyMode = popoverPeerPresence.onlinePrivacyMode,
+                    viewerNxId = "",
+                    isViewerInContacts = true,
+                    selectedAllowedNxIds = popoverPeerPresence.allowedViewerNxIds,
+                    offlineMode = popoverPeerPresence.offlineMode,
+                    peerDisplayName = item.displayName
+                )
+            } else {
+                com.nexa.app.core.presence.PeerPresenceUiState.OFFLINE
+            }
+        }
+
         QuickContactAvatarPopover(
             contactName = item.displayName,
             avatarUrl = item.avatarUrl,
             deviceContactPhotoUri = item.deviceContactPhotoUri,
             isGroup = false,
-            isPeerOnline = false,
-            isPeerTyping = false,
+            isPeerOnline = popoverPresenceUi.isGreenDotVisible,
+            isPeerTyping = popoverPresenceUi.isTyping,
             onDismiss = { popoverCallItem = null },
             onPhotoClick = { popoverCallItem = null },
             onOpenChat = {
@@ -526,12 +563,27 @@ fun CallsScreen(
             }
         }
     }
+
+    // --- NEW CALL DIALOG ---
+    if (showNewCallDialog) {
+        NewCallDialog(
+            contacts = contactsList,
+            presenceMap = presenceMap,
+            onDismiss = { showNewCallDialog = false },
+            onStartCall = { targetNxId, isVideo ->
+                showNewCallDialog = false
+                initiateCall(targetNxId, isVideo)
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CallRowItem(
     call: CallUiItem,
+    isPeerOnline: Boolean,
+    isPeerTyping: Boolean,
     onAvatarClick: () -> Unit,
     onRowClick: () -> Unit,
     onRowLongClick: () -> Unit,
@@ -549,7 +601,7 @@ private fun CallRowItem(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Peer Avatar with tap to open QuickContactAvatarPopover
+        // Peer Avatar with tap to open QuickContactAvatarPopover + Live Presence Indicator
         Box(
             modifier = Modifier
                 .size(46.dp)
@@ -560,6 +612,14 @@ private fun CallRowItem(
                 deviceContactPhotoUri = call.deviceContactPhotoUri,
                 displayName = call.displayName,
                 size = 46.dp
+            )
+            PresenceAvatarBadge(
+                isGreenDotVisible = isPeerOnline,
+                isTyping = isPeerTyping,
+                size = 12.dp,
+                cutoutBorderWidth = 2.dp,
+                cutoutColor = Color(0xFF16191E),
+                modifier = Modifier.align(Alignment.BottomEnd)
             )
         }
 
@@ -696,5 +756,259 @@ private fun ContextMenuItem(
             ),
             color = textColor
         )
+    }
+}
+
+@Composable
+private fun NewCallDialog(
+    contacts: List<ContactEntity>,
+    presenceMap: Map<String, com.nexa.app.core.presence.PeerPresenceRecord>,
+    onDismiss: () -> Unit,
+    onStartCall: (peerNxId: String, isVideo: Boolean) -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredContacts = remember(contacts, searchQuery) {
+        if (searchQuery.isBlank()) contacts
+        else contacts.filter {
+            it.effectiveDisplayName.contains(searchQuery, ignoreCase = true) ||
+                it.displayName.contains(searchQuery, ignoreCase = true) ||
+                it.nxId.contains(searchQuery, ignoreCase = true) ||
+                (it.phoneNumber?.contains(searchQuery, ignoreCase = true) == true)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        NexaGlassSurface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .clip(RoundedCornerShape(24.dp)),
+            shape = RoundedCornerShape(24.dp),
+            surfaceColor = Color(0xFF16191E),
+            borderColor = Color.White.copy(alpha = 0.12f),
+            elevation = 16.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "New 1-to-1 Call",
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "🔒 End-to-End Encrypted",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_close),
+                            contentDescription = "Close",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Search or Direct NX-ID input
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(
+                            text = "Search contact or enter NX-ID...",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                        )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.12f),
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // If user typed an NX-ID directly that isn't in contacts
+                if (searchQuery.isNotBlank() && filteredContacts.none { it.nxId.equals(searchQuery.trim(), ignoreCase = true) }) {
+                    val directNxId = searchQuery.trim()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Direct: $directNxId",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "1-to-1 WebRTC Direct Call",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            IconButton(
+                                onClick = { onStartCall(directNxId, false) },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF20242B))
+                            ) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_nexa_phone_call),
+                                    contentDescription = "Voice Call",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onStartCall(directNxId, true) },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF20242B))
+                            ) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_nexa_video),
+                                    contentDescription = "Video Call",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                // Contact list
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (filteredContacts.isEmpty() && searchQuery.isBlank()) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "No contacts found",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    } else {
+                        items(filteredContacts, key = { it.nxId }) { contact ->
+                            val peerPresence = presenceMap[contact.nxId]
+                            val isOnline = peerPresence?.let { it.isOnline && it.showOnlineStatus } ?: false
+                            val isTyping = peerPresence?.isTyping ?: false
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onStartCall(contact.nxId, false) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(modifier = Modifier.size(40.dp)) {
+                                    NexaAvatar(
+                                        nexaAvatarUrl = contact.effectiveAvatarUrl,
+                                        deviceContactPhotoUri = contact.deviceContactPhotoUri,
+                                        displayName = contact.effectiveDisplayName,
+                                        size = 40.dp
+                                    )
+                                    PresenceAvatarBadge(
+                                        isGreenDotVisible = isOnline,
+                                        isTyping = isTyping,
+                                        size = 10.dp,
+                                        cutoutBorderWidth = 1.5.dp,
+                                        cutoutColor = Color(0xFF16191E),
+                                        modifier = Modifier.align(Alignment.BottomEnd)
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = contact.effectiveDisplayName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (isOnline) "Online" else "Offline",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                        color = if (isOnline) Color(0xFF34D399) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { onStartCall(contact.nxId, false) },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_nexa_phone_call),
+                                        contentDescription = "Voice Call",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { onStartCall(contact.nxId, true) },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_nexa_video),
+                                        contentDescription = "Video Call",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

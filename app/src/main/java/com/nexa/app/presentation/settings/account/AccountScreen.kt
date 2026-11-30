@@ -211,13 +211,14 @@ fun AccountScreen(
         bottomBar = {
             NexaFloatingBottomNavigation(
                 currentDestination = BottomNavDestination.PROFILE,
-                showPlusButton = false,
+                showPlusButton = true,
                 missedCallsCount = missedCallsCount,
                 userProfilePhotoUri = avatarUrl,
                 userDisplayName = displayName,
                 onNavigateHome = onNavigateHome,
                 onNavigateCalls = onNavigateCalls,
-                onNavigateProfile = onNavigateProfile
+                onNavigateProfile = onNavigateProfile,
+                onTogglePlusMenu = onNavigateHome
             )
         },
         topBar = {

@@ -85,6 +85,7 @@ import com.nexa.app.presentation.status.components.CreateStatusBottomSheet
 import com.nexa.app.presentation.status.components.CreateStatusDialog
 import com.nexa.app.presentation.status.components.NexaSequentialStoryViewer
 import com.nexa.app.presentation.status.components.StatusViewersSheet
+import com.nexa.app.presentation.group.components.CreateGroupDialog
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import com.nexa.app.NexaApplication
@@ -224,6 +225,7 @@ fun MainChatDashboardScreen(
 
     // New Conversation Dialog State
     var showNewChatDialog by remember { mutableStateOf(false) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
     var targetNxIdInput by remember { mutableStateOf("") }
     var targetNameInput by remember { mutableStateOf("") }
 
@@ -275,12 +277,34 @@ fun MainChatDashboardScreen(
 
     // Quick Contact Avatar Popover
     popoverChat?.let { chat ->
+        val popoverPeerPresence = presenceMap[chat.participantNxId]
+        val myNxId = activeProfile?.nxId ?: ""
+        val popoverPresenceUi = remember(popoverPeerPresence, chat.participantName, myNxId) {
+            if (popoverPeerPresence != null) {
+                com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                    actualOnline = popoverPeerPresence.isOnline,
+                    isTyping = popoverPeerPresence.isTyping,
+                    showOnlineStatus = popoverPeerPresence.showOnlineStatus,
+                    onlinePrivacyMode = popoverPeerPresence.onlinePrivacyMode,
+                    viewerNxId = myNxId,
+                    isViewerInContacts = true,
+                    selectedAllowedNxIds = popoverPeerPresence.allowedViewerNxIds,
+                    offlineMode = popoverPeerPresence.offlineMode,
+                    peerDisplayName = chat.participantName
+                )
+            } else {
+                com.nexa.app.core.presence.PeerPresenceUiState.OFFLINE
+            }
+        }
+
         QuickContactAvatarPopover(
             contactName = chat.participantName,
             avatarUrl = chat.avatarUrl,
             deviceContactPhotoUri = null,
             isGroup = chat.isGroup,
             isFromChatHeader = false,
+            isPeerOnline = popoverPresenceUi.isGreenDotVisible,
+            isPeerTyping = popoverPresenceUi.isTyping,
             onDismiss = { popoverChat = null },
             onPhotoClick = {
                 val target = popoverChat
@@ -606,9 +630,13 @@ fun MainChatDashboardScreen(
                             isGroupTab = currentTab == HomeDashboardTab.GROUPS,
                             hasSearch = searchQuery.isNotBlank(),
                             onStartNew = {
-                                targetNxIdInput = ""
-                                targetNameInput = ""
-                                showNewChatDialog = true
+                                if (currentTab == HomeDashboardTab.GROUPS) {
+                                    showCreateGroupDialog = true
+                                } else {
+                                    targetNxIdInput = ""
+                                    targetNameInput = ""
+                                    showNewChatDialog = true
+                                }
                             }
                         )
                     }
@@ -726,9 +754,7 @@ fun MainChatDashboardScreen(
                 },
                 onNavigateCreateGroup = {
                     isPlusMenuOpen = false
-                    targetNxIdInput = ""
-                    targetNameInput = ""
-                    showNewChatDialog = true
+                    showCreateGroupDialog = true
                 }
             )
         }
@@ -1255,6 +1281,87 @@ fun MainChatDashboardScreen(
             dismissButton = {
                 TextButton(onClick = { showNewChatDialog = false }) {
                     Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // New Encrypted Group Modal Dialog (Section 1 & 16)
+    if (showCreateGroupDialog) {
+        val app = context.applicationContext as NexaApplication
+        CreateGroupDialog(
+            contactDao = app.database.contactDao(),
+            onDismiss = { showCreateGroupDialog = false },
+            onCreateGroup = { groupName, groupAbout, memberNxIds ->
+                showCreateGroupDialog = false
+                coroutineScope.launch {
+                    try {
+                        val groupId = "grp_" + java.util.UUID.randomUUID().toString().take(10)
+                        val now = System.currentTimeMillis()
+                        val newChat = com.nexa.app.data.local.entity.ChatEntity(
+                            conversationId = groupId,
+                            participantNxId = groupId,
+                            participantName = groupName,
+                            lastMessageText = "Group created",
+                            lastMessageTimestamp = now,
+                            chatType = com.nexa.app.core.group.GroupConfig.CHAT_TYPE_GROUP,
+                            about = groupAbout.ifBlank { "NEXA Encrypted Group" },
+                            sendPermission = com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE,
+                            replyPermission = com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                        app.database.chatDao().upsertChat(newChat)
+
+                        val myProfile = app.database.userDao().getLocalProfile()
+                        val myNxId = myProfile?.nxId ?: "NX-DEV-USER"
+                        val myName = myProfile?.fullName ?: "Sudesh"
+
+                        // Add creator as Admin
+                        app.database.chatMemberDao().upsertMember(
+                            com.nexa.app.data.local.entity.ChatMemberEntity(
+                                chatId = groupId,
+                                userNxId = myNxId,
+                                role = com.nexa.app.core.group.GroupConfig.ROLE_ADMIN,
+                                joinedAt = now,
+                                membershipState = com.nexa.app.core.group.GroupConfig.STATE_ACTIVE
+                            )
+                        )
+
+                        // Add selected members as Member
+                        for (mNxId in memberNxIds) {
+                            if (mNxId != myNxId) {
+                                app.database.chatMemberDao().upsertMember(
+                                    com.nexa.app.data.local.entity.ChatMemberEntity(
+                                        chatId = groupId,
+                                        userNxId = mNxId,
+                                        role = com.nexa.app.core.group.GroupConfig.ROLE_MEMBER,
+                                        joinedAt = now,
+                                        membershipState = com.nexa.app.core.group.GroupConfig.STATE_ACTIVE
+                                    )
+                                )
+                            }
+                        }
+
+                        // Add initial creation message
+                        val introMsg = com.nexa.app.data.local.entity.MessageEntity(
+                            packetId = "msg_init_" + java.util.UUID.randomUUID().toString().take(8),
+                            conversationId = groupId,
+                            senderNxId = myNxId,
+                            recipientNxId = groupId,
+                            plainTextContent = "$myName created group \"$groupName\"",
+                            status = com.nexa.app.domain.model.MessageStatus.DELIVERED.name,
+                            timestamp = now,
+                            isOutgoing = true,
+                            transportType = com.nexa.app.domain.model.TransportType.INTERNET.name
+                        )
+                        app.database.messageDao().insertMessageIfNotExists(introMsg)
+
+                        onOpenChat(groupId, groupId, groupName)
+                    } catch (e: Exception) {
+                        Log.e("MainChatDashboard", "Failed to create group", e)
+                        snackbarHostState.showSnackbar("Failed to create group: ${e.message}")
+                    }
                 }
             }
         )

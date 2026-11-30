@@ -41,6 +41,8 @@ import com.nexa.app.core.theme.NexaWarningOrange
 import com.nexa.app.data.local.preferences.TransportRouteMode
 import com.nexa.app.domain.model.TransportType
 import com.nexa.app.presentation.common.avatar.NexaAvatar
+import com.nexa.app.presentation.common.avatar.NexaOnlineMintGreen
+import com.nexa.app.presentation.common.avatar.PresenceAvatarBadge
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 
 /**
@@ -90,13 +92,14 @@ fun NexaChatHeader(
     val subtitleColor = if (isDark) Color(0xFF9E9E9E) else Color(0xFF666666)
 
     val (statusColor, statusText) = when {
-        isPeerTyping -> Pair(MaterialTheme.colorScheme.primary, "typing...")
-        selectedRouteMode == TransportRouteMode.MESH || selectedTransport == TransportType.DTN_MESH ->
+        isGroup -> Pair(Color(0xFF34D399), "Group · Encrypted")
+        isPeerTyping -> Pair(NexaOnlineMintGreen, "typing...")
+        selectedRouteMode == TransportRouteMode.MESH ->
             Pair(NexaBadgeMonospace, "Nearby Mesh")
-        selectedRouteMode == TransportRouteMode.SMS || selectedTransport == TransportType.DATA_SMS ->
+        selectedRouteMode == TransportRouteMode.SMS ->
             Pair(NexaWarningOrange, "Encrypted SMS")
-        isPeerOnline || connectionState is ConnectionState.Connected ->
-            Pair(NexaVerifiedGreen, "Online")
+        isPeerOnline ->
+            Pair(NexaOnlineMintGreen, "Online")
         connectionState is ConnectionState.Connecting ->
             Pair(NexaWarningOrange, "Connecting...")
         else ->
@@ -151,16 +154,14 @@ fun NexaChatHeader(
                     size = 40.dp,
                     onPhotoClick = { onAvatarClick?.invoke() }
                 )
-                if (isPeerOnline && !isGroup) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(11.dp)
-                            .clip(CircleShape)
-                            .background(if (isDark) Color(0xFF121212) else Color.White)
-                            .padding(1.5.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF34D399))
+                if (!isGroup) {
+                    PresenceAvatarBadge(
+                        isGreenDotVisible = isPeerOnline,
+                        isTyping = isPeerTyping,
+                        size = 11.dp,
+                        cutoutBorderWidth = 1.5.dp,
+                        cutoutColor = if (isDark) Color(0xFF121212) else Color.White,
+                        modifier = Modifier.align(Alignment.BottomEnd)
                     )
                 }
             }

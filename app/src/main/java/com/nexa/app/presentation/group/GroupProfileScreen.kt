@@ -135,6 +135,8 @@ fun GroupProfileScreen(
     onDemoteAdmin: (String) -> Unit,
     onRemoveMember: (String) -> Unit,
     onLeaveGroup: () -> Unit,
+    onRegenerateInviteToken: () -> Unit = {},
+    onPostAnnouncement: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -155,6 +157,7 @@ fun GroupProfileScreen(
     var showShareHistorySheetForMember by remember { mutableStateOf<String?>(null) }
     var showLeaveGroupConfirm by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
+    var showGroupStatusDialog by remember { mutableStateOf(false) }
     var selectedMediaTab by remember { mutableIntStateOf(0) }
     var isMuted by remember { mutableStateOf(false) }
 
@@ -361,11 +364,7 @@ fun GroupProfileScreen(
                             icon = Icons.Default.Circle,
                             label = if (uiState.isCurrentUserAdmin) "Post Status" else "Status",
                             onClick = {
-                                if (uiState.isCurrentUserAdmin) {
-                                    Toast.makeText(context, "Group Status: Post update as Admin", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Viewing Group Status updates", Toast.LENGTH_SHORT).show()
-                                }
+                                showGroupStatusDialog = true
                             }
                         )
 
@@ -1135,21 +1134,154 @@ fun GroupProfileScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("Group Invite", uiState.inviteToken))
-                        Toast.makeText(context, "Invite link copied", Toast.LENGTH_SHORT).show()
-                        showInviteDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = accentMint)
-                ) {
-                    Text("Copy Link", color = Color.Black)
+                Column(horizontalAlignment = Alignment.End) {
+                    Button(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("Group Invite", uiState.inviteToken))
+                            Toast.makeText(context, "Invite link copied", Toast.LENGTH_SHORT).show()
+                            showInviteDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = accentMint)
+                    ) {
+                        Text("Copy Link", color = Color.Black)
+                    }
+                    if (uiState.isCurrentUserAdmin) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = {
+                                onRegenerateInviteToken()
+                                Toast.makeText(context, "Old link revoked. New invite generated.", Toast.LENGTH_SHORT).show()
+                            }
+                        ) {
+                            Text("Revoke & Regenerate Link", color = dangerColor, fontSize = 12.sp)
+                        }
+                    }
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showInviteDialog = false }) {
                     Text("Close")
+                }
+            }
+        )
+    }
+
+    // Dialog: Group Status Announcement (Section 9)
+    if (showGroupStatusDialog) {
+        var announcementText by remember { mutableStateOf("") }
+        val activeAnnouncements = remember(uiState.groupId) {
+            com.nexa.app.core.group.GroupStatusManager.getInstance().getActiveGroupAnnouncements(uiState.groupId)
+        }
+
+        AlertDialog(
+            onDismissRequest = { showGroupStatusDialog = false },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Circle,
+                        contentDescription = null,
+                        tint = accentMint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (uiState.isCurrentUserAdmin) "Group Status Announcement" else "Group Announcements")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (uiState.isCurrentUserAdmin) {
+                        Text(
+                            text = "Post a group announcement to all members. Automatically expires in 24 hours.",
+                            fontSize = 13.sp,
+                            color = subTextColor
+                        )
+                        OutlinedTextField(
+                            value = announcementText,
+                            onValueChange = { announcementText = it },
+                            label = { Text("Announcement message") },
+                            placeholder = { Text("e.g. Tomorrow meeting at 10 AM") },
+                            singleLine = false,
+                            maxLines = 3,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (activeAnnouncements.isNotEmpty()) {
+                        Text(
+                            text = "Active Announcements (${activeAnnouncements.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = textColor
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            activeAnnouncements.forEach { a ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0x22FFFFFF))
+                                        .padding(10.dp)
+                                ) {
+                                    Column {
+                                        Text(
+                                            text = a.text ?: "",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = textColor
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "Posted by ${a.senderName} · Expires in 24h",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = accentMint,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!uiState.isCurrentUserAdmin) {
+                        Text(
+                            text = "No active group announcements at this time.\nOnly admins can post announcements.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = subTextColor
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (uiState.isCurrentUserAdmin) {
+                    Button(
+                        onClick = {
+                            if (announcementText.isNotBlank()) {
+                                onPostAnnouncement(announcementText.trim())
+                                Toast.makeText(context, "Announcement posted (Expires in 24h)", Toast.LENGTH_SHORT).show()
+                                showGroupStatusDialog = false
+                            }
+                        },
+                        enabled = announcementText.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = accentMint),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Post Update", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Button(
+                        onClick = { showGroupStatusDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = accentMint),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("OK", color = Color.Black)
+                    }
+                }
+            },
+            dismissButton = {
+                if (uiState.isCurrentUserAdmin) {
+                    TextButton(onClick = { showGroupStatusDialog = false }) {
+                        Text("Cancel")
+                    }
                 }
             }
         )

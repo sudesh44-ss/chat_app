@@ -57,6 +57,9 @@ class CallsViewModel(
     private val callsFlow = callDao.getAllCalls()
     private val contactsFlow = contactRepository?.getAllContacts() ?: flowOf(emptyList())
 
+    val allContacts: StateFlow<List<com.nexa.app.data.local.entity.ContactEntity>> = contactsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val unreadMissedCallsCount: StateFlow<Int> = callDao.getUnseenMissedCallsCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 

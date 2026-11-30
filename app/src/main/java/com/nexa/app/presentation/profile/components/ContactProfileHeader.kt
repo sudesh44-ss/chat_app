@@ -45,6 +45,8 @@ import com.nexa.app.core.identity.PeerIdentityResolver
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.presentation.common.avatar.NexaAvatar
+import com.nexa.app.presentation.common.avatar.NexaOnlineMintGreen
+import com.nexa.app.presentation.common.avatar.PresenceAvatarBadge
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 
 /**
@@ -67,6 +69,8 @@ fun ContactProfileHeader(
     avatarUrl: String?,
     deviceContactPhotoUri: String?,
     isOnline: Boolean,
+    isTyping: Boolean = false,
+    statusText: String = "",
     onBack: () -> Unit,
     onEditDetails: () -> Unit,
     onAvatarClick: () -> Unit,
@@ -140,20 +144,17 @@ fun ContactProfileHeader(
                 )
             }
 
-            // Online Indicator Dot at Bottom-Right (strictly hidden when offline)
-            if (isOnline) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 8.dp)
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(statusDotBorder)
-                        .padding(2.5.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF34D399))
-                )
-            }
+            // Online Indicator Dot at Bottom-Right (strictly hidden when offline, pulsing when typing)
+            PresenceAvatarBadge(
+                isGreenDotVisible = isOnline,
+                isTyping = isTyping,
+                size = 22.dp,
+                cutoutBorderWidth = 2.5.dp,
+                cutoutColor = statusDotBorder,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = 8.dp)
+            )
 
             // Edit User Detail Button at Top-Right
             Box(
@@ -189,6 +190,47 @@ fun ContactProfileHeader(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+
+        // Status label directly below the name (Live Presence: typing... -> Online -> permitted offline status)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+        ) {
+            if (isOnline) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .background(NexaOnlineMintGreen, CircleShape)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isTyping) "typing..." else "Online",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp
+                    ),
+                    color = NexaOnlineMintGreen
+                )
+            } else if (isTyping) {
+                Text(
+                    text = "typing...",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp
+                    ),
+                    color = NexaOnlineMintGreen
+                )
+            } else {
+                Text(
+                    text = statusText.ifBlank { "Offline" },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 13.sp
+                    ),
+                    color = secondaryTextColor
+                )
+            }
+        }
 
         // Layer #2: Secondary Alias (when both Nickname & Device Contact Name exist)
         if (!resolvedIdentity.secondarySubLabel.isNullOrBlank()) {

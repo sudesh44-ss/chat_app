@@ -112,10 +112,31 @@ class ContactProfileViewModel(
                 } ?: (if (chat?.isPriorityBackup == true) ConversationBackupPolicy.PRIORITY else ConversationBackupPolicy.DEFAULT)
                 val parsedCategories = chat?.customBackupCategories?.let { ConversationCustomCategories.fromJson(it) }
 
+                val myNxId = myProfile?.nxId ?: ""
+                val isContact = contact != null
                 val peerPresence = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().getPeerPresence(participantNxId)
-                val canView = chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY
-                val isEffectiveOnline = if (isSelf) canView else (canView && peerPresence.isOnline)
-                val effectiveOfflineMode = if (isSelf) chatPrivacyPrefs.offlineStatusMode else peerPresence.offlineMode
+                val initialPresenceUi = if (isSelf) {
+                    val canView = chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY
+                    com.nexa.app.core.presence.PeerPresenceUiState(
+                        isOnline = canView,
+                        isTyping = false,
+                        statusText = if (canView) "Online" else chatPrivacyPrefs.offlineStatusMode.formatStatus(effectiveName),
+                        isGreenDotVisible = canView,
+                        isDotBlinking = false
+                    )
+                } else {
+                    com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                        actualOnline = peerPresence.isOnline,
+                        isTyping = peerPresence.isTyping,
+                        showOnlineStatus = peerPresence.showOnlineStatus,
+                        onlinePrivacyMode = peerPresence.onlinePrivacyMode,
+                        viewerNxId = myNxId,
+                        isViewerInContacts = isContact,
+                        selectedAllowedNxIds = peerPresence.allowedViewerNxIds,
+                        offlineMode = peerPresence.offlineMode,
+                        peerDisplayName = effectiveName
+                    )
+                }
 
                 _uiState.update { current ->
                     current.copy(
@@ -133,8 +154,9 @@ class ContactProfileViewModel(
                         aboutText = about,
                         avatarUrl = avatar,
                         deviceContactPhotoUri = photoUri,
-                        isOnline = isEffectiveOnline,
-                        lastSeenText = effectiveOfflineMode.formatStatus(effectiveName),
+                        isOnline = initialPresenceUi.isGreenDotVisible,
+                        isTyping = initialPresenceUi.isTyping,
+                        lastSeenText = initialPresenceUi.statusText,
                         isMuted = isMuted,
                         muteUntil = muteUntil,
                         wallpaper = wallpaper,
@@ -163,14 +185,27 @@ class ContactProfileViewModel(
     private fun observePeerPresence(nxId: String) {
         peerPresenceJob?.cancel()
         peerPresenceJob = viewModelScope.launch {
+            val myNxId = withContext(Dispatchers.IO) { userDao.getLocalProfile()?.nxId } ?: ""
+            val isContact = withContext(Dispatchers.IO) { contactRepository.getContact(nxId) != null }
             com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
                 .observePeerPresence(nxId)
                 .collect { record ->
+                    val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                        actualOnline = record.isOnline,
+                        isTyping = record.isTyping,
+                        showOnlineStatus = record.showOnlineStatus,
+                        onlinePrivacyMode = record.onlinePrivacyMode,
+                        viewerNxId = myNxId,
+                        isViewerInContacts = isContact,
+                        selectedAllowedNxIds = record.allowedViewerNxIds,
+                        offlineMode = record.offlineMode,
+                        peerDisplayName = _uiState.value.displayName
+                    )
                     _uiState.update { current ->
-                        val canView = chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY
                         current.copy(
-                            isOnline = canView && record.isOnline,
-                            lastSeenText = record.offlineMode.formatStatus(current.displayName)
+                            isOnline = presenceUi.isGreenDotVisible,
+                            isTyping = presenceUi.isTyping,
+                            lastSeenText = presenceUi.statusText
                         )
                     }
                 }

@@ -259,4 +259,43 @@ class GroupProfileViewModel(
             }
         }
     }
+
+    fun regenerateInviteToken() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val newToken = "nexa.me/join/grp_${java.util.UUID.randomUUID().toString().take(8)}"
+                val chat = chatDao.getChatById(groupId) ?: chatDao.getChatByParticipant(groupId)
+                if (chat != null) {
+                    chatDao.upsertChat(
+                        chat.copy(
+                            inviteToken = newToken,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+                _uiState.update { it.copy(inviteToken = newToken) }
+            }
+        }
+    }
+
+    fun postAnnouncement(text: String, mediaUri: String? = null) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val myProfile = userDao.getLocalProfile()
+                val myNxId = myProfile?.nxId ?: "NX-DEV-USER"
+                val myName = myProfile?.fullName ?: "Sudesh"
+                val myMember = chatMemberDao.getMember(groupId, myNxId)
+                val role = myMember?.role ?: GroupConfig.ROLE_MEMBER
+                com.nexa.app.core.group.GroupStatusManager.getInstance().postGroupStatus(
+                    groupId = groupId,
+                    groupName = _uiState.value.title,
+                    senderNxId = myNxId,
+                    senderName = myName,
+                    senderRole = role,
+                    text = text,
+                    mediaUri = mediaUri
+                )
+            }
+        }
+    }
 }

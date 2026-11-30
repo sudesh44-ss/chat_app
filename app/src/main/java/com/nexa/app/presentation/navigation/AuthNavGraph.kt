@@ -999,7 +999,11 @@ fun AuthNavGraph(
                     chatPrivacyPrefs = app.chatPrivacyPrefs,
                     contactRepository = app.contactRepository,
                     scheduledMessageManager = app.scheduledMessageManager,
-                    smsFallbackRepository = app.smsFallbackRepository
+                    smsFallbackRepository = app.smsFallbackRepository,
+                    chatDao = app.database.chatDao(),
+                    chatMemberDao = app.database.chatMemberDao(),
+                    userDao = app.database.userDao(),
+                    messageStatusDao = app.database.messageStatusDao()
                 )
             }
             val transferViewModel = remember(conversationId) { TransferViewModel(p2pTransferRepository) }
@@ -1558,6 +1562,12 @@ fun AuthNavGraph(
                 onLeaveGroup = {
                     groupViewModel.leaveGroup()
                     navController.popBackStack()
+                },
+                onRegenerateInviteToken = {
+                    groupViewModel.regenerateInviteToken()
+                },
+                onPostAnnouncement = { text ->
+                    groupViewModel.postAnnouncement(text)
                 }
             )
         }

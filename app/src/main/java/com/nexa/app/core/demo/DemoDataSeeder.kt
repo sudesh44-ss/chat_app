@@ -511,6 +511,15 @@ object DemoDataSeeder {
                         cmDao.upsertMember(m)
                     }
                 }
+                // Seed sample active Group Status Announcement (Section 9)
+                com.nexa.app.core.group.GroupStatusManager.getInstance().postGroupStatus(
+                    groupId = DEMO_GROUP_COLLEGE_ID,
+                    groupName = DEMO_GROUP_COLLEGE_NAME,
+                    senderNxId = DEMO_MEMBER_RAHUL_NX_ID,
+                    senderName = "Rahul Sharma",
+                    senderRole = com.nexa.app.core.group.GroupConfig.ROLE_ADMIN,
+                    text = "Tomorrow meeting at 10 AM near campus library"
+                )
                 Log.i(TAG, "Successfully seeded Demo Group 2: College Friends ($DEMO_GROUP_COLLEGE_ID)")
             }
         } catch (e: Exception) {

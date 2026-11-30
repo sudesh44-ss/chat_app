@@ -35,6 +35,7 @@ import com.nexa.app.domain.repository.ContactRepository
 import com.nexa.app.domain.repository.MediaProcessingRepository
 import com.nexa.app.domain.repository.VideoSendMode
 import com.nexa.app.presentation.chat.components.PinDuration
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class VideoCandidate(
@@ -124,7 +126,15 @@ data class ChatUiState(
     // Blocked contact state
     val isContactBlocked: Boolean = false,
     val showBlockContactDialog: Boolean = false,
-    val showUnblockContactDialog: Boolean = false
+    val showUnblockContactDialog: Boolean = false,
+    // Group permissions & role state
+    val isGroup: Boolean = false,
+    val isCurrentUserAdmin: Boolean = false,
+    val sendPermission: String = com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE,
+    val replyPermission: String = com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE,
+    val isSendLockedForNonAdmin: Boolean = false,
+    val isReplyLockedForNonAdmin: Boolean = false,
+    val groupMemberCount: Int = 0
 )
 
 sealed interface ChatUiEvent {
@@ -232,7 +242,11 @@ class ChatViewModel(
     private val chatPrivacyPrefs: ChatPrivacyPrefs? = null,
     private val contactRepository: ContactRepository? = null,
     private val scheduledMessageManager: ScheduledMessageManager? = null,
-    private val smsFallbackRepository: SmsFallbackRepository? = null
+    private val smsFallbackRepository: SmsFallbackRepository? = null,
+    private val chatDao: com.nexa.app.data.local.dao.ChatDao? = null,
+    private val chatMemberDao: com.nexa.app.data.local.dao.ChatMemberDao? = null,
+    private val userDao: com.nexa.app.data.local.dao.UserDao? = null,
+    private val messageStatusDao: com.nexa.app.data.local.dao.MessageStatusDao? = null
 ) : ViewModel() {
 
     companion object {
@@ -299,7 +313,7 @@ class ChatViewModel(
                             if (current.connectionState is ConnectionState.Connected) {
                                 TransportType.INTERNET
                             } else {
-                                TransportType.DTN_MESH
+                                current.selectedTransport
                             }
                         }
                         TransportRouteMode.INTERNET -> TransportType.INTERNET
@@ -429,7 +443,13 @@ class ChatViewModel(
                     }
                 }
             }
-            is ChatUiEvent.SetReplyingMessage -> _uiState.update { it.copy(replyingToMessage = event.message) }
+            is ChatUiEvent.SetReplyingMessage -> {
+                if (_uiState.value.isReplyLockedForNonAdmin && event.message != null) {
+                    _uiState.update { it.copy(errorMessage = "Only group admins can reply to messages in this group.") }
+                } else {
+                    _uiState.update { it.copy(replyingToMessage = event.message) }
+                }
+            }
             is ChatUiEvent.CancelReply -> _uiState.update { it.copy(replyingToMessage = null) }
             is ChatUiEvent.HighlightMessage -> highlightMessage(event.packetId)
 
@@ -639,6 +659,54 @@ class ChatViewModel(
 
         viewModelScope.launch {
             try {
+                val isGroup = event.conversationId.contains("group", ignoreCase = true) ||
+                              event.participantNxId.contains("group", ignoreCase = true)
+
+                if (chatDao != null) {
+                    val chat = chatDao.getChatById(event.conversationId)
+                        ?: chatDao.getChatByParticipant(event.participantNxId)
+                    val actualIsGroup = isGroup || chat?.chatType == "GROUP"
+                    if (actualIsGroup) {
+                        val sendPerm = chat?.sendPermission ?: com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE
+                        val replyPerm = chat?.replyPermission ?: com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE
+                        val myProfile = userDao?.getLocalProfile()
+                        val myNxId = myProfile?.nxId ?: "NX-DEV-USER"
+                        val myMember = chatMemberDao?.getMember(event.conversationId, myNxId)
+                        val isAdmin = myMember?.role == com.nexa.app.core.group.GroupConfig.ROLE_ADMIN
+                        val activeMembers = chatMemberDao?.getActiveMembers(event.conversationId).orEmpty()
+                        val memberCount = if (activeMembers.isNotEmpty()) activeMembers.size else 4
+
+                        val isSendLocked = (sendPerm == com.nexa.app.core.group.GroupConfig.PERMISSION_ADMINS_ONLY && !isAdmin)
+                        val isReplyLocked = (replyPerm == com.nexa.app.core.group.GroupConfig.PERMISSION_ADMINS_ONLY && !isAdmin)
+
+                        _uiState.update {
+                            it.copy(
+                                isGroup = true,
+                                isCurrentUserAdmin = isAdmin,
+                                sendPermission = sendPerm,
+                                replyPermission = replyPerm,
+                                isSendLockedForNonAdmin = isSendLocked,
+                                isReplyLockedForNonAdmin = isReplyLocked,
+                                groupMemberCount = memberCount
+                            )
+                        }
+                    }
+                } else if (isGroup) {
+                    _uiState.update {
+                        it.copy(
+                            isGroup = true,
+                            isCurrentUserAdmin = true,
+                            groupMemberCount = 4
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error checking group permissions for ${event.conversationId}", e)
+            }
+        }
+
+        viewModelScope.launch {
+            try {
                 val draft = chatRepository.getDraft(event.conversationId)
                 if (draft != null && draft.draftText.isNotBlank()) {
                     _uiState.update { it.copy(inputText = draft.draftText) }
@@ -734,11 +802,62 @@ class ChatViewModel(
             chatRepository.getTypingEvents().collect { (convId, isTyping) ->
                 if (convId == conversationId) {
                     typingExpiryJob?.cancel()
-                    _uiState.update { it.copy(isPeerTyping = isTyping) }
+                    val targetNxId = _uiState.value.participantNxId
+                    if (targetNxId.isNotBlank()) {
+                        com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerTyping(targetNxId, isTyping)
+                    }
+                    val myNxId = withContext(Dispatchers.IO) { userDao?.getLocalProfile()?.nxId }.orEmpty()
+                    val isContact = withContext(Dispatchers.IO) { contactRepository?.getContact(targetNxId) != null }
+                    _uiState.update { current ->
+                        val effectiveName = current.participantName.ifBlank { targetNxId }
+                        val record = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().getPeerPresence(targetNxId)
+                        val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                            actualOnline = record.isOnline,
+                            isTyping = isTyping,
+                            showOnlineStatus = record.showOnlineStatus,
+                            onlinePrivacyMode = record.onlinePrivacyMode,
+                            viewerNxId = myNxId,
+                            isViewerInContacts = isContact,
+                            selectedAllowedNxIds = record.allowedViewerNxIds,
+                            offlineMode = record.offlineMode,
+                            peerDisplayName = effectiveName,
+                            isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
+                            isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
+                        )
+                        current.copy(
+                            isPeerTyping = isTyping,
+                            isPeerOnline = presenceUi.isGreenDotVisible,
+                            peerPresenceUiState = presenceUi
+                        )
+                    }
                     if (isTyping) {
                         typingExpiryJob = viewModelScope.launch {
                             kotlinx.coroutines.delay(3500)
-                            _uiState.update { it.copy(isPeerTyping = false) }
+                            if (targetNxId.isNotBlank()) {
+                                com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerTyping(targetNxId, false)
+                            }
+                            _uiState.update { current ->
+                                val effectiveName = current.participantName.ifBlank { targetNxId }
+                                val record = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().getPeerPresence(targetNxId)
+                                val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                                    actualOnline = record.isOnline,
+                                    isTyping = false,
+                                    showOnlineStatus = record.showOnlineStatus,
+                                    onlinePrivacyMode = record.onlinePrivacyMode,
+                                    viewerNxId = myNxId,
+                                    isViewerInContacts = isContact,
+                                    selectedAllowedNxIds = record.allowedViewerNxIds,
+                                    offlineMode = record.offlineMode,
+                                    peerDisplayName = effectiveName,
+                                    isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
+                                    isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
+                                )
+                                current.copy(
+                                    isPeerTyping = false,
+                                    isPeerOnline = presenceUi.isGreenDotVisible,
+                                    peerPresenceUiState = presenceUi
+                                )
+                            }
                         }
                     }
                 }
@@ -759,50 +878,34 @@ class ChatViewModel(
                             peerNxId = nxId,
                             isOnline = isOnline
                         )
-                        val showOnline = chatPrivacyPrefs?.showOnlineStatus ?: true
-                        val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
-                        val canView = showOnline && presenceMode != OnlinePrivacyMode.NOBODY
-                        val effectiveOnline = if (canView) isOnline else false
-                        _uiState.update { current ->
-                            val effectiveName = current.participantName.ifBlank { participantNxId }
-                            val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
-                                isPeerOnline = effectiveOnline,
-                                isPeerTyping = current.isPeerTyping,
-                                canViewOnline = canView,
-                                offlineMode = current.peerPresenceUiState.let { com.nexa.app.core.presence.OfflineStatusMode.OFFLINE },
-                                peerDisplayName = effectiveName,
-                                isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH || current.selectedTransport == TransportType.DTN_MESH,
-                                isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS || current.selectedTransport == TransportType.DATA_SMS
-                            )
-                            current.copy(
-                                isPeerOnline = effectiveOnline,
-                                peerPresenceUiState = presenceUi
-                            )
-                        }
                     }
                 }
             }
             launch {
+                val myNxId = withContext(Dispatchers.IO) { userDao?.getLocalProfile()?.nxId }.orEmpty()
+                val isContact = withContext(Dispatchers.IO) { contactRepository?.getContact(participantNxId) != null }
                 com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
                     .observePeerPresence(participantNxId)
                     .collect { record ->
-                        val showOnline = chatPrivacyPrefs?.showOnlineStatus ?: true
-                        val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
-                        val canView = showOnline && presenceMode != OnlinePrivacyMode.NOBODY
-                        val effectiveOnline = if (canView) record.isOnline else false
                         _uiState.update { current ->
                             val effectiveName = current.participantName.ifBlank { participantNxId }
-                            val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
-                                isPeerOnline = effectiveOnline,
-                                isPeerTyping = current.isPeerTyping,
-                                canViewOnline = canView,
+                            val isTypingNow = current.isPeerTyping || record.isTyping
+                            val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                                actualOnline = record.isOnline,
+                                isTyping = isTypingNow,
+                                showOnlineStatus = record.showOnlineStatus,
+                                onlinePrivacyMode = record.onlinePrivacyMode,
+                                viewerNxId = myNxId,
+                                isViewerInContacts = isContact,
+                                selectedAllowedNxIds = record.allowedViewerNxIds,
                                 offlineMode = record.offlineMode,
                                 peerDisplayName = effectiveName,
-                                isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH || current.selectedTransport == TransportType.DTN_MESH,
-                                isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS || current.selectedTransport == TransportType.DATA_SMS
+                                isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
+                                isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
                             )
                             current.copy(
-                                isPeerOnline = effectiveOnline,
+                                isPeerOnline = presenceUi.isGreenDotVisible,
+                                isPeerTyping = presenceUi.isTyping,
                                 peerPresenceUiState = presenceUi
                             )
                         }
@@ -876,10 +979,12 @@ class ChatViewModel(
                 val isConnected = state is ConnectionState.Connected
                 val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
                 val showOnlineStatus = chatPrivacyPrefs?.showOnlineStatus ?: true
-                transportHandoffJob?.cancel()
 
                 if (isConnected) {
-                    // Instant Internet Binding (Priority 1): Zero BLE radio contention
+                    // Instant Internet Binding: Cancel any pending fallback downgrade timer immediately
+                    transportHandoffJob?.cancel()
+                    transportHandoffJob = null
+
                     _uiState.update { current ->
                         val updatedTransport = if (current.selectedRouteMode == TransportRouteMode.AUTO) {
                             TransportType.INTERNET
@@ -894,20 +999,27 @@ class ChatViewModel(
                         )
                     }
                 } else {
-                    // Transport Handoff Lock: Minimum 300ms debounce prevents 2.4 GHz antenna jitter
-                    transportHandoffJob = viewModelScope.launch {
-                        kotlinx.coroutines.delay(300)
-                        _uiState.update { current ->
-                            val updatedTransport = if (current.selectedRouteMode == TransportRouteMode.AUTO) {
-                                TransportType.DTN_MESH
-                            } else {
-                                current.selectedTransport
+                    // Update connection state immediately so connection banners / status reflect accurately
+                    _uiState.update { current ->
+                        current.copy(connectionState = state)
+                    }
+
+                    // Hysteresis window (5000ms): Only degrade to DTN_MESH if disconnected continuously for 5 seconds.
+                    // This prevents rapid flapping caused by WebSocket ping/pong timeouts, reconnects, or cellular handovers.
+                    if (transportHandoffJob == null || !transportHandoffJob!!.isActive) {
+                        transportHandoffJob = viewModelScope.launch {
+                            kotlinx.coroutines.delay(5000)
+                            _uiState.update { current ->
+                                val updatedTransport = if (current.selectedRouteMode == TransportRouteMode.AUTO) {
+                                    TransportType.DTN_MESH
+                                } else {
+                                    current.selectedTransport
+                                }
+                                current.copy(
+                                    selectedTransport = updatedTransport,
+                                    isPeerOnline = false
+                                )
                             }
-                            current.copy(
-                                connectionState = state,
-                                selectedTransport = updatedTransport,
-                                isPeerOnline = false
-                            )
                         }
                     }
                 }
@@ -1230,6 +1342,10 @@ class ChatViewModel(
 
     private fun dispatchMessage() {
         val state = _uiState.value
+        if (state.isSendLockedForNonAdmin) {
+            _uiState.update { it.copy(errorMessage = "Only group admins can send messages to this group.") }
+            return
+        }
         if (state.isContactBlocked) {
             _uiState.update { it.copy(errorMessage = "Cannot send message to a blocked contact.") }
             return
@@ -1466,6 +1582,10 @@ class ChatViewModel(
 
     private fun sendGifMeme(content: String, messageType: MessageType) {
         val state = _uiState.value
+        if (state.isSendLockedForNonAdmin) {
+            _uiState.update { it.copy(errorMessage = "Only group admins can send messages to this group.") }
+            return
+        }
         if (state.participantNxId.isBlank()) return
         val replyTarget = state.replyingToMessage
         _uiState.update { it.copy(replyingToMessage = null) }
@@ -1482,6 +1602,10 @@ class ChatViewModel(
 
     private fun sendVoiceNote(filePath: String, durationMs: Long, waveform: List<Float>) {
         val state = _uiState.value
+        if (state.isSendLockedForNonAdmin) {
+            _uiState.update { it.copy(errorMessage = "Only group admins can send messages to this group.") }
+            return
+        }
         if (state.participantNxId.isBlank()) return
         val replyTarget = state.replyingToMessage
         _uiState.update { it.copy(replyingToMessage = null) }

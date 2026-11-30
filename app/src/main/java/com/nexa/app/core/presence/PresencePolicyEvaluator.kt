@@ -99,7 +99,8 @@ object PresencePolicyEvaluator {
         isNearbyMesh: Boolean = false,
         isEncryptedSms: Boolean = false
     ): PeerPresenceUiState {
-        val effectiveOnline = isPeerOnline && canViewOnline
+        val hasConnectivity = isPeerOnline || isPeerTyping
+        val effectiveOnline = hasConnectivity && canViewOnline
 
         // 1. WhatsApp-Style "typing..." Override
         // Decoupled from online privacy: "typing..." is always displayed when typing!

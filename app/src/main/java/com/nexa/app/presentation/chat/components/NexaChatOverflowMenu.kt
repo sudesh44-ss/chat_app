@@ -150,110 +150,110 @@ fun NexaChatOverflowMenu(
                     }
                 )
 
-            OverflowMenuItem(
-                title = "Search",
-                iconRes = R.drawable.ic_nexa_search,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.SEARCH_CHAT)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Backup Policy",
-                imageVector = Icons.Default.CloudSync,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.BACKUP_POLICY)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Delete Chat",
-                iconRes = R.drawable.ic_nexa_delete,
-                tint = dangerColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.DELETE_CHAT)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Clear Chat",
-                iconRes = R.drawable.ic_nexa_clear_chat,
-                tint = dangerColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.CLEAR_CHAT)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Shared Files",
-                iconRes = R.drawable.ic_nexa_file,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.SHARED_FILES)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Pinned Messages",
-                iconRes = R.drawable.ic_nexa_pin,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.PINNED_MESSAGES)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Mute Notifications",
-                iconRes = R.drawable.ic_nexa_mute,
-                tint = if (isGhostModeActive) MaterialTheme.colorScheme.primary else contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.MUTE_NOTIFICATIONS)
-                    onDismiss()
-                }
-            )
-
-            OverflowMenuItem(
-                title = "Archive",
-                iconRes = R.drawable.ic_nexa_archive,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.ARCHIVE_CHAT)
-                    onDismiss()
-                }
-            )
-
-            if (isContactBlocked) {
                 OverflowMenuItem(
-                    title = "Unblock Contact",
-                    iconRes = R.drawable.ic_nexa_block,
+                    title = "Search",
+                    iconRes = R.drawable.ic_nexa_search,
                     tint = contentColor,
                     onClick = {
-                        onActionSelected(ChatOverflowAction.UNBLOCK_CONTACT)
+                        onActionSelected(ChatOverflowAction.SEARCH_CHAT)
                         onDismiss()
                     }
                 )
-            } else {
+
                 OverflowMenuItem(
-                    title = "Block Contact",
-                    iconRes = R.drawable.ic_nexa_block,
+                    title = "Backup Policy",
+                    imageVector = Icons.Default.CloudSync,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.BACKUP_POLICY)
+                        onDismiss()
+                    }
+                )
+
+                OverflowMenuItem(
+                    title = "Delete Chat",
+                    iconRes = R.drawable.ic_nexa_delete,
                     tint = dangerColor,
                     onClick = {
-                        onActionSelected(ChatOverflowAction.BLOCK_CONTACT)
+                        onActionSelected(ChatOverflowAction.DELETE_CHAT)
                         onDismiss()
                     }
                 )
+
+                OverflowMenuItem(
+                    title = "Clear Chat",
+                    iconRes = R.drawable.ic_nexa_clear_chat,
+                    tint = dangerColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.CLEAR_CHAT)
+                        onDismiss()
+                    }
+                )
+
+                OverflowMenuItem(
+                    title = "Shared Files",
+                    iconRes = R.drawable.ic_nexa_file,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.SHARED_FILES)
+                        onDismiss()
+                    }
+                )
+
+                OverflowMenuItem(
+                    title = "Pinned Messages",
+                    iconRes = R.drawable.ic_nexa_pin,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.PINNED_MESSAGES)
+                        onDismiss()
+                    }
+                )
+
+                OverflowMenuItem(
+                    title = "Mute Notifications",
+                    iconRes = R.drawable.ic_nexa_mute,
+                    tint = if (isGhostModeActive) MaterialTheme.colorScheme.primary else contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.MUTE_NOTIFICATIONS)
+                        onDismiss()
+                    }
+                )
+
+                OverflowMenuItem(
+                    title = "Archive",
+                    iconRes = R.drawable.ic_nexa_archive,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.ARCHIVE_CHAT)
+                        onDismiss()
+                    }
+                )
+
+                if (isContactBlocked) {
+                    OverflowMenuItem(
+                        title = "Unblock Contact",
+                        iconRes = R.drawable.ic_nexa_block,
+                        tint = contentColor,
+                        onClick = {
+                            onActionSelected(ChatOverflowAction.UNBLOCK_CONTACT)
+                            onDismiss()
+                        }
+                    )
+                } else {
+                    OverflowMenuItem(
+                        title = "Block Contact",
+                        iconRes = R.drawable.ic_nexa_block,
+                        tint = dangerColor,
+                        onClick = {
+                            onActionSelected(ChatOverflowAction.BLOCK_CONTACT)
+                            onDismiss()
+                        }
+                    )
+                }
             }
         }
     }
-}
 }
 
 @Composable

@@ -3,6 +3,7 @@ package com.nexa.app.presentation.common.viewer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -155,6 +156,19 @@ fun QuickContactAvatarPopover(
                         )
                     }
 
+                    if (!isGroup) {
+                        PresenceAvatarBadge(
+                            isGreenDotVisible = isPeerOnline,
+                            isTyping = isPeerTyping,
+                            size = 16.dp,
+                            cutoutBorderWidth = 2.5.dp,
+                            cutoutColor = Color(0xFF1E2228),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp)
+                        )
+                    }
+
                     // Bottom gradient name badge overlay
                     Box(
                         modifier = Modifier
@@ -170,14 +184,30 @@ fun QuickContactAvatarPopover(
                             )
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
-                        Text(
-                            text = contactName,
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = contactName,
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (isPeerTyping) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "typing...",
+                                    color = Color(0xFF34D399),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
                 }
 
