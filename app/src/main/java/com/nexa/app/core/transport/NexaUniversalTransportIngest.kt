@@ -9,6 +9,7 @@ import com.nexa.app.core.dtn.CustodyState
 import com.nexa.app.core.dtn.DtnConstants
 import com.nexa.app.core.dtn.DtnEnvelope
 import com.nexa.app.core.dtn.PairwiseRoutingTokenGenerator
+import com.nexa.app.core.ghost.GhostSessionManager
 import com.nexa.app.core.notification.NexaNotificationDispatcher
 import com.nexa.app.core.proto.AckStatus
 import com.nexa.app.core.proto.CustodyAckPayload
@@ -114,6 +115,24 @@ class NexaUniversalTransportIngest(
             PacketType.PACKET_PING -> true
             PacketType.PACKET_MESSAGE -> handleMessagePacket(packet, medium)
             PacketType.PACKET_PEER_SYNC -> handlePeerSyncPacket(packet, medium)
+            PacketType.PACKET_GHOST_MSG -> {
+                GhostSessionManager.getInstance().onReceiveGhostMessage(packet)
+                true
+            }
+            PacketType.PACKET_GHOST_TYPING -> {
+                GhostSessionManager.getInstance().onReceiveGhostTyping(packet.senderNxId)
+                true
+            }
+            PacketType.PACKET_GHOST_RECEIPT -> true
+            PacketType.PACKET_GHOST_SCREENSHOT -> {
+                GhostSessionManager.getInstance().onReceiveGhostScreenshot(
+                    senderNxId = packet.senderNxId,
+                    senderName = packet.senderNxId,
+                    conversationId = "conv_${packet.senderNxId}",
+                    timestamp = packet.timestamp
+                )
+                true
+            }
             else -> {
                 Log.d(TAG, "[$medium] Ignored non-chat packet type: ${packet.type}")
                 false
@@ -224,7 +243,7 @@ class NexaUniversalTransportIngest(
         }
 
         val newStatus = when (ack.status) {
-            AckStatus.ACK_SERVER_RECEIVED -> MessageStatus.QUEUED
+            AckStatus.ACK_SERVER_RECEIVED -> MessageStatus.SENT
             AckStatus.ACK_DEVICE_DELIVERED -> MessageStatus.DELIVERED
             AckStatus.ACK_DEVICE_READ -> MessageStatus.READ
             AckStatus.ACK_UNKNOWN -> return false

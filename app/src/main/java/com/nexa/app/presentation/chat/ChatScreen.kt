@@ -14,12 +14,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -32,6 +37,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -62,6 +71,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -84,7 +94,9 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.nexa.app.R
 import com.nexa.app.NexaApplication
+import com.nexa.app.core.ghost.GhostSessionManager
 import com.nexa.app.core.network.ConnectionState
+import com.nexa.app.presentation.chat.components.GhostScreenshotFloatingBubble
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.core.theme.NexaWarningOrange
@@ -99,11 +111,16 @@ import com.nexa.app.presentation.chat.components.NexaChatOverflowMenu
 import com.nexa.app.presentation.chat.components.NexaDeleteMessageDialog
 import com.nexa.app.presentation.chat.components.NexaEmojiPicker
 import com.nexa.app.presentation.chat.components.NexaMessageBubble
+import com.nexa.app.presentation.chat.components.NexaVoiceNoteBubble
+import com.nexa.app.presentation.chat.components.VoiceRecorderBar
 import com.nexa.app.presentation.chat.components.NexaMessageComposer
+import com.nexa.app.core.audio.VoiceRecorderEngine
 import com.nexa.app.presentation.chat.components.NexaMessageContextMenu
 import com.nexa.app.presentation.chat.components.NexaReactionPicker
+import com.nexa.app.data.local.preferences.TransportRouteMode
 import com.nexa.app.presentation.chat.components.NexaTransportOption
 import com.nexa.app.presentation.chat.components.NexaTransportSelector
+import com.nexa.app.presentation.chat.components.TransportModeSelectorSheet
 import com.nexa.app.presentation.chat.components.PinDurationDialog
 import com.nexa.app.presentation.chat.components.PinnedMessageBanner
 import com.nexa.app.presentation.chat.components.PinnedMessageUiModel
@@ -123,8 +140,11 @@ import com.nexa.app.presentation.chat.components.ChatDatePickerDialog
 import com.nexa.app.presentation.chat.components.ChatDateSeparator
 import com.nexa.app.presentation.chat.components.isSameCalendarDay
 import com.nexa.app.presentation.chat.components.rememberCurrentLocalDate
+import com.nexa.app.presentation.chat.components.rememberCurrentLocalDateState
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import com.nexa.app.presentation.common.viewer.ProfileImageViewerDialog
+import com.nexa.app.presentation.common.viewer.QuickContactAvatarPopover
+import com.nexa.app.presentation.common.viewer.FullScreenProfilePhotoViewerDialog
 import com.nexa.app.presentation.contacts.components.EditNicknameDialog
 import com.nexa.app.presentation.contacts.components.PeerProfileDialog
 import com.nexa.app.presentation.transfer.TransferUiEvent
@@ -132,10 +152,37 @@ import com.nexa.app.presentation.transfer.TransferViewModel
 import com.nexa.app.presentation.transfer.components.FilePreSharePreviewDialog
 import com.nexa.app.presentation.transfer.components.IncomingTransferDialog
 import com.nexa.app.presentation.transfer.components.TransferProgressCard
+import com.nexa.app.presentation.chat.components.MediaTransferBubble
+import com.nexa.app.presentation.chat.components.NexaTransferContextMenu
+import com.nexa.app.presentation.chat.components.TransferContextMenuAction
+import com.nexa.app.presentation.chat.components.TextMessageInfoDialog
+import com.nexa.app.presentation.chat.components.MediaTransferInfoDialog
+import com.nexa.app.presentation.chat.components.NexaDeleteTransferDialog
+import com.nexa.app.domain.model.MessageStatus
+import com.nexa.app.domain.model.MessageType
+import com.nexa.app.presentation.chat.components.ComposerMediaType
+import com.nexa.app.presentation.chat.components.MediaComposerPayload
+import com.nexa.app.presentation.chat.components.MediaComposerScreen
+import com.nexa.app.data.local.entity.TransferEntity
 import com.nexa.app.presentation.settings.privacy.BlockContactConfirmationDialog
 import com.nexa.app.presentation.settings.privacy.UnblockContactConfirmationDialog
 import java.io.File
 import kotlinx.coroutines.launch
+
+sealed interface ChatTimelineItem {
+    val timelineId: String
+    val timestamp: Long
+
+    data class TextMessageItem(val message: Message) : ChatTimelineItem {
+        override val timelineId: String get() = message.packetId.ifBlank { "${message.conversationId}:${message.localSequence}:${message.timestamp}" }
+        override val timestamp: Long get() = message.timestamp
+    }
+
+    data class MediaTransferItem(val transfer: TransferEntity) : ChatTimelineItem {
+        override val timelineId: String get() = "transfer_${transfer.transferId}"
+        override val timestamp: Long get() = transfer.timestamp
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -176,26 +223,33 @@ fun ChatScreen(
             }
         }
     }
-    val currentLocalDate by rememberCurrentLocalDate()
+    val currentLocalDate by rememberCurrentLocalDateState()
 
     var phoneInputText by remember { mutableStateOf(uiState.destinationPhone) }
     var activeViewerImageModel by remember { mutableStateOf<Any?>(null) }
+    var showQuickProfilePopover by remember { mutableStateOf(false) }
+    var showFullScreenPhotoViewer by remember { mutableStateOf(false) }
 
     // Coordinated UI state
     var isOverflowMenuOpen by remember { mutableStateOf(false) }
     var isAttachmentMenuOpen by remember { mutableStateOf(false) }
     var isEmojiPanelOpen by remember { mutableStateOf(false) }
-    var isTransportSelectorOpen by remember { mutableStateOf(false) }
     var showDeleteChatDialog by remember { mutableStateOf(false) }
     var showClearChatDialog by remember { mutableStateOf(false) }
     var showBackupPolicyDialog by remember { mutableStateOf(false) }
     var isGhostModeActive by remember { mutableStateOf(false) }
 
     var selectedMessageForMenu by remember { mutableStateOf<Message?>(null) }
+    var selectedTransferForMenu by remember { mutableStateOf<TransferEntity?>(null) }
+    var showMessageInfoDialog by remember { mutableStateOf<Message?>(null) }
+    var showTransferInfoDialog by remember { mutableStateOf<TransferEntity?>(null) }
+    var transferToDelete by remember { mutableStateOf<TransferEntity?>(null) }
     var messageToDelete by remember { mutableStateOf<Message?>(null) }
     var replyingMessage by remember { mutableStateOf<Message?>(null) }
+    var editingMessage by remember { mutableStateOf<Message?>(null) }
     var isVoiceRecording by remember { mutableStateOf(false) }
     var showSearchResultsSheet by remember { mutableStateOf(false) }
+    var activeMediaComposerPayload by remember { mutableStateOf<MediaComposerPayload?>(null) }
 
     // Client-side message reactions state map: packetId -> List<String>
     val messageReactions = remember { mutableStateMapOf<String, MutableList<String>>() }
@@ -214,24 +268,45 @@ fun ChatScreen(
         return
     }
 
+    // Ghost Chat Mode: Dedicated Ephemeral Chat Screen with Zero-Storage & Incognito IME
+    if (isGhostModeActive) {
+        GhostChatScreen(
+            peerNxId = participantNxId,
+            peerName = uiState.participantName.ifBlank { participantName },
+            conversationId = conversationId,
+            onExitGhostMode = { isGhostModeActive = false }
+        )
+        return
+    }
+
     // Back button handling hierarchy:
+    // 0) Dismiss full-screen media composer
     // 1) Dismiss context menu / reaction bar
     // 2) Dismiss search mode / search results
     // 3) Dismiss attachment / emoji / transport panel
     // 4) Pop back stack (onBack)
     BackHandler(
-        enabled = selectedMessageForMenu != null ||
+        enabled = activeMediaComposerPayload != null ||
+                selectedMessageForMenu != null ||
+                selectedTransferForMenu != null ||
+                showMessageInfoDialog != null ||
+                showTransferInfoDialog != null ||
+                transferToDelete != null ||
                 showSearchResultsSheet ||
                 uiState.isSearchActive ||
                 isEmojiPanelOpen ||
                 isAttachmentMenuOpen ||
-                isTransportSelectorOpen ||
                 isOverflowMenuOpen ||
                 uiState.showScheduleDialog ||
                 uiState.showScheduledMessagesSheet
     ) {
         when {
+            activeMediaComposerPayload != null -> activeMediaComposerPayload = null
             selectedMessageForMenu != null -> selectedMessageForMenu = null
+            selectedTransferForMenu != null -> selectedTransferForMenu = null
+            showMessageInfoDialog != null -> showMessageInfoDialog = null
+            showTransferInfoDialog != null -> showTransferInfoDialog = null
+            transferToDelete != null -> transferToDelete = null
             showSearchResultsSheet -> showSearchResultsSheet = false
             uiState.isSearchActive -> viewModel.onEvent(ChatUiEvent.SetSearchActive(false))
             uiState.showScheduleDialog -> viewModel.onEvent(ChatUiEvent.SetScheduleDialogVisible(false))
@@ -239,7 +314,6 @@ fun ChatScreen(
             isOverflowMenuOpen -> isOverflowMenuOpen = false
             isEmojiPanelOpen -> isEmojiPanelOpen = false
             isAttachmentMenuOpen -> isAttachmentMenuOpen = false
-            isTransportSelectorOpen -> isTransportSelectorOpen = false
         }
     }
 
@@ -269,17 +343,15 @@ fun ChatScreen(
         }
 
         val uri = Uri.fromFile(tempFile)
-        if (transferViewModel != null) {
-            transferViewModel.onEvent(
-                TransferUiEvent.SelectFileForPreview(
-                    conversationId = conversationId,
-                    recipientNxId = participantNxId,
-                    uri = uri,
-                    fileName = tempFile.name,
-                    fileSizeBytes = tempFile.length()
-                )
-            )
-        }
+        activeMediaComposerPayload = MediaComposerPayload(
+            uri = uri,
+            fileName = tempFile.name,
+            fileSizeBytes = tempFile.length(),
+            mimeType = "image/png",
+            mediaType = ComposerMediaType.IMAGE,
+            recipientNxId = participantNxId,
+            conversationId = conversationId
+        )
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -311,22 +383,18 @@ fun ChatScreen(
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris: List<Uri> ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-
-        uris.forEach { uri ->
-            if (transferViewModel != null) {
-                val (name, size) = queryFileInfo(context, uri)
-                transferViewModel.onEvent(
-                    TransferUiEvent.SelectFileForPreview(
-                        conversationId = conversationId,
-                        recipientNxId = participantNxId,
-                        uri = uri,
-                        fileName = name,
-                        fileSizeBytes = size
-                    )
-                )
-            }
-        }
+        val firstUri = uris.firstOrNull() ?: return@rememberLauncherForActivityResult
+        val (name, size) = queryFileInfo(context, firstUri)
+        val mime = context.contentResolver.getType(firstUri) ?: "image/jpeg"
+        activeMediaComposerPayload = MediaComposerPayload(
+            uri = firstUri,
+            fileName = name,
+            fileSizeBytes = size,
+            mimeType = mime,
+            mediaType = ComposerMediaType.IMAGE,
+            recipientNxId = participantNxId,
+            conversationId = conversationId
+        )
     }
 
     // Hardware-Accelerated Video Picker
@@ -334,7 +402,17 @@ fun ChatScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.onEvent(ChatUiEvent.OnVideoSelected(uri))
+            val (name, size) = queryFileInfo(context, uri)
+            val mime = context.contentResolver.getType(uri) ?: "video/mp4"
+            activeMediaComposerPayload = MediaComposerPayload(
+                uri = uri,
+                fileName = name,
+                fileSizeBytes = size,
+                mimeType = mime,
+                mediaType = ComposerMediaType.VIDEO,
+                recipientNxId = participantNxId,
+                conversationId = conversationId
+            )
         }
     }
 
@@ -343,36 +421,35 @@ fun ChatScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            if (isVideoUri(context, uri)) {
-                viewModel.onEvent(ChatUiEvent.OnVideoSelected(uri))
-            } else if (transferViewModel != null) {
-                val (name, size) = queryFileInfo(context, uri)
-                transferViewModel.onEvent(
-                    TransferUiEvent.SelectFileForPreview(
-                        conversationId = conversationId,
-                        recipientNxId = participantNxId,
-                        uri = uri,
-                        fileName = name,
-                        fileSizeBytes = size
-                    )
-                )
-            }
+            val (name, size) = queryFileInfo(context, uri)
+            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+            val isVideo = isVideoUri(context, uri)
+            activeMediaComposerPayload = MediaComposerPayload(
+                uri = uri,
+                fileName = name,
+                fileSizeBytes = size,
+                mimeType = mime,
+                mediaType = if (isVideo) ComposerMediaType.VIDEO else ComposerMediaType.DOCUMENT,
+                recipientNxId = participantNxId,
+                conversationId = conversationId
+            )
         }
     }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null && transferViewModel != null) {
+        if (uri != null) {
             val (name, size) = queryFileInfo(context, uri)
-            transferViewModel.onEvent(
-                TransferUiEvent.SelectFileForPreview(
-                    conversationId = conversationId,
-                    recipientNxId = participantNxId,
-                    uri = uri,
-                    fileName = name,
-                    fileSizeBytes = size
-                )
+            val mime = context.contentResolver.getType(uri) ?: "audio/mpeg"
+            activeMediaComposerPayload = MediaComposerPayload(
+                uri = uri,
+                fileName = name,
+                fileSizeBytes = size,
+                mimeType = mime,
+                mediaType = ComposerMediaType.AUDIO,
+                recipientNxId = participantNxId,
+                conversationId = conversationId
             )
         }
     }
@@ -383,6 +460,88 @@ fun ChatScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             viewModel.onEvent(ChatUiEvent.SendGifMeme(uri.toString(), com.nexa.app.domain.model.MessageType.GIF))
+        }
+    }
+
+    var pendingCallIsVideo by remember { mutableStateOf(false) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val audioGranted = permissions[android.Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val cameraGranted = !pendingCallIsVideo ||
+            permissions[android.Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        val targetNxId = uiState.participantNxId.ifBlank { conversationId }
+        if (audioGranted && cameraGranted && targetNxId.isNotBlank()) {
+            val app = context.applicationContext as? NexaApplication
+            app?.callManager?.startCall(peerNxId = targetNxId, isVideo = pendingCallIsVideo)
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Call permissions are required to place a call.")
+            }
+        }
+    }
+
+    val initiateCall: (Boolean) -> Unit = { isVideo ->
+        val targetNxId = uiState.participantNxId.ifBlank { conversationId }
+        if (targetNxId.isNotBlank()) {
+            val audioGranted = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val cameraGranted = !isVideo || ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+            if (audioGranted && cameraGranted) {
+                val app = context.applicationContext as? NexaApplication
+                app?.callManager?.startCall(peerNxId = targetNxId, isVideo = isVideo)
+            } else {
+                pendingCallIsVideo = isVideo
+                val perms = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
+                if (isVideo) perms.add(android.Manifest.permission.CAMERA)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+                callPermissionLauncher.launch(perms.toTypedArray())
+            }
+        }
+    }
+
+    val voiceRecorderEngine = remember { VoiceRecorderEngine(context) }
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorderEngine.cancelRecording()
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            val started = voiceRecorderEngine.startRecording()
+            if (started) {
+                isVoiceRecording = true
+            }
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Microphone permission is required to record voice notes.")
+            }
+        }
+    }
+
+    val startVoiceRecording: () -> Unit = {
+        val audioGranted = ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (audioGranted) {
+            val started = voiceRecorderEngine.startRecording()
+            if (started) {
+                isVoiceRecording = true
+            }
+        } else {
+            recordAudioPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -728,6 +887,77 @@ fun ChatScreen(
         )
     }
 
+    // Quick Contact Avatar Popover
+    if (showQuickProfilePopover) {
+        val isGrp = conversationId.contains("group", ignoreCase = true) ||
+            participantNxId.startsWith("GRP-") ||
+            participantNxId.contains("GROUP", ignoreCase = true)
+        val resolvedName = uiState.participantName.ifBlank { participantName }
+
+        QuickContactAvatarPopover(
+            contactName = resolvedName,
+            avatarUrl = uiState.participantAvatarUrl,
+            deviceContactPhotoUri = uiState.deviceContactPhotoUri,
+            isGroup = isGrp,
+            isFromChatHeader = true,
+            onDismiss = { showQuickProfilePopover = false },
+            onPhotoClick = {
+                showQuickProfilePopover = false
+                showFullScreenPhotoViewer = true
+            },
+            onOpenChat = null,
+            onVoiceCall = {
+                showQuickProfilePopover = false
+                initiateCall(false)
+            },
+            onVideoCall = {
+                showQuickProfilePopover = false
+                initiateCall(true)
+            },
+            onViewContact = {
+                showQuickProfilePopover = false
+                if (onNavigateToProfile != null) {
+                    onNavigateToProfile(participantNxId, conversationId)
+                } else {
+                    viewModel.onEvent(ChatUiEvent.SetProfileDialogVisible(true))
+                }
+            }
+        )
+    }
+
+    // Full-Screen Profile Photo Viewer
+    if (showFullScreenPhotoViewer) {
+        val isGrp = conversationId.contains("group", ignoreCase = true) ||
+            participantNxId.startsWith("GRP-") ||
+            participantNxId.contains("GROUP", ignoreCase = true)
+        val resolvedName = uiState.participantName.ifBlank { participantName }
+        val photoModel = uiState.participantAvatarUrl ?: uiState.deviceContactPhotoUri
+
+        FullScreenProfilePhotoViewerDialog(
+            imageModel = photoModel,
+            contactName = resolvedName,
+            isGroup = isGrp,
+            onDismiss = { showFullScreenPhotoViewer = false },
+            onOpenChat = null,
+            onVoiceCall = {
+                showFullScreenPhotoViewer = false
+                initiateCall(false)
+            },
+            onVideoCall = {
+                showFullScreenPhotoViewer = false
+                initiateCall(true)
+            },
+            onViewContact = {
+                showFullScreenPhotoViewer = false
+                if (onNavigateToProfile != null) {
+                    onNavigateToProfile(participantNxId, conversationId)
+                } else {
+                    viewModel.onEvent(ChatUiEvent.SetProfileDialogVisible(true))
+                }
+            }
+        )
+    }
+
     // Delete Message Confirmation Dialog
     if (messageToDelete != null) {
         val msg = messageToDelete!!
@@ -863,6 +1093,23 @@ fun ChatScreen(
 
     val backgroundColor = if (isDark) Color.Black else Color.White
 
+    val isSpotlightActive = selectedMessageForMenu != null || selectedTransferForMenu != null
+    val spotlightBlurRadius by animateDpAsState(
+        targetValue = if (isSpotlightActive) 16.dp else 0.dp,
+        animationSpec = tween(durationMillis = 250),
+        label = "spotlightBlur"
+    )
+    val spotlightScale by animateFloatAsState(
+        targetValue = if (isSpotlightActive) 1.02f else 0.96f,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+        label = "spotlightScale"
+    )
+    val spotlightScrimAlpha by animateFloatAsState(
+        targetValue = if (isSpotlightActive) 0.50f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "spotlightScrimAlpha"
+    )
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         containerColor = backgroundColor,
@@ -874,7 +1121,13 @@ fun ChatScreen(
                 .padding(paddingValues)
         ) {
             Column(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (spotlightBlurRadius > 0.dp) {
+                            Modifier.blur(spotlightBlurRadius)
+                        } else Modifier
+                    ),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 // 1. Fixed Capsule Glass Header or Find In Chat Bar
@@ -898,38 +1151,44 @@ fun ChatScreen(
                         participantNxId = participantNxId,
                         isPeerTyping = uiState.isPeerTyping,
                         isPeerOnline = uiState.isPeerOnline,
+                        peerOfflineStatusText = uiState.peerPresenceUiState.statusText.takeIf { !uiState.isPeerOnline },
                         connectionState = uiState.connectionState,
                         selectedTransport = uiState.selectedTransport,
+                        selectedRouteMode = uiState.selectedRouteMode,
+                        isPeerPhoneAvailable = uiState.destinationPhone.isNotBlank(),
+                        isGroup = conversationId.contains("group", ignoreCase = true) || participantNxId.startsWith("GRP-") || participantNxId.contains("GROUP", ignoreCase = true),
                         avatarUrl = uiState.participantAvatarUrl,
                         deviceContactPhotoUri = uiState.deviceContactPhotoUri,
                         onBack = onBack,
                         onAvatarClick = {
+                            showQuickProfilePopover = true
+                        },
+                        onTitleClick = {
                             if (onNavigateToProfile != null) {
                                 onNavigateToProfile(participantNxId, conversationId)
                             } else {
-                                val photo = uiState.participantAvatarUrl ?: uiState.deviceContactPhotoUri
-                                if (photo != null) {
-                                    activeViewerImageModel = photo
-                                } else {
-                                    viewModel.onEvent(ChatUiEvent.SetProfileDialogVisible(true))
-                                }
+                                viewModel.onEvent(ChatUiEvent.SetProfileDialogVisible(true))
                             }
                         },
-                        onVoiceCallClick = {
+                        onRouteModeSelected = { mode ->
+                            viewModel.onEvent(ChatUiEvent.SetRouteMode(mode))
                             coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Initiating Secure Voice Call...")
+                                snackbarHostState.showSnackbar(
+                                    when (mode) {
+                                        TransportRouteMode.AUTO -> "Auto Transport Routing Enabled"
+                                        TransportRouteMode.INTERNET -> "Switched to Internet (Cloud / P2P)"
+                                        TransportRouteMode.MESH -> "Switched to Offline Mesh (Store-Carry-Forward)"
+                                        TransportRouteMode.SMS -> "Switched to Encrypted Carrier SMS"
+                                    }
+                                )
                             }
                         },
-                        onVideoCallClick = {
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Initiating Secure Video Call...")
-                            }
-                        },
+                        onVoiceCallClick = { initiateCall(false) },
+                        onVideoCallClick = { initiateCall(true) },
                         onOverflowClick = {
                             isOverflowMenuOpen = !isOverflowMenuOpen
                             isAttachmentMenuOpen = false
                             isEmojiPanelOpen = false
-                            isTransportSelectorOpen = false
                         }
                     )
                 }
@@ -965,10 +1224,15 @@ fun ChatScreen(
                 }
 
                 // Contextual Security & Transport Banner
-                val bannerText = when (uiState.selectedTransport) {
-                    TransportType.DATA_SMS -> "Port 8901 Binary SMS • Invisible to Telephony Apps"
-                    TransportType.DTN_MESH -> "Store-Carry-Forward Mesh • 7 Hops Max • 48h TTL"
-                    TransportType.INTERNET -> "Zero-Disk RAM Relay • End-to-End Encrypted"
+                val bannerText = when (uiState.selectedRouteMode) {
+                    TransportRouteMode.MESH -> "Store-Carry-Forward Mesh • 7 Hops Max • 48h TTL"
+                    TransportRouteMode.INTERNET -> "Zero-Disk RAM Relay • End-to-End Encrypted"
+                    TransportRouteMode.SMS -> "Encrypted Carrier SMS • End-to-End Encrypted"
+                    TransportRouteMode.AUTO -> when (uiState.selectedTransport) {
+                        TransportType.DATA_SMS -> "Auto Route: Encrypted SMS • Carrier Fallback"
+                        TransportType.DTN_MESH -> "Auto Route: Store-Carry-Forward Mesh • 7 Hops Max"
+                        TransportType.INTERNET -> "Auto Route: Zero-Disk RAM Relay • End-to-End Encrypted"
+                    }
                 }
 
                 Surface(
@@ -977,7 +1241,6 @@ fun ChatScreen(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
                         .padding(horizontal = 16.dp, vertical = 2.dp)
-                        .clickable { isTransportSelectorOpen = !isTransportSelectorOpen }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -1057,7 +1320,13 @@ fun ChatScreen(
                 }
 
                 // 2. Vertically Scrollable Message Stream or Cleared Chat Empty State
-                if (uiState.isContactBlocked && uiState.messages.isEmpty()) {
+                val timelineItems = remember(uiState.messages, transferUiState?.conversationTransfers) {
+                    val msgs = uiState.messages.map { ChatTimelineItem.TextMessageItem(it) }
+                    val transfers = transferUiState?.conversationTransfers.orEmpty().map { ChatTimelineItem.MediaTransferItem(it) }
+                    (msgs + transfers).sortedBy { it.timestamp }
+                }
+
+                if (uiState.isContactBlocked && timelineItems.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -1108,116 +1377,204 @@ fun ChatScreen(
                             .padding(vertical = 4.dp)
                     ) {
                         itemsIndexed(
-                            items = uiState.messages,
-                            key = { index, msg ->
-                                msg.packetId.ifBlank { "${msg.conversationId}:${msg.localSequence}:$index" }
-                            }
-                        ) { index, msg ->
-                            // Message Grouping calculation (within 2 minutes of adjacent message from same sender)
-                            val prevMsg = uiState.messages.getOrNull(index - 1)
-                            val nextMsg = uiState.messages.getOrNull(index + 1)
+                            items = timelineItems,
+                            key = { _, item -> item.timelineId }
+                        ) { index, item ->
+                            val prevItem = timelineItems.getOrNull(index - 1)
+                            val nextItem = timelineItems.getOrNull(index + 1)
 
                             // Date Separator between different calendar days
-                            val isDifferentDay = prevMsg == null || !isSameCalendarDay(prevMsg.timestamp, msg.timestamp)
+                            val isDifferentDay = prevItem == null || !isSameCalendarDay(prevItem.timestamp, item.timestamp)
                             if (isDifferentDay) {
-                                ChatDateSeparator(timestamp = msg.timestamp, currentDate = currentLocalDate)
+                                ChatDateSeparator(timestamp = item.timestamp, currentDate = currentLocalDate)
                             }
 
-                            val isFirstInGroup = prevMsg == null ||
-                                    isDifferentDay ||
-                                    prevMsg.isOutgoing != msg.isOutgoing ||
-                                    Math.abs(msg.timestamp - prevMsg.timestamp) > 120_000
+                            when (item) {
+                                is ChatTimelineItem.TextMessageItem -> {
+                                    val msg = item.message
+                                    val isFirstInGroup = prevItem == null ||
+                                            isDifferentDay ||
+                                            (prevItem is ChatTimelineItem.TextMessageItem && prevItem.message.isOutgoing != msg.isOutgoing) ||
+                                            (prevItem is ChatTimelineItem.MediaTransferItem && prevItem.transfer.isIncoming == msg.isOutgoing) ||
+                                            Math.abs(msg.timestamp - prevItem.timestamp) > 120_000
 
-                            val isLastInGroup = nextMsg == null ||
-                                    !isSameCalendarDay(nextMsg.timestamp, msg.timestamp) ||
-                                    nextMsg.isOutgoing != msg.isOutgoing ||
-                                    Math.abs(nextMsg.timestamp - msg.timestamp) > 120_000
+                                    val isLastInGroup = nextItem == null ||
+                                            !isSameCalendarDay(nextItem.timestamp, msg.timestamp) ||
+                                            (nextItem is ChatTimelineItem.TextMessageItem && nextItem.message.isOutgoing != msg.isOutgoing) ||
+                                            (nextItem is ChatTimelineItem.MediaTransferItem && nextItem.transfer.isIncoming == msg.isOutgoing) ||
+                                            Math.abs(nextItem.timestamp - msg.timestamp) > 120_000
 
-                            val reactions = messageReactions[msg.packetId].orEmpty()
+                                    val reactions = messageReactions[msg.packetId].orEmpty()
 
-                            val originalQuoted = remember(msg.replyToMessageId, uiState.messages) {
-                                if (msg.replyToMessageId != null) {
-                                    uiState.messages.find { it.packetId == msg.replyToMessageId }
-                                } else null
-                            }
+                                    val originalQuoted = remember(msg.replyToMessageId, uiState.messages) {
+                                        if (msg.replyToMessageId != null) {
+                                            uiState.messages.find { it.packetId == msg.replyToMessageId }
+                                        } else null
+                                    }
 
-                            SwipeToReplyContainer(
-                                isOutgoing = msg.isOutgoing,
-                                onReply = {
-                                    replyingMessage = msg
-                                    viewModel.onEvent(ChatUiEvent.SetReplyingMessage(msg))
-                                }
-                            ) {
-                                NexaMessageBubble(
-                                    message = msg,
-                                    isFirstInGroup = isFirstInGroup,
-                                    isLastInGroup = isLastInGroup,
-                                    reactions = reactions,
-                                    isHighlighted = uiState.highlightedMessageId == msg.packetId ||
-                                            selectedMessageForMenu?.packetId == msg.packetId,
-                                    originalQuotedMessage = originalQuoted,
-                                    textScale = chatsSettings.fontSize.scale,
-                                    highContrast = accessibilitySettings.highContrastMessages,
-                                    onQuotedMessageClick = { targetPacketId ->
-                                        val targetIndex = uiState.messages.indexOfFirst { it.packetId == targetPacketId }
-                                        if (targetIndex >= 0) {
-                                            coroutineScope.launch {
-                                                listState.animateScrollToItem(targetIndex)
-                                            }
-                                            viewModel.onEvent(ChatUiEvent.HighlightMessage(targetPacketId))
-                                        } else {
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar("Original message is no longer available")
+                                    val isCallLog = msg.plainTextContent.startsWith("📞") || msg.plainTextContent.startsWith("📹")
+                                    if (isCallLog) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(if (isDark) Color(0xAA1E2228) else Color(0xEEF1F5F9))
+                                                    .border(1.dp, if (isDark) Color(0x22FFFFFF) else Color(0x11000000), RoundedCornerShape(14.dp))
+                                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                                            ) {
+                                                Text(
+                                                    text = msg.plainTextContent,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.Medium,
+                                                        fontSize = 12.sp,
+                                                        color = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B)
+                                                    )
+                                                )
                                             }
                                         }
-                                    },
-                                    onFailedClick = { failedMsg ->
-                                        viewModel.onEvent(ChatUiEvent.OnFailedMessageClicked(failedMsg))
-                                    },
-                                    onLongClick = {
-                                        selectedMessageForMenu = msg
-                                        isAttachmentMenuOpen = false
-                                        isEmojiPanelOpen = false
-                                        isTransportSelectorOpen = false
-                                    },
-                                    onReactionClick = { reaction ->
-                                        val currentList = messageReactions.getOrPut(msg.packetId) { mutableListOf() }
-                                        if (currentList.contains(reaction)) {
-                                            currentList.remove(reaction)
-                                        } else {
-                                            currentList.add(reaction)
+                                    } else {
+                                        SwipeToReplyContainer(
+                                            isOutgoing = msg.isOutgoing,
+                                            onReply = {
+                                                replyingMessage = msg
+                                                viewModel.onEvent(ChatUiEvent.SetReplyingMessage(msg))
+                                            }
+                                        ) {
+                                            if (msg.messageType == MessageType.VOICE || msg.messageType == MessageType.AUDIO) {
+                                                NexaVoiceNoteBubble(
+                                                    message = msg,
+                                                    isFirstInGroup = isFirstInGroup,
+                                                    isLastInGroup = isLastInGroup,
+                                                    reactions = reactions,
+                                                    isHighlighted = uiState.highlightedMessageId == msg.packetId ||
+                                                            selectedMessageForMenu?.packetId == msg.packetId,
+                                                    originalQuotedMessage = originalQuoted,
+                                                    onQuotedMessageClick = { targetPacketId ->
+                                                        val targetIndex = timelineItems.indexOfFirst {
+                                                            it is ChatTimelineItem.TextMessageItem && it.message.packetId == targetPacketId
+                                                        }
+                                                        if (targetIndex >= 0) {
+                                                            coroutineScope.launch {
+                                                                listState.animateScrollToItem(targetIndex)
+                                                            }
+                                                            viewModel.onEvent(ChatUiEvent.HighlightMessage(targetPacketId))
+                                                        } else {
+                                                            coroutineScope.launch {
+                                                                snackbarHostState.showSnackbar("Original message is no longer available")
+                                                            }
+                                                        }
+                                                    },
+                                                    onFailedClick = { failedMsg ->
+                                                        viewModel.onEvent(ChatUiEvent.OnFailedMessageClicked(failedMsg))
+                                                    },
+                                                    onLongClick = {
+                                                        selectedMessageForMenu = msg
+                                                        isAttachmentMenuOpen = false
+                                                        isEmojiPanelOpen = false
+                                                    },
+                                                    onReactionClick = { reaction ->
+                                                        val currentList = messageReactions.getOrPut(msg.packetId) { mutableListOf() }
+                                                        if (currentList.contains(reaction)) {
+                                                            currentList.remove(reaction)
+                                                        } else {
+                                                            currentList.add(reaction)
+                                                        }
+                                                    }
+                                                )
+                                            } else {
+                                                NexaMessageBubble(
+                                                    message = msg,
+                                                    isFirstInGroup = isFirstInGroup,
+                                                    isLastInGroup = isLastInGroup,
+                                                    reactions = reactions,
+                                                    isHighlighted = uiState.highlightedMessageId == msg.packetId ||
+                                                            selectedMessageForMenu?.packetId == msg.packetId,
+                                                    originalQuotedMessage = originalQuoted,
+                                                    textScale = chatsSettings.fontSize.scale,
+                                                    highContrast = accessibilitySettings.highContrastMessages,
+                                                    onQuotedMessageClick = { targetPacketId ->
+                                                        val targetIndex = timelineItems.indexOfFirst {
+                                                            it is ChatTimelineItem.TextMessageItem && it.message.packetId == targetPacketId
+                                                        }
+                                                        if (targetIndex >= 0) {
+                                                            coroutineScope.launch {
+                                                                listState.animateScrollToItem(targetIndex)
+                                                            }
+                                                            viewModel.onEvent(ChatUiEvent.HighlightMessage(targetPacketId))
+                                                        } else {
+                                                            coroutineScope.launch {
+                                                                snackbarHostState.showSnackbar("Original message is no longer available")
+                                                            }
+                                                        }
+                                                    },
+                                                    onFailedClick = { failedMsg ->
+                                                        viewModel.onEvent(ChatUiEvent.OnFailedMessageClicked(failedMsg))
+                                                    },
+                                                    onLongClick = {
+                                                        selectedMessageForMenu = msg
+                                                        isAttachmentMenuOpen = false
+                                                        isEmojiPanelOpen = false
+                                                    },
+                                                    onReactionClick = { reaction ->
+                                                        val currentList = messageReactions.getOrPut(msg.packetId) { mutableListOf() }
+                                                        if (currentList.contains(reaction)) {
+                                                            currentList.remove(reaction)
+                                                        } else {
+                                                            currentList.add(reaction)
+                                                        }
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Direct P2P File Transfer Cards
-                val transfers = transferUiState?.conversationTransfers.orEmpty()
-                if (transfers.isNotEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        transfers.forEach { transfer ->
-                            TransferProgressCard(
-                                transfer = transfer,
-                                speedMBps = transferUiState?.transferSpeeds?.get(transfer.transferId),
-                                etaSeconds = transferUiState?.transferEtas?.get(transfer.transferId),
-                                onPause = { transferViewModel?.onEvent(TransferUiEvent.PauseTransfer(it)) },
-                                onResume = { transferViewModel?.onEvent(TransferUiEvent.ResumeTransfer(it)) },
-                                onCancel = { transferViewModel?.onEvent(TransferUiEvent.CancelTransfer(it)) },
-                                onOpen = openVerifiedFile,
-                                onSaveToDevice = saveVerifiedFileToDevice,
-                                onShredQuarantine = { transferViewModel?.onEvent(TransferUiEvent.ShredQuarantine(it)) },
-                                onAcceptOffer = { transferViewModel?.onEvent(TransferUiEvent.AcceptOffer(it)) },
-                                onRelease = { id, authorization ->
-                                    transferViewModel?.onEvent(TransferUiEvent.ReleaseTransfer(id, authorization))
                                 }
-                            )
+                                is ChatTimelineItem.MediaTransferItem -> {
+                                    val transfer = item.transfer
+                                    val transferKey = "transfer_${transfer.transferId}"
+                                    val trReactions = messageReactions[transferKey].orEmpty()
+                                    MediaTransferBubble(
+                                        transfer = transfer,
+                                        speedMBps = transferUiState?.transferSpeeds?.get(transfer.transferId),
+                                        reactions = trReactions,
+                                        onReactionClick = { emoji ->
+                                            val list = messageReactions.getOrPut(transferKey) { mutableListOf() }
+                                            if (list.contains(emoji)) {
+                                                list.remove(emoji)
+                                            } else {
+                                                list.add(emoji)
+                                            }
+                                        },
+                                        onAccept = { transferViewModel?.onEvent(TransferUiEvent.AcceptOffer(transfer.transferId)) },
+                                        onDecline = { transferViewModel?.onEvent(TransferUiEvent.DeclineOffer(transfer.transferId)) },
+                                        onOpenOrSave = {
+                                            if (transfer.isIncoming && transfer.status == "SCAN_PASSED" && transfer.securityState == "WAITING_FOR_USER_ACCEPTANCE") {
+                                                transferViewModel?.onEvent(
+                                                    TransferUiEvent.ReleaseTransfer(
+                                                        transfer.transferId,
+                                                        com.nexa.app.core.security.ReleaseAuthorization.CLEAN_NORMAL
+                                                    )
+                                                )
+                                            } else {
+                                                openVerifiedFile(transfer)
+                                            }
+                                        },
+                                        onPause = { transferViewModel?.onEvent(TransferUiEvent.PauseTransfer(transfer.transferId)) },
+                                        onResume = { transferViewModel?.onEvent(TransferUiEvent.ResumeTransfer(transfer.transferId)) },
+                                        onCancel = { transferViewModel?.onEvent(TransferUiEvent.CancelTransfer(transfer.transferId)) },
+                                        onDelete = { transferViewModel?.onEvent(TransferUiEvent.ShredQuarantine(transfer.transferId)) },
+                                        onLongClick = {
+                                            selectedTransferForMenu = transfer
+                                            isAttachmentMenuOpen = false
+                                            isEmojiPanelOpen = false
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1293,15 +1650,24 @@ fun ChatScreen(
                         text = uiState.inputText,
                         onTextChanged = { viewModel.onEvent(ChatUiEvent.OnInputTextChanged(it)) },
                         onSendClicked = {
-                            viewModel.onEvent(ChatUiEvent.SendMessage)
-                            replyingMessage = null
+                            val editing = editingMessage
+                            if (editing != null) {
+                                val trimmed = uiState.inputText.trim()
+                                if (trimmed.isNotBlank() && trimmed != editing.plainTextContent.trim()) {
+                                    viewModel.onEvent(ChatUiEvent.EditMessage(editing.packetId, trimmed))
+                                }
+                                editingMessage = null
+                                viewModel.onEvent(ChatUiEvent.OnInputTextChanged(""))
+                            } else {
+                                viewModel.onEvent(ChatUiEvent.SendMessage)
+                                replyingMessage = null
+                            }
                         },
                         onEmojiToggle = {
                             isEmojiPanelOpen = !isEmojiPanelOpen
                             if (isEmojiPanelOpen) {
                                 keyboardController?.hide()
                                 isAttachmentMenuOpen = false
-                                isTransportSelectorOpen = false
                                 selectedMessageForMenu = null
                             }
                         },
@@ -1311,7 +1677,6 @@ fun ChatScreen(
                             if (isAttachmentMenuOpen) {
                                 keyboardController?.hide()
                                 isEmojiPanelOpen = false
-                                isTransportSelectorOpen = false
                                 selectedMessageForMenu = null
                             }
                         },
@@ -1326,14 +1691,40 @@ fun ChatScreen(
                             replyingMessage = null
                             viewModel.onEvent(ChatUiEvent.CancelReply)
                         },
+                        editingMessage = editingMessage,
+                        onCancelEdit = {
+                            editingMessage = null
+                            viewModel.onEvent(ChatUiEvent.OnInputTextChanged(""))
+                        },
                         isRecordingVoice = isVoiceRecording,
-                        onStartVoiceRecording = { isVoiceRecording = true },
-                        onCancelVoiceRecording = { isVoiceRecording = false },
+                        onStartVoiceRecording = { startVoiceRecording() },
+                        onCancelVoiceRecording = {
+                            isVoiceRecording = false
+                            voiceRecorderEngine.cancelRecording()
+                        },
                         onSendVoiceRecording = {
                             isVoiceRecording = false
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Voice note encrypted and sent.")
+                            val result = voiceRecorderEngine.stopRecording()
+                            if (result != null) {
+                                viewModel.onEvent(
+                                    ChatUiEvent.SendVoiceNote(
+                                        filePath = result.audioFile.absolutePath,
+                                        durationMs = result.durationMs,
+                                        waveform = result.waveform
+                                    )
+                                )
                             }
+                        },
+                        voiceRecorderEngine = voiceRecorderEngine,
+                        onSendVoiceNote = { file, durationMs, waveform ->
+                            isVoiceRecording = false
+                            viewModel.onEvent(
+                                ChatUiEvent.SendVoiceNote(
+                                    filePath = file.absolutePath,
+                                    durationMs = durationMs,
+                                    waveform = waveform
+                                )
+                            )
                         },
                         onScheduleClicked = {
                             viewModel.onEvent(ChatUiEvent.SetScheduleDialogVisible(true))
@@ -1401,6 +1792,21 @@ fun ChatScreen(
                 }
             }
 
+            // In-Chat Floating Bubble for Ghost Screenshot (Case B)
+            val pendingBubbles by GhostSessionManager.getInstance().pendingScreenshotBubbles.collectAsState()
+            val activeScreenshotBubble = pendingBubbles[conversationId]
+            if (activeScreenshotBubble != null && !activeScreenshotBubble.isDismissed) {
+                GhostScreenshotFloatingBubble(
+                    bubble = activeScreenshotBubble,
+                    onDismiss = {
+                        GhostSessionManager.getInstance().dismissScreenshotBubble(conversationId)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 76.dp, end = 16.dp)
+                )
+            }
+
             // Floating 3-Dot Overflow Menu
             if (isOverflowMenuOpen) {
                 Box(
@@ -1417,6 +1823,12 @@ fun ChatScreen(
                         onActionSelected = { action ->
                             isOverflowMenuOpen = false
                             when (action) {
+                                ChatOverflowAction.ENTER_GHOST_CHAT -> {
+                                    isGhostModeActive = true
+                                }
+                                ChatOverflowAction.LEAVE_GHOST_CHAT -> {
+                                    isGhostModeActive = false
+                                }
                                 ChatOverflowAction.VIEW_PROFILE -> {
                                     if (onNavigateToProfile != null) {
                                         onNavigateToProfile(participantNxId, conversationId)
@@ -1485,56 +1897,23 @@ fun ChatScreen(
                 }
             }
 
-            // Floating Transport Selector Modal
-            if (isTransportSelectorOpen) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.5f))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { isTransportSelectorOpen = false },
-                    contentAlignment = Alignment.Center
-                ) {
-                    val currentTransportOption = when (uiState.selectedTransport) {
-                        TransportType.INTERNET -> NexaTransportOption.INTERNET
-                        TransportType.DATA_SMS -> NexaTransportOption.SMS
-                        TransportType.DTN_MESH -> NexaTransportOption.MESH_BLUETOOTH
-                    }
 
-                    NexaTransportSelector(
-                        currentOption = currentTransportOption,
-                        isSmsSupported = true,
-                        onOptionSelected = { option ->
-                            isTransportSelectorOpen = false
-                            when (option) {
-                                NexaTransportOption.INTERNET -> viewModel.onEvent(ChatUiEvent.SetTransport(TransportType.INTERNET))
-                                NexaTransportOption.SMS -> {
-                                    // Encrypted SMS fallback: eligibility, encryption and consent live in the sheet.
-                                    viewModel.onEvent(ChatUiEvent.OpenSmsFallback)
-                                }
-                                NexaTransportOption.MESH_BLUETOOTH -> viewModel.onEvent(ChatUiEvent.SetTransport(TransportType.DTN_MESH))
-                                NexaTransportOption.AUTO -> {
-                                    viewModel.onEvent(ChatUiEvent.SetTransport(TransportType.INTERNET))
-                                    coroutineScope.launch {
-                                        snackbarHostState.showSnackbar("Auto Transport Routing Enabled")
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier.padding(horizontal = 24.dp)
-                    )
-                }
-            }
 
-            // Message Long-Press Context Menu & Reaction Bar
+            // iOS/Liquid-Glass Spotlight Mode Overlay for Text Messages (96991.jpg)
             if (selectedMessageForMenu != null) {
                 val selectedMsg = selectedMessageForMenu!!
+                val isOutgoing = selectedMsg.isOutgoing
+                val bubbleAlignment = if (isOutgoing) Alignment.End else Alignment.Start
+                val originalQuoted = remember(selectedMsg, uiState.messages) {
+                    if (selectedMsg.replyToMessageId != null) {
+                        uiState.messages.find { it.packetId == selectedMsg.replyToMessageId }
+                    } else null
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.55f))
+                        .background(Color.Black.copy(alpha = spotlightScrimAlpha))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -1542,11 +1921,56 @@ fun ChatScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 24.dp)
+                            .graphicsLayer {
+                                scaleX = spotlightScale
+                                scaleY = spotlightScale
+                            }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { /* Consume clicks inside stack */ },
+                        horizontalAlignment = bubbleAlignment
                     ) {
-                        // Quick Reaction Bar
+                        // 1. Top — Sharp Elevated Replica of Selected Bubble
+                        Box(
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        ) {
+                            if (selectedMsg.messageType == MessageType.VOICE || selectedMsg.messageType == MessageType.AUDIO) {
+                                NexaVoiceNoteBubble(
+                                    message = selectedMsg,
+                                    isFirstInGroup = true,
+                                    isLastInGroup = true,
+                                    reactions = messageReactions[selectedMsg.packetId].orEmpty(),
+                                    isHighlighted = true,
+                                    originalQuotedMessage = originalQuoted,
+                                    onLongClick = null,
+                                    onReactionClick = null
+                                )
+                            } else {
+                                NexaMessageBubble(
+                                    message = selectedMsg,
+                                    isFirstInGroup = true,
+                                    isLastInGroup = true,
+                                    reactions = messageReactions[selectedMsg.packetId].orEmpty(),
+                                    isHighlighted = true,
+                                    originalQuotedMessage = originalQuoted,
+                                    textScale = chatsSettings.fontSize.scale,
+                                    highContrast = accessibilitySettings.highContrastMessages,
+                                    onLongClick = null,
+                                    onReactionClick = null
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // 2. Middle — Floating Dark-Slate Glass Emoji Reaction Pill
                         NexaReactionPicker(
+                            selectedReaction = messageReactions[selectedMsg.packetId]?.lastOrNull(),
                             onReactionSelect = { emoji ->
                                 viewModel.onEvent(ChatUiEvent.ToggleReaction(selectedMsg.packetId, emoji))
                                 val list = messageReactions.getOrPut(selectedMsg.packetId) { mutableListOf() }
@@ -1556,10 +1980,13 @@ fun ChatScreen(
                                     list.add(emoji)
                                 }
                                 selectedMessageForMenu = null
-                            }
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp)
                         )
 
-                        // Context Menu (6 items)
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // 3. Bottom — Floating Context Action Menu Card
                         NexaMessageContextMenu(
                             message = selectedMsg,
                             isPinned = selectedMsg.isPinned,
@@ -1579,6 +2006,12 @@ fun ChatScreen(
                                             snackbarHostState.showSnackbar("Copied to clipboard")
                                         }
                                     }
+                                    ContextMenuAction.EDIT -> {
+                                        editingMessage = selectedMsg
+                                        replyingMessage = null
+                                        viewModel.onEvent(ChatUiEvent.CancelReply)
+                                        viewModel.onEvent(ChatUiEvent.OnInputTextChanged(selectedMsg.plainTextContent))
+                                    }
                                     ContextMenuAction.FORWARD -> {
                                         coroutineScope.launch {
                                             snackbarHostState.showSnackbar("Forwarding message: ${selectedMsg.plainTextContent.take(20)}...")
@@ -1592,31 +2025,244 @@ fun ChatScreen(
                                         }
                                     }
                                     ContextMenuAction.MESSAGE_INFO -> {
-                                        coroutineScope.launch {
-                                            snackbarHostState.showSnackbar(
-                                                "Transport: ${selectedMsg.transportType} | Status: ${selectedMsg.status}"
-                                            )
-                                        }
+                                        showMessageInfoDialog = selectedMsg
                                     }
                                     ContextMenuAction.DELETE -> {
                                         messageToDelete = selectedMsg
                                     }
                                 }
                             },
-                            onDismiss = { selectedMessageForMenu = null }
+                            onDismiss = { selectedMessageForMenu = null },
+                            modifier = Modifier.padding(horizontal = 12.dp)
                         )
                     }
                 }
             }
         }
 
-        // Secure File Pre-Share Verification Dialog (Gate 1 Preview)
-        val pendingPreview = transferUiState?.pendingPreview
-        if (pendingPreview != null) {
-            FilePreSharePreviewDialog(
-                preview = pendingPreview,
-                onConfirmSend = { transferViewModel?.onEvent(TransferUiEvent.ConfirmSendPreview) },
-                onDismiss = { transferViewModel?.onEvent(TransferUiEvent.DismissPreview) }
+        // iOS/Liquid-Glass Spotlight Mode Overlay for Media/File Transfers (96991.jpg)
+        if (selectedTransferForMenu != null) {
+            val selectedTr = selectedTransferForMenu!!
+            val transferKey = "transfer_${selectedTr.transferId}"
+            val isOutgoing = !selectedTr.isIncoming
+            val bubbleAlignment = if (isOutgoing) Alignment.End else Alignment.Start
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = spotlightScrimAlpha))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { selectedTransferForMenu = null },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 24.dp)
+                        .graphicsLayer {
+                            scaleX = spotlightScale
+                            scaleY = spotlightScale
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { /* Consume clicks inside stack */ },
+                    horizontalAlignment = bubbleAlignment
+                ) {
+                    // 1. Top — Sharp Elevated Replica of Selected File/Media Bubble
+                    Box(
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    ) {
+                        MediaTransferBubble(
+                            transfer = selectedTr,
+                            speedMBps = transferUiState?.transferSpeeds?.get(selectedTr.transferId),
+                            reactions = messageReactions[transferKey].orEmpty(),
+                            onAccept = { transferViewModel?.onEvent(TransferUiEvent.AcceptOffer(selectedTr.transferId)) },
+                            onDecline = { transferViewModel?.onEvent(TransferUiEvent.DeclineOffer(selectedTr.transferId)) },
+                            onOpenOrSave = {
+                                selectedTransferForMenu = null
+                                openVerifiedFile(selectedTr)
+                            },
+                            onPause = {},
+                            onResume = {},
+                            onCancel = {},
+                            onDelete = {},
+                            onLongClick = null,
+                            onReactionClick = null
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // 2. Middle — Floating Dark-Slate Glass Emoji Reaction Pill
+                    NexaReactionPicker(
+                        selectedReaction = messageReactions[transferKey]?.lastOrNull(),
+                        onReactionSelect = { emoji ->
+                            val list = messageReactions.getOrPut(transferKey) { mutableListOf() }
+                            if (list.contains(emoji)) {
+                                list.remove(emoji)
+                            } else {
+                                list.add(emoji)
+                            }
+                            selectedTransferForMenu = null
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // 3. Bottom — Floating Context Action Menu Card
+                    NexaTransferContextMenu(
+                        transfer = selectedTr,
+                        onActionSelected = { action ->
+                            selectedTransferForMenu = null
+                            when (action) {
+                                TransferContextMenuAction.REPLY -> {
+                                    val syntheticMsg = Message(
+                                        packetId = transferKey,
+                                        conversationId = selectedTr.conversationId,
+                                        senderNxId = if (selectedTr.isIncoming) participantNxId else "You",
+                                        recipientNxId = if (selectedTr.isIncoming) "You" else participantNxId,
+                                        plainTextContent = if (!selectedTr.caption.isNullOrBlank()) "📎 ${selectedTr.fileName}: ${selectedTr.caption}" else "📎 ${selectedTr.fileName}",
+                                        status = MessageStatus.DELIVERED,
+                                        timestamp = selectedTr.timestamp,
+                                        isOutgoing = !selectedTr.isIncoming,
+                                        transportType = TransportType.INTERNET,
+                                        messageType = MessageType.FILE
+                                    )
+                                    replyingMessage = syntheticMsg
+                                    viewModel.onEvent(ChatUiEvent.SetReplyingMessage(syntheticMsg))
+                                }
+                                TransferContextMenuAction.COPY -> {
+                                    val textToCopy = if (!selectedTr.caption.isNullOrBlank()) {
+                                        selectedTr.caption
+                                    } else {
+                                        selectedTr.fileName
+                                    }
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("NEXA Media", textToCopy))
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar("Copied to clipboard")
+                                    }
+                                }
+                                TransferContextMenuAction.FORWARD -> {
+                                    val isSafe = selectedTr.securityState == "SAFE" ||
+                                            selectedTr.securityState == "RELEASED" ||
+                                            selectedTr.status == "COMPLETED" ||
+                                            selectedTr.status == "SCAN_PASSED"
+                                    if (isSafe) {
+                                        coroutineScope.launch {
+                                            snackbarHostState.showSnackbar("Forwarding ${selectedTr.fileName}...")
+                                        }
+                                    } else {
+                                        coroutineScope.launch {
+                                            snackbarHostState.showSnackbar("Threat Guard: Cannot forward unverified or quarantined file")
+                                        }
+                                    }
+                                }
+                                TransferContextMenuAction.PIN -> {
+                                    val syntheticMsg = Message(
+                                        packetId = transferKey,
+                                        conversationId = selectedTr.conversationId,
+                                        senderNxId = if (selectedTr.isIncoming) participantNxId else "You",
+                                        recipientNxId = if (selectedTr.isIncoming) "You" else participantNxId,
+                                        plainTextContent = if (!selectedTr.caption.isNullOrBlank()) "📎 ${selectedTr.fileName}: ${selectedTr.caption}" else "📎 ${selectedTr.fileName}",
+                                        status = MessageStatus.DELIVERED,
+                                        timestamp = selectedTr.timestamp,
+                                        isOutgoing = !selectedTr.isIncoming,
+                                        transportType = TransportType.INTERNET,
+                                        messageType = MessageType.FILE
+                                    )
+                                    viewModel.onEvent(ChatUiEvent.RequestPinMessage(syntheticMsg))
+                                }
+                                TransferContextMenuAction.MESSAGE_INFO -> {
+                                    showTransferInfoDialog = selectedTr
+                                }
+                                TransferContextMenuAction.SAVE -> {
+                                    val isSafe = selectedTr.securityState == "SAFE" ||
+                                            selectedTr.securityState == "RELEASED" ||
+                                            selectedTr.status == "COMPLETED" ||
+                                            selectedTr.status == "SCAN_PASSED"
+                                    if (!isSafe) {
+                                        coroutineScope.launch {
+                                            snackbarHostState.showSnackbar("Threat Guard: Cannot save unverified or quarantined file")
+                                        }
+                                    } else {
+                                        saveTransferToDownloads(context, selectedTr) { success, msg ->
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar(msg)
+                                            }
+                                        }
+                                    }
+                                }
+                                TransferContextMenuAction.DELETE -> {
+                                    transferToDelete = selectedTr
+                                }
+                            }
+                        },
+                        onDismiss = { selectedTransferForMenu = null },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                }
+            }
+        }
+
+        // Centered Text Message Info Modal Dialog
+        showMessageInfoDialog?.let { msg: Message ->
+            TextMessageInfoDialog(
+                message = msg,
+                onDismiss = { showMessageInfoDialog = null }
+            )
+        }
+
+        // Centered Media & File Transfer Info Modal Dialog
+        showTransferInfoDialog?.let { tr: TransferEntity ->
+            MediaTransferInfoDialog(
+                transfer = tr,
+                onDismiss = { showTransferInfoDialog = null }
+            )
+        }
+
+        // Delete & Shred Transfer Confirmation Dialog
+        transferToDelete?.let { tr ->
+            NexaDeleteTransferDialog(
+                fileName = tr.fileName,
+                isOutgoing = !tr.isIncoming,
+                onDelete = {
+                    val toDelete = tr
+                    transferToDelete = null
+                    transferViewModel?.onEvent(TransferUiEvent.ShredQuarantine(toDelete.transferId))
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("File ${toDelete.fileName} deleted and shredded")
+                    }
+                },
+                onDismiss = { transferToDelete = null }
+            )
+        }
+
+        // Full-Screen Media Composer (WhatsApp-Style with immediate Send)
+        activeMediaComposerPayload?.let { payload ->
+            MediaComposerScreen(
+                payload = payload,
+                recipientName = uiState.participantName.ifBlank { uiState.participantNxId },
+                onSend = { finalUri, finalFileName, finalSize, caption, isOriginalQuality ->
+                    activeMediaComposerPayload = null
+                    transferViewModel?.onEvent(
+                        TransferUiEvent.InitiateTransfer(
+                            conversationId = conversationId,
+                            recipientNxId = participantNxId,
+                            uri = finalUri,
+                            fileName = finalFileName,
+                            fileSizeBytes = finalSize,
+                            caption = caption.takeIf { it.isNotBlank() },
+                            isOriginalQuality = isOriginalQuality
+                        )
+                    )
+                },
+                onDismiss = { activeMediaComposerPayload = null }
             )
         }
     }
@@ -1647,4 +2293,71 @@ private fun isVideoUri(context: Context, uri: Uri): Boolean {
     val lower = name.lowercase()
     return lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".mov") ||
             lower.endsWith(".webm") || lower.endsWith(".3gp") || lower.endsWith(".ts")
+}
+
+private fun saveTransferToDownloads(
+    context: Context,
+    transfer: TransferEntity,
+    onResult: (Boolean, String) -> Unit
+) {
+    try {
+        val resolver = context.contentResolver
+        val ext = transfer.fileName.substringAfterLast('.', "").lowercase()
+        val mime = when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "mp4" -> "video/mp4"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "mp3" -> "audio/mpeg"
+            else -> "application/octet-stream"
+        }
+
+        val contentValues = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, transfer.fileName)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/NEXA")
+            }
+        }
+
+        val destUri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+        if (destUri == null) {
+            onResult(false, "Failed to create destination file in Downloads")
+            return
+        }
+
+        val inStream = when {
+            transfer.localUri.startsWith("content://") || transfer.localUri.startsWith("android.resource://") -> {
+                resolver.openInputStream(Uri.parse(transfer.localUri))
+            }
+            transfer.localUri.startsWith("file://") -> {
+                File(Uri.parse(transfer.localUri).path ?: "").takeIf { it.exists() }?.inputStream()
+            }
+            transfer.localUri.isNotBlank() && File(transfer.localUri).exists() -> {
+                File(transfer.localUri).inputStream()
+            }
+            !transfer.quarantinePath.isNullOrBlank() && File(transfer.quarantinePath).exists() -> {
+                File(transfer.quarantinePath).inputStream()
+            }
+            else -> null
+        }
+
+        if (inStream == null) {
+            onResult(false, "Source file not found locally on device")
+            return
+        }
+
+        resolver.openOutputStream(destUri)?.use { outStream ->
+            inStream.use { input ->
+                input.copyTo(outStream)
+            }
+        }
+
+        onResult(true, "Saved ${transfer.fileName} to Downloads/NEXA")
+    } catch (e: Exception) {
+        android.util.Log.e("ChatScreen", "Error saving transfer to downloads", e)
+        onResult(false, "Error saving file: ${e.localizedMessage ?: "Unknown error"}")
+    }
 }

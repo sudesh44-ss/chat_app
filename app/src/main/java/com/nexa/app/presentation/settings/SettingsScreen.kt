@@ -58,6 +58,7 @@ enum class SettingsDestination {
 fun SettingsScreen(
     onNavigateBack: () -> Unit,
     onNavigateHome: () -> Unit,
+    onNavigateCalls: () -> Unit = {},
     onNavigateProfile: () -> Unit,
     onNavigateDestination: (SettingsDestination) -> Unit,
     modifier: Modifier = Modifier
@@ -271,6 +272,7 @@ fun SettingsScreen(
                     currentDestination = BottomNavDestination.SETTINGS,
                     showPlusButton = false,
                     onNavigateHome = onNavigateHome,
+                    onNavigateCalls = onNavigateCalls,
                     onNavigateProfile = onNavigateProfile
                 )
             }

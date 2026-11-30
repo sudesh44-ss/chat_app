@@ -77,10 +77,14 @@ fun NexaMessageComposer(
     replyingMessage: Message? = null,
     replySenderName: String? = null,
     onCancelReply: () -> Unit = {},
+    editingMessage: Message? = null,
+    onCancelEdit: () -> Unit = {},
     isRecordingVoice: Boolean = false,
     onStartVoiceRecording: () -> Unit = {},
     onCancelVoiceRecording: () -> Unit = {},
     onSendVoiceRecording: () -> Unit = {},
+    voiceRecorderEngine: com.nexa.app.core.audio.VoiceRecorderEngine? = null,
+    onSendVoiceNote: ((java.io.File, Long, List<Float>) -> Unit)? = null,
     onScheduleClicked: (() -> Unit)? = null,
     textScale: Float = 1f,
     enterToSend: Boolean = true,
@@ -120,9 +124,70 @@ fun NexaMessageComposer(
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
+        // Edit Banner
+        AnimatedVisibility(
+            visible = editingMessage != null,
+            enter = androidx.compose.animation.expandVertically() + fadeIn(),
+            exit = androidx.compose.animation.shrinkVertically() + fadeOut()
+        ) {
+            if (editingMessage != null) {
+                NexaGlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    surfaceColor = surfaceColor,
+                    elevation = 2.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.5.dp)
+                                .height(36.dp)
+                                .background(Color(0xFF34D399), RoundedCornerShape(2.dp))
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Editing message",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF34D399),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = editingMessage.plainTextContent,
+                                fontSize = 13.sp,
+                                color = contentColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onCancelEdit,
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_nexa_close),
+                                contentDescription = "Cancel Edit",
+                                tint = hintColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Reply Preview Banner
         AnimatedVisibility(
-            visible = replyingMessage != null,
+            visible = replyingMessage != null && editingMessage == null,
             enter = androidx.compose.animation.expandVertically() + fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + fadeOut()
         ) {
@@ -203,66 +268,74 @@ fun NexaMessageComposer(
 
         // Voice Recording UI or Standard Input
         if (isRecordingVoice) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Recording Container
-                NexaGlassSurface(
+            if (voiceRecorderEngine != null && onSendVoiceNote != null) {
+                VoiceRecorderBar(
+                    engine = voiceRecorderEngine,
+                    onCancel = onCancelVoiceRecording,
+                    onSend = onSendVoiceNote
+                )
+            } else {
+                Row(
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .height(52.dp),
-                    shape = RoundedCornerShape(26.dp),
-                    surfaceColor = surfaceColor,
-                    elevation = 4.dp
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
+                    // Recording Container
+                    NexaGlassSurface(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .weight(1f)
+                            .height(52.dp),
+                        shape = RoundedCornerShape(26.dp),
+                        surfaceColor = surfaceColor,
+                        elevation = 4.dp
                     ) {
-                        // Pulsing red recording dot
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(10.dp)
-                                .background(Color.Red, CircleShape)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        val minutes = recordSeconds / 60
-                        val seconds = recordSeconds % 60
-                        Text(
-                            text = String.format("%02d:%02d", minutes, seconds),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = contentColor
-                        )
-                        Spacer(modifier = Modifier.weight(1f))
-                        Text(
-                            text = "Slide to cancel",
-                            fontSize = 12.sp,
-                            color = hintColor,
-                            modifier = Modifier.clickable { onCancelVoiceRecording() }
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // Pulsing red recording dot
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .background(Color.Red, CircleShape)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            val minutes = recordSeconds / 60
+                            val seconds = recordSeconds % 60
+                            Text(
+                                text = String.format("%02d:%02d", minutes, seconds),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = contentColor
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            Text(
+                                text = "Slide to cancel",
+                                fontSize = 12.sp,
+                                color = hintColor,
+                                modifier = Modifier.clickable { onCancelVoiceRecording() }
+                            )
+                        }
+                    }
+
+                    // Send Audio Button
+                    IconButton(
+                        onClick = onSendVoiceRecording,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .background(actionButtonTint, CircleShape)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_send),
+                            contentDescription = "Send Audio",
+                            tint = Color.Black,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                }
-
-                // Send Audio Button
-                IconButton(
-                    onClick = onSendVoiceRecording,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .background(actionButtonTint, CircleShape)
-                ) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_nexa_send),
-                        contentDescription = "Send Audio",
-                        tint = Color.Black,
-                        modifier = Modifier.size(20.dp)
-                    )
                 }
             }
         } else {
@@ -332,7 +405,7 @@ fun NexaMessageComposer(
                             decorationBox = { innerTextField ->
                                 if (text.isEmpty()) {
                                     Text(
-                                        text = "Type a message...",
+                                        text = if (editingMessage != null) "Edit message..." else "Type a message...",
                                         color = hintColor,
                                         fontSize = (15f * scale).sp
                                     )
@@ -369,12 +442,15 @@ fun NexaMessageComposer(
                     }
                 }
 
-                // 3. Right circular action button (Mic when empty, Send when text present; Long-press to Schedule)
-                val isSendMode = text.isNotBlank()
+                // 3. Right circular action button (Mic when empty, Send when text present, Mint checkmark when editing; Long-press to Schedule)
+                val isEditing = editingMessage != null
+                val isSendMode = text.isNotBlank() || isEditing
+                val effectiveButtonTint = if (isEditing) Color(0xFF34D399) else actionButtonTint
+
                 NexaGlassSurface(
                     modifier = Modifier.size(46.dp),
                     shape = CircleShape,
-                    surfaceColor = actionButtonTint,
+                    surfaceColor = effectiveButtonTint,
                     elevation = 4.dp
                 ) {
                     Box(
@@ -382,14 +458,16 @@ fun NexaMessageComposer(
                             .fillMaxSize()
                             .combinedClickable(
                                 onClick = {
-                                    if (isSendMode) {
+                                    if (isEditing) {
+                                        if (text.isNotBlank()) onSendClicked()
+                                    } else if (isSendMode) {
                                         onSendClicked()
                                     } else {
                                         onStartVoiceRecording()
                                     }
                                 },
                                 onLongClick = {
-                                    if (isSendMode && onScheduleClicked != null) {
+                                    if (!isEditing && isSendMode && onScheduleClicked != null) {
                                         onScheduleClicked()
                                     }
                                 }
@@ -398,9 +476,21 @@ fun NexaMessageComposer(
                     ) {
                         Icon(
                             painter = painterResource(
-                                id = if (isSendMode) R.drawable.ic_nexa_send else R.drawable.ic_nexa_mic
+                                id = if (isEditing) {
+                                    R.drawable.ic_nexa_check
+                                } else if (isSendMode) {
+                                    R.drawable.ic_nexa_send
+                                } else {
+                                    R.drawable.ic_nexa_mic
+                                }
                             ),
-                            contentDescription = if (isSendMode) "Send (Hold to Schedule)" else "Record Voice",
+                            contentDescription = if (isEditing) {
+                                "Save Edit"
+                            } else if (isSendMode) {
+                                "Send (Hold to Schedule)"
+                            } else {
+                                "Record Voice"
+                            },
                             tint = Color.Black,
                             modifier = Modifier.size(20.dp)
                         )

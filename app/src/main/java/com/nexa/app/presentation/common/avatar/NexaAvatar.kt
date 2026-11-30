@@ -164,23 +164,40 @@ fun NexaAvatar(
                         )
                     } else {
                         isImageLoaded = false
-                        // Fallback to Priority 3: Alphabet Initial Avatar (Not clickable for photo viewer)
+                        // Fallback to Priority 3: Alphabet Initial Avatar
                         InitialAvatarView(
                             initial = fallbackInitial,
                             backgroundColor = fallbackColor,
-                            size = size
+                            size = size,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .then(
+                                    if (onPhotoClick != null) {
+                                        Modifier.clickable { onPhotoClick(fallbackInitial) }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                         )
                     }
                 }
             )
         }
         is ResolvedAvatar.InitialAvatar -> {
-            // Alphabet Avatar: NOT clickable for photo viewer
+            // Alphabet Initial Avatar (Clickable to open Quick Profile Popover)
             InitialAvatarView(
                 initial = resolved.char,
                 backgroundColor = resolved.backgroundColorHex,
                 size = size,
                 modifier = modifier
+                    .clip(CircleShape)
+                    .then(
+                        if (onPhotoClick != null) {
+                            Modifier.clickable { onPhotoClick(resolved) }
+                        } else {
+                            Modifier
+                        }
+                    )
             )
         }
     }

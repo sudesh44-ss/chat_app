@@ -30,6 +30,7 @@ import com.nexa.app.R
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.nexa.app.core.proto.PresenceStatus
 import com.nexa.app.data.local.preferences.ChatPrivacyPrefs
+import com.nexa.app.data.local.preferences.ContactInfoVisibility
 import com.nexa.app.data.local.preferences.OfflinePresenceMode
 import com.nexa.app.data.local.preferences.OnlinePrivacyMode
 import com.nexa.app.data.local.preferences.TransportRouteMode
@@ -52,6 +54,7 @@ import com.nexa.app.data.remote.dto.BlockedUserItemDto
 import com.nexa.app.domain.repository.ChatRepository
 import com.nexa.app.domain.repository.ContactRepository
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
+import com.nexa.app.presentation.settings.privacy.components.SelectedOnlineAudienceDialog
 import com.nexa.app.presentation.settings.components.SettingsActionRow
 import com.nexa.app.presentation.settings.components.SettingsCard
 import com.nexa.app.presentation.settings.components.SettingsDetailPage
@@ -157,6 +160,7 @@ private fun <T> PersonalPrivacySelectionDialog(
 fun PersonalPrivacyScreen(
     chatPrivacyPrefs: ChatPrivacyPrefs,
     chatRepository: ChatRepository? = null,
+    contactRepository: ContactRepository? = null,
     onNavigateBack: () -> Unit
 ) {
     var readReceipts by remember { mutableStateOf(chatPrivacyPrefs.readReceiptsEnabled) }
@@ -166,12 +170,20 @@ fun PersonalPrivacyScreen(
     var offlinePresenceMode by remember { mutableStateOf(chatPrivacyPrefs.offlinePresenceMode) }
     var showBadges by remember { mutableStateOf(chatPrivacyPrefs.showTransportBadges) }
     var route by remember { mutableStateOf(chatPrivacyPrefs.preferredTransportRoute) }
+    var contactVisibility by remember { mutableStateOf(chatPrivacyPrefs.contactInfoVisibility) }
+    var screenshotNotification by remember { mutableStateOf(chatPrivacyPrefs.screenshotNotificationEnabled) }
+    var selectedOnlineContacts by remember { mutableStateOf(chatPrivacyPrefs.selectedOnlineStatusContacts) }
+    val contactsList: List<com.nexa.app.data.local.entity.ContactEntity> by (
+        contactRepository?.getAllContacts() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    ).collectAsState(initial = emptyList())
 
     // Dialog state
     var showTypingDialog by remember { mutableStateOf(false) }
     var showPresenceDialog by remember { mutableStateOf(false) }
+    var showSelectedPeopleDialog by remember { mutableStateOf(false) }
     var showOfflineDialog by remember { mutableStateOf(false) }
     var showRouteDialog by remember { mutableStateOf(false) }
+    var showContactVisibilityDialog by remember { mutableStateOf(false) }
 
     SettingsDetailPage(title = "Personal Privacy", onBack = onNavigateBack) {
         SettingsInfoBanner(
@@ -205,6 +217,29 @@ fun PersonalPrivacyScreen(
             )
         }
 
+        // Setting: Who Can See My Contact Information (Selection Card)
+        SettingsCard {
+            SettingsNavRow(
+                title = "Who Can See My Contact Information",
+                subtitle = "Choose who can see your phone number and email",
+                value = contactVisibility.label,
+                onClick = { showContactVisibilityDialog = true }
+            )
+        }
+
+        // Setting: Screenshot Notifications (Toggle Card for Normal Chat)
+        SettingsCard {
+            SettingsSwitchRow(
+                title = "Screenshot Notifications",
+                subtitle = "Notify contacts when a screenshot is taken in normal chat (Ghost Chat detection is always active).",
+                checked = screenshotNotification,
+                onCheckedChange = { checked ->
+                    screenshotNotification = checked
+                    chatPrivacyPrefs.screenshotNotificationEnabled = checked
+                }
+            )
+        }
+
         // 2. Online Status Section
         SettingsSectionLabel("Online Status")
 
@@ -235,6 +270,17 @@ fun PersonalPrivacyScreen(
                 value = presenceMode.label,
                 onClick = { showPresenceDialog = true }
             )
+        }
+
+        if (showOnlineStatus && presenceMode == OnlinePrivacyMode.SELECTED_PEOPLE) {
+            SettingsCard {
+                SettingsNavRow(
+                    title = "Selected People (${selectedOnlineContacts.size})",
+                    subtitle = "Manage contacts allowed to see your online status",
+                    value = if (selectedOnlineContacts.isEmpty()) "None selected" else "${selectedOnlineContacts.size} people",
+                    onClick = { showSelectedPeopleDialog = true }
+                )
+            }
         }
 
         // 3. When I'm Offline Section
@@ -323,6 +369,11 @@ fun PersonalPrivacyScreen(
                     value = OnlinePrivacyMode.NOBODY,
                     title = "Nobody",
                     subtitle = "No one can see your online state"
+                ),
+                PersonalPrivacyOption(
+                    value = OnlinePrivacyMode.SELECTED_PEOPLE,
+                    title = "Only Selected People",
+                    subtitle = "Only chosen contacts or specific NX-IDs can see your online state"
                 )
             ),
             selectedOption = presenceMode,
@@ -335,8 +386,24 @@ fun PersonalPrivacyScreen(
                     PresenceStatus.PRESENCE_HIDDEN
                 }
                 chatRepository?.sendPresenceStatus(effectiveStatus)
+                if (selected == OnlinePrivacyMode.SELECTED_PEOPLE) {
+                    showSelectedPeopleDialog = true
+                }
             },
             onDismissRequest = { showPresenceDialog = false }
+        )
+    }
+
+    // Modal Contact Picker Dialog for Only Selected People
+    if (showSelectedPeopleDialog) {
+        SelectedOnlineAudienceDialog(
+            availableContacts = contactsList,
+            initialSelectedNxIds = selectedOnlineContacts,
+            onSaveSelected = { newSelected ->
+                selectedOnlineContacts = newSelected
+                chatPrivacyPrefs.selectedOnlineStatusContacts = newSelected
+            },
+            onDismissRequest = { showSelectedPeopleDialog = false }
         )
     }
 
@@ -404,6 +471,37 @@ fun PersonalPrivacyScreen(
                 chatPrivacyPrefs.preferredTransportRoute = selected
             },
             onDismissRequest = { showRouteDialog = false }
+        )
+    }
+
+    // Modal Selection Dialog: Who Can See My Contact Information
+    if (showContactVisibilityDialog) {
+        PersonalPrivacySelectionDialog(
+            title = "Who Can See My Contact Information",
+            subtitle = "Choose who can see your phone number and email on your profile",
+            options = listOf(
+                PersonalPrivacyOption(
+                    value = ContactInfoVisibility.CONTACTS,
+                    title = "My Contacts (Recommended)",
+                    subtitle = "Only peers saved in your device address book can see your phone number and email"
+                ),
+                PersonalPrivacyOption(
+                    value = ContactInfoVisibility.EVERYONE,
+                    title = "Everyone",
+                    subtitle = "All connected peers can view your contact information"
+                ),
+                PersonalPrivacyOption(
+                    value = ContactInfoVisibility.NOBODY,
+                    title = "Nobody",
+                    subtitle = "Hide your phone number and email from all connected peers"
+                )
+            ),
+            selectedOption = contactVisibility,
+            onOptionSelected = { selected ->
+                contactVisibility = selected
+                chatPrivacyPrefs.contactInfoVisibility = selected
+            },
+            onDismissRequest = { showContactVisibilityDialog = false }
         )
     }
 }

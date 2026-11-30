@@ -52,7 +52,9 @@ class TransferViewModel(
                         recipientNxId = event.recipientNxId,
                         fileUri = event.uri,
                         fileName = event.fileName,
-                        fileSizeBytes = event.fileSizeBytes
+                        fileSizeBytes = event.fileSizeBytes,
+                        caption = event.caption,
+                        isOriginalQuality = event.isOriginalQuality
                     )
                     result.onFailure { error ->
                         _uiState.update { it.copy(errorMessage = error.localizedMessage ?: "Failed to initiate file transfer") }

@@ -13,7 +13,8 @@ sealed class SignalingMessage(val action: String) {
         val fileHash: String,
         val senderNxId: String,
         val recipientNxId: String,
-        val senderScanStatus: String? = null
+        val senderScanStatus: String? = null,
+        val caption: String? = null
     ) : SignalingMessage(ACTION_OFFER) {
         override fun toJson(): JSONObject = JSONObject().apply {
             put("action", action)
@@ -24,6 +25,7 @@ sealed class SignalingMessage(val action: String) {
             put("sender_nx_id", senderNxId)
             put("recipient_nx_id", recipientNxId)
             senderScanStatus?.let { put("sender_scan_status", it) }
+            caption?.let { put("caption", it) }
         }
     }
 
@@ -123,7 +125,8 @@ sealed class SignalingMessage(val action: String) {
                         fileHash = json.optString("file_hash", ""),
                         senderNxId = json.getString("sender_nx_id"),
                         recipientNxId = json.getString("recipient_nx_id"),
-                        senderScanStatus = json.optString("sender_scan_status").takeIf { it.isNotBlank() }
+                        senderScanStatus = json.optString("sender_scan_status").takeIf { it.isNotBlank() },
+                        caption = json.optString("caption").takeIf { it.isNotBlank() }
                     )
                     ACTION_ACCEPT -> AcceptTransfer(
                         transferId = json.getLong("transfer_id"),

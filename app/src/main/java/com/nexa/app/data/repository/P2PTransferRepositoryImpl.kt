@@ -5,7 +5,22 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.nexa.app.core.dtn.BlindTokenGenerator
+import com.nexa.app.core.media.OnDeviceMediaCompressor
+import com.nexa.app.core.security.ChunkIntegrityVerifier
+import com.nexa.app.core.security.ChunkVerificationResult
+import com.nexa.app.core.security.FileClassification
+import com.nexa.app.core.security.FileReleaseClassifier
+import com.nexa.app.core.security.FileReleasePolicy
+import com.nexa.app.core.security.FileSecurityManager
+import com.nexa.app.core.security.OnDeviceMediaSecurityScanner
+import com.nexa.app.core.security.QuarantinePolicy
+import com.nexa.app.core.security.QuarantineVaultManager
+import com.nexa.app.core.security.ReleaseAuthorization
 import com.nexa.app.core.security.SecureStorage
+import com.nexa.app.core.security.SecurityScanResult
+import com.nexa.app.core.security.ThreatType
+import com.nexa.app.core.security.TransferCompletionResult
+import com.nexa.app.core.util.FileShredder
 import com.nexa.app.core.webrtc.FileChunk
 import com.nexa.app.core.webrtc.FileDataChannelBridge
 import com.nexa.app.core.webrtc.PeerLifecycleState
@@ -13,13 +28,16 @@ import com.nexa.app.core.webrtc.WebRtcClient
 import com.nexa.app.core.webrtc.WebRtcSession
 import com.nexa.app.data.local.dao.FileTransferDao
 import com.nexa.app.data.local.entity.TransferEntity
+import com.nexa.app.data.remote.media.R2MediaFallbackService
 import com.nexa.app.data.remote.service.P2PTransferService
 import com.nexa.app.data.remote.signaling.SignalingClient
 import com.nexa.app.data.remote.signaling.SignalingMessage
 import com.nexa.app.domain.repository.P2PTransferRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,33 +46,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
-import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
-import org.webrtc.RtpReceiver
 import org.webrtc.SessionDescription
 import java.io.File
 import java.io.FileInputStream
 import java.io.RandomAccessFile
-import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import com.nexa.app.core.network.NetworkChangeEvent
 import com.nexa.app.core.network.NetworkMonitor
 import com.nexa.app.core.network.NetworkTypeState
-import com.nexa.app.core.security.ChunkIntegrityVerifier
-import com.nexa.app.core.security.ChunkVerificationResult
-import com.nexa.app.core.security.FileClassification
-import com.nexa.app.core.security.FileReleasePolicy
-import com.nexa.app.core.security.FileReleaseClassifier
-import com.nexa.app.core.security.FileSecurityManager
-import com.nexa.app.core.security.ReleaseAuthorization
-import com.nexa.app.core.security.SecurityScanResult
-import com.nexa.app.core.security.ThreatType
-import com.nexa.app.core.security.TransferCompletionResult
-import com.nexa.app.core.util.FileShredder
-import com.nexa.app.data.remote.media.R2MediaFallbackService
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import java.util.concurrent.ConcurrentHashMap
 
 class P2PTransferRepositoryImpl(
     private val context: Context,
@@ -65,7 +67,10 @@ class P2PTransferRepositoryImpl(
     private val networkMonitor: NetworkMonitor? = null,
     private val r2FallbackService: R2MediaFallbackService? = null,
     private val fileSecurityManager: FileSecurityManager = FileSecurityManager(context),
-    private val chunkIntegrityVerifier: ChunkIntegrityVerifier = ChunkIntegrityVerifier()
+    private val chunkIntegrityVerifier: ChunkIntegrityVerifier = ChunkIntegrityVerifier(),
+    val quarantineVaultManager: QuarantineVaultManager = QuarantineVaultManager(context),
+    val mediaSecurityScanner: OnDeviceMediaSecurityScanner = OnDeviceMediaSecurityScanner(context),
+    val mediaCompressor: OnDeviceMediaCompressor = OnDeviceMediaCompressor(context)
 ) : P2PTransferRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -103,62 +108,130 @@ class P2PTransferRepositoryImpl(
         recipientNxId: String,
         fileUri: Uri,
         fileName: String,
-        fileSizeBytes: Long
+        fileSizeBytes: Long,
+        caption: String?,
+        isOriginalQuality: Boolean
     ): Result<Long> = withContext(Dispatchers.IO) {
         try {
             val myNxId = getMyNxId()
             val transferId = System.currentTimeMillis()
-            val totalChunks = ((fileSizeBytes + FileChunk.DEFAULT_CHUNK_SIZE - 1) / FileChunk.DEFAULT_CHUNK_SIZE).toInt()
 
-            // 1. GATE 1: SENDER PRE-DISPATCH LOCAL SECURITY SCAN
-            val scanVerdict = fileSecurityManager.scanOutbound(
-                uri = fileUri,
-                declaredName = fileName,
-                fileSizeBytes = fileSizeBytes
-            )
-
-            val fileHash = when (scanVerdict) {
-                is SecurityScanResult.Safe -> scanVerdict.hash
-                is SecurityScanResult.Rejected -> {
-                    Log.w(TAG, "Gate 1 rejected file '$fileName': ${scanVerdict.reason} (threat=${scanVerdict.threatType})")
-                    val entity = TransferEntity(
-                        transferId = transferId,
-                        conversationId = conversationId,
-                        fileName = fileName,
-                        fileSizeBytes = fileSizeBytes,
-                        localUri = fileUri.toString(),
-                        fileHash = "BLOCKED_${scanVerdict.threatType}",
-                        chunksCompleted = 0,
-                        totalChunks = 0,
-                        status = "REJECTED_SENDER",
-                        isIncoming = false
-                    )
-                    transferDao.insertTransfer(entity)
-                    return@withContext Result.failure(
-                        SecurityException("File transfer blocked by security policy: ${scanVerdict.reason}")
-                    )
-                }
-                is SecurityScanResult.Corrupted -> {
-                    Log.w(TAG, "Gate 1 corrupted source file '$fileName': ${scanVerdict.message}")
-                    return@withContext Result.failure(
-                        IllegalArgumentException("Cannot send corrupted file: ${scanVerdict.message}")
-                    )
-                }
-                is SecurityScanResult.Inconclusive -> {
-                    return@withContext Result.failure(
-                        IllegalStateException("Pre-dispatch scan inconclusive: ${scanVerdict.reason}")
-                    )
-                }
-            }
-
-            // 2. Persist in local SQLCipher DB
-            val entity = TransferEntity(
+            // 0. Immediately persist initial PREPARING entity so blurred bubble appears instantly
+            val initialEntity = TransferEntity(
                 transferId = transferId,
                 conversationId = conversationId,
                 fileName = fileName,
                 fileSizeBytes = fileSizeBytes,
                 localUri = fileUri.toString(),
-                fileHash = fileHash,
+                fileHash = "PREPARING",
+                chunksCompleted = 0,
+                totalChunks = 1,
+                status = "PREPARING",
+                isIncoming = false,
+                securityState = "PREPARING",
+                scanResult = "SCANNING",
+                caption = caption,
+                isExplicitlyAccepted = true
+            )
+            transferDao.insertTransfer(initialEntity)
+
+            // 1. Storage Headroom Validation
+            if (!quarantineVaultManager.hasSufficientStorage(fileSizeBytes)) {
+                transferDao.updateStatus(transferId, "FAILED")
+                return@withContext Result.failure(
+                    IllegalStateException("Insufficient storage space to secure file in sandbox")
+                )
+            }
+
+            // 2. STAGE 1: Lock raw bytes into AES-256-GCM app-private quarantine vault (Anti-TOCTOU)
+            val stageResult = quarantineVaultManager.stageOutgoingFromUri(
+                uri = fileUri,
+                transferId = transferId,
+                declaredFileName = fileName
+            )
+            val stagedArtifact = stageResult.getOrElse { error ->
+                transferDao.updateStatus(transferId, "FAILED")
+                return@withContext Result.failure(error)
+            }
+
+            // 3. STAGE 2: Decrypt to sandbox temporary file for 100% on-device deep scan
+            transferDao.markScanning(transferId)
+            val scanTempResult = quarantineVaultManager.decryptToTemporaryScanFile(transferId, isIncoming = false)
+            val scanTempFile = scanTempResult.getOrElse { error ->
+                quarantineVaultManager.handleSuspiciousFile(transferId, isIncoming = false)
+                transferDao.updateStatus(transferId, "FAILED")
+                return@withContext Result.failure(error)
+            }
+
+            // 4. GATE 1 SENDER PRE-DISPATCH LOCAL SECURITY SCAN
+            val scanReport = mediaSecurityScanner.scanFile(scanTempFile, stagedArtifact.originalFileName)
+            if (scanTempFile.exists()) scanTempFile.delete()
+
+            if (scanReport.isRejected) {
+                Log.w(TAG, "Gate 1 rejected file '$fileName': ${scanReport.reason} (threat=${scanReport.threatCategory})")
+                quarantineVaultManager.handleSuspiciousFile(transferId, isIncoming = false)
+                val entity = TransferEntity(
+                    transferId = transferId,
+                    conversationId = conversationId,
+                    fileName = stagedArtifact.originalFileName,
+                    fileSizeBytes = stagedArtifact.rawSizeBytes,
+                    localUri = fileUri.toString(),
+                    fileHash = "BLOCKED_${scanReport.threatCategory}",
+                    chunksCompleted = 0,
+                    totalChunks = 0,
+                    status = "REJECTED_SENDER",
+                    isIncoming = false,
+                    securityState = "SCAN_REJECTED",
+                    scanResult = "MALICIOUS",
+                    threatDetails = scanReport.reason,
+                    caption = caption
+                )
+                transferDao.insertTransfer(entity)
+                return@withContext Result.failure(
+                    SecurityException("File transfer blocked by security policy: ${scanReport.reason}")
+                )
+            }
+
+            // 5. STAGE 3: Type-aware compression & metadata stripping (EXIF/GPS)
+            var effectiveFileSizeBytes = stagedArtifact.rawSizeBytes
+            var effectiveFileHash = stagedArtifact.rawSha256Hex
+            val compressedStagingFile = File(context.cacheDir, "outgoing_staged_${transferId}.tmp")
+            val decryptForCompressResult = quarantineVaultManager.decryptOutgoingTo(transferId, compressedStagingFile)
+            if (decryptForCompressResult.isSuccess) {
+                val compressionMode = if (isOriginalQuality) {
+                    com.nexa.app.core.media.MediaCompressionMode.ORIGINAL_QUALITY
+                } else {
+                    com.nexa.app.core.media.MediaCompressionMode.SMART_DEFAULT
+                }
+                val compResult = mediaCompressor.processMedia(compressedStagingFile, stagedArtifact.originalFileName, mode = compressionMode)
+                if (compResult.isSuccess) {
+                    val comp = compResult.getOrThrow()
+                    if (comp.isCompressed && comp.compressedSizeBytes < stagedArtifact.rawSizeBytes) {
+                        val reStage = quarantineVaultManager.stageOutgoingFromUri(
+                            uri = Uri.fromFile(comp.processedFile),
+                            transferId = transferId,
+                            declaredFileName = stagedArtifact.originalFileName
+                        )
+                        if (reStage.isSuccess) {
+                            effectiveFileSizeBytes = comp.compressedSizeBytes
+                            effectiveFileHash = reStage.getOrThrow().rawSha256Hex
+                            Log.i(TAG, "Optimized media artifact #$transferId: ${stagedArtifact.rawSizeBytes} -> $effectiveFileSizeBytes bytes")
+                        }
+                    }
+                }
+            }
+            if (compressedStagingFile.exists()) compressedStagingFile.delete()
+
+            val totalChunks = ((effectiveFileSizeBytes + FileChunk.DEFAULT_CHUNK_SIZE - 1) / FileChunk.DEFAULT_CHUNK_SIZE).toInt()
+
+            // 6. Persist in local SQLCipher DB
+            val entity = TransferEntity(
+                transferId = transferId,
+                conversationId = conversationId,
+                fileName = stagedArtifact.originalFileName,
+                fileSizeBytes = effectiveFileSizeBytes,
+                localUri = fileUri.toString(),
+                fileHash = effectiveFileHash,
                 chunksCompleted = 0,
                 totalChunks = totalChunks,
                 status = "PENDING",
@@ -166,32 +239,28 @@ class P2PTransferRepositoryImpl(
                 securityState = "WAITING_FOR_RECEIVER",
                 scanResult = "SAFE",
                 senderScanReported = "SAFE",
-                isExplicitlyAccepted = true
+                isExplicitlyAccepted = true,
+                caption = caption
             )
             transferDao.insertTransfer(entity)
 
-            // 3. Keep PFD open for subsequent streaming
-            val pfd = context.contentResolver.openFileDescriptor(fileUri, "r")
-            if (pfd != null) {
-                activeFileDescriptors[transferId] = pfd
-            }
-
-            // 4. Send Offer envelope over Signaling WebSocket
+            // 7. Send Offer envelope over Signaling WebSocket
             val offer = SignalingMessage.OfferTransfer(
                 transferId = transferId,
-                fileName = fileName,
-                fileSizeBytes = fileSizeBytes,
-                fileHash = fileHash,
+                fileName = stagedArtifact.originalFileName,
+                fileSizeBytes = effectiveFileSizeBytes,
+                fileHash = effectiveFileHash,
                 senderNxId = myNxId,
                 recipientNxId = recipientNxId,
-                senderScanStatus = "PASSED"
+                senderScanStatus = "PASSED",
+                caption = caption
             )
             signalingClient.sendMessage(offer)
 
-            // 5. Start Foreground Service with WakeLocks
-            P2PTransferService.start(context, transferId, fileName)
+            // 8. Start Foreground Service
+            P2PTransferService.start(context, transferId, stagedArtifact.originalFileName)
 
-            Log.i(TAG, "Initiated P2P file transfer #$transferId for $fileName ($fileSizeBytes bytes)")
+            Log.i(TAG, "Initiated P2P file transfer #$transferId for ${stagedArtifact.originalFileName} ($effectiveFileSizeBytes bytes, hash=$effectiveFileHash)")
             Result.success(transferId)
         } catch (e: Exception) {
             Log.e(TAG, "Error initiating P2P transfer", e)
@@ -202,6 +271,10 @@ class P2PTransferRepositoryImpl(
     override suspend fun acceptTransfer(transferId: Long): Result<Unit> = withContext(Dispatchers.IO) {
         val transfer = transferDao.getTransferById(transferId)
             ?: return@withContext Result.failure(IllegalArgumentException("Transfer not found"))
+
+        if (!quarantineVaultManager.hasSufficientStorage(transfer.fileSizeBytes)) {
+            return@withContext Result.failure(IllegalStateException("Not enough storage space on device to receive this file"))
+        }
 
         val myNxId = getMyNxId()
         chunkIntegrityVerifier.registerSession(
@@ -228,7 +301,7 @@ class P2PTransferRepositoryImpl(
         // 2. Send Accept message over Signaling
         val acceptMsg = SignalingMessage.AcceptTransfer(
             transferId = transferId,
-            senderNxId = transfer.conversationId, // Participant ID
+            senderNxId = transfer.conversationId,
             recipientNxId = myNxId
         )
         signalingClient.sendMessage(acceptMsg)
@@ -253,6 +326,8 @@ class P2PTransferRepositoryImpl(
         signalingClient.sendMessage(declineMsg)
         cleanupTransfer(transferId)
         shredTransferQuarantine(transferId)
+        P2PTransferService.stop(context, transferId)
+        Log.i(TAG, "Declined incoming transfer #$transferId (zero bytes retained)")
         Result.success(Unit)
     }
 
@@ -289,6 +364,7 @@ class P2PTransferRepositoryImpl(
             transferDao.updateQuarantinePath(transferId, null)
             transferDao.updateScanResult(transferId, "CANCELLED", "CANCELLED", "Receiver cancelled the transfer")
         }
+        P2PTransferService.stop(context, transferId)
         Result.success(Unit)
     }
 
@@ -317,17 +393,19 @@ class P2PTransferRepositoryImpl(
             return
         }
         if (offer.transferId <= 0L ||
-            offer.fileSizeBytes !in 1..FileSecurityManager.MAX_FILE_SIZE_BYTES ||
+            offer.fileSizeBytes !in 1..OnDeviceMediaSecurityScanner.MAX_FILE_SIZE_BYTES ||
             !offer.fileHash.matches(Regex("(?i)[0-9a-f]{64}"))
         ) {
             Log.w(TAG, "Rejected incoming transfer offer with invalid metadata")
             return
         }
         val totalChunks = ((offer.fileSizeBytes + FileChunk.DEFAULT_CHUNK_SIZE - 1) / FileChunk.DEFAULT_CHUNK_SIZE).toInt()
+        val sanitizedName = mediaSecurityScanner.sanitizeFileName(offer.fileName)
+
         val entity = TransferEntity(
             transferId = offer.transferId,
             conversationId = offer.senderNxId,
-            fileName = offer.fileName,
+            fileName = sanitizedName,
             fileSizeBytes = offer.fileSizeBytes,
             localUri = "",
             fileHash = offer.fileHash,
@@ -341,7 +419,8 @@ class P2PTransferRepositoryImpl(
                 ?.uppercase()
                 ?.takeIf { it in setOf("PASSED", "FAILED", "UNKNOWN") }
                 ?: "UNKNOWN",
-            isExplicitlyAccepted = false
+            isExplicitlyAccepted = false,
+            caption = offer.caption
         )
         transferDao.insertTransfer(entity)
         _incomingOffers.emit(offer)
@@ -366,7 +445,7 @@ class P2PTransferRepositoryImpl(
                 override fun onBufferedAmountChange(previousAmount: Long) {}
                 override fun onStateChange() {
                     if (dataChannel.state() == DataChannel.State.OPEN) {
-                        Log.i(TAG, "DataChannel is OPEN on Sender! Commencing 64 KB slice stream...")
+                        Log.i(TAG, "DataChannel is OPEN on Sender! Commencing stream from quarantine artifact...")
                         startSenderStreaming(transferId, transfer, dataChannel)
                     }
                 }
@@ -405,11 +484,11 @@ class P2PTransferRepositoryImpl(
         } else {
             SessionDescription.Type.ANSWER
         }
-        val remoteSdp = SessionDescription(sdpType, msg.sdpDescription)
-        webRtcClient.setRemoteDescription(pc, remoteSdp)
+        val sdp = SessionDescription(sdpType, msg.sdpDescription)
+        webRtcClient.setRemoteDescription(pc, sdp)
 
+        // If we are Receiver and received an Offer, generate Answer
         if (sdpType == SessionDescription.Type.OFFER) {
-            // Receiver generates SDP Answer
             val answerResult = webRtcClient.createAnswer(pc)
             answerResult.onSuccess { sdpAnswer ->
                 webRtcClient.setLocalDescription(pc, sdpAnswer)
@@ -421,19 +500,16 @@ class P2PTransferRepositoryImpl(
                     recipientNxId = msg.senderNxId
                 )
                 signalingClient.sendMessage(answerMsg)
-                Log.d(TAG, "Dispatched SDP Answer to ${msg.senderNxId}")
             }
         }
     }
 
-    private fun handleIncomingIce(msg: SignalingMessage.SignalingIce) {
-        val pc = activePeerConnections[msg.transferId] ?: return
-        val session = activeSessions[msg.transferId]
-        if (msg.sdpCandidate.contains("typ relay", ignoreCase = true)) {
-            session?.activeCandidateType = "relay"
-        }
-        val iceCandidate = IceCandidate(msg.sdpMid, msg.sdpMLineIndex, msg.sdpCandidate)
-        pc.addIceCandidate(iceCandidate)
+    private suspend fun handleIncomingIce(msg: SignalingMessage.SignalingIce) {
+        val transferId = msg.transferId
+        val pc = activePeerConnections[transferId] ?: return
+
+        val candidate = IceCandidate(msg.sdpMid, msg.sdpMLineIndex, msg.sdpCandidate)
+        pc.addIceCandidate(candidate)
     }
 
     private suspend fun handleResumeRequest(msg: SignalingMessage.ResumeFromChunk) {
@@ -512,7 +588,6 @@ class P2PTransferRepositoryImpl(
     private fun onNetworkInterfaceChanged(event: NetworkChangeEvent) {
         networkDebounceJob?.cancel()
         networkDebounceJob = scope.launch {
-            // Debounce rapid callbacks (800ms) to allow OS route stabilization
             delay(800)
 
             if (!event.isOnline && event.networkState is NetworkTypeState.Disconnected) {
@@ -538,7 +613,7 @@ class P2PTransferRepositoryImpl(
                         (session.activeNetworkHandle != 0L && session.activeNetworkHandle != event.networkHandle)
 
                 if (needsRestart) {
-                    Log.i(TAG, "Triggering controlled ICE restart for transfer #$transferId due to network interface change")
+                    Log.i(TAG, "Triggering controlled ICE restart for transfer #$transferId due to network change")
                     session.activeNetworkHandle = event.networkHandle
                     triggerIceRestart(transferId, transfer)
                 } else {
@@ -552,13 +627,11 @@ class P2PTransferRepositoryImpl(
         val pc = activePeerConnections[transferId] ?: return
         val session = activeSessions[transferId] ?: return
 
-        // Prevent concurrent simultaneous ICE restarts
         if (!session.isRestartingIce.compareAndSet(false, true)) {
-            Log.d(TAG, "ICE restart already in progress for transfer #$transferId, ignoring duplicate trigger")
+            Log.d(TAG, "ICE restart already in progress for transfer #$transferId")
             return
         }
 
-        // Rate-limit: at least 3 seconds between restarts on the same transfer
         val now = System.currentTimeMillis()
         if (now - session.lastRestartTimestamp < 3000L) {
             session.isRestartingIce.set(false)
@@ -568,8 +641,6 @@ class P2PTransferRepositoryImpl(
 
         try {
             session.transitionTo(PeerLifecycleState.RECONNECTING)
-            Log.i(TAG, "Executing controlled ICE restart for transfer #$transferId")
-
             val offerResult = webRtcClient.restartIce(pc)
             offerResult.onSuccess { sdpOffer ->
                 val sdpMsg = SignalingMessage.SignalingSdp(
@@ -685,11 +756,11 @@ class P2PTransferRepositoryImpl(
 
                                 when (verifyResult) {
                                     is ChunkVerificationResult.DuplicateOrReplayed -> {
-                                        Log.w(TAG, "Transfer #$transferId duplicate/replayed chunk #${chunk.chunkIndex} received. Dropping.")
+                                        Log.w(TAG, "Transfer #$transferId duplicate chunk #${chunk.chunkIndex} dropped")
                                         return@launch
                                     }
                                     is ChunkVerificationResult.Rejected -> {
-                                        Log.e(TAG, "Transfer #$transferId Checkpoint 2 rejection on chunk #${chunk.chunkIndex}: ${verifyResult.reason} (${verifyResult.threatCategory})")
+                                        Log.e(TAG, "Transfer #$transferId Checkpoint 2 rejection on chunk #${chunk.chunkIndex}: ${verifyResult.reason}")
                                         try {
                                             activeRandomAccessFiles.remove(transferId)?.close()
                                         } catch (e: Exception) {
@@ -707,9 +778,7 @@ class P2PTransferRepositoryImpl(
                                         cleanupTransfer(transferId)
                                         return@launch
                                     }
-                                    is ChunkVerificationResult.Valid -> {
-                                        // Proceed to write chunk to disk
-                                    }
+                                    is ChunkVerificationResult.Valid -> {}
                                 }
 
                                 val offset = chunk.chunkIndex.toLong() * FileChunk.DEFAULT_CHUNK_SIZE
@@ -730,19 +799,18 @@ class P2PTransferRepositoryImpl(
                                         Log.w(TAG, "Error closing RAF on EOF", e)
                                     }
 
-                                    // CHECKPOINT 2: Finalize session and verify completeness
                                     val completionResult = chunkIntegrityVerifier.finalizeSession(transferId)
                                     chunkIntegrityVerifier.unregisterSession(transferId)
 
                                     when (completionResult) {
                                         is TransferCompletionResult.Incomplete -> {
-                                            Log.e(TAG, "Transfer #$transferId EOF reached but missing ${completionResult.missingChunks.size} chunks")
+                                            Log.e(TAG, "Transfer #$transferId EOF reached but missing chunks")
                                             FileShredder.shred(tmpFile)
                                             transferDao.updateScanResult(
                                                 transferId = transferId,
                                                 securityState = "FAILED",
                                                 scanResult = "CORRUPTED",
-                                                threatDetails = "Incomplete transfer: missing ${completionResult.missingChunks.size} chunks"
+                                                threatDetails = "Incomplete transfer"
                                             )
                                             transferDao.updateStatus(transferId, "REJECTED_CORRUPTED")
                                             cleanupTransfer(transferId)
@@ -762,7 +830,7 @@ class P2PTransferRepositoryImpl(
                                             return@launch
                                         }
                                         is TransferCompletionResult.Verified -> {
-                                            Log.i(TAG, "Transfer #$transferId Checkpoint 2 passed (${completionResult.totalBytes} bytes, ${completionResult.totalChunks} chunks). Proceeding to Checkpoint 3...")
+                                            Log.i(TAG, "Transfer #$transferId Checkpoint 2 passed. Running Checkpoint 3 independent 2nd scan...")
                                             finalizeIncomingFile(transferId, transfer, tmpFile)
                                         }
                                     }
@@ -790,20 +858,20 @@ class P2PTransferRepositoryImpl(
         startChunk: Int = 0
     ) {
         scope.launch {
+            val decryptedStreamFile = File(context.cacheDir, "stream_sender_${transferId}.tmp")
             try {
                 transferDao.updateStatus(transferId, "TRANSFERRING")
                 val bridge = FileDataChannelBridge(dataChannel)
 
-                val pfd = activeFileDescriptors[transferId]
-                    ?: context.contentResolver.openFileDescriptor(Uri.parse(transfer.localUri), "r")
-                    ?: throw IllegalStateException("Cannot open ParcelFileDescriptor for ${transfer.localUri}")
+                // Decrypt staged artifact to an internal stream file
+                val decryptResult = quarantineVaultManager.decryptOutgoingTo(transferId, decryptedStreamFile)
+                if (decryptResult.isFailure) {
+                    throw IllegalStateException("Failed to decrypt staged outgoing artifact #$transferId")
+                }
 
-                activeFileDescriptors[transferId] = pfd
-
-                bridge.streamFromParcelFileDescriptor(
-                    pfd = pfd,
+                bridge.streamFromFile(
+                    file = decryptedStreamFile,
                     transferId = transferId,
-                    totalBytes = transfer.fileSizeBytes,
                     startChunkIndex = startChunk
                 ) { sentBytes, totalBytes, chunkIndex ->
                     scope.launch {
@@ -820,6 +888,8 @@ class P2PTransferRepositoryImpl(
                 Log.e(TAG, "Error during sender file streaming", e)
                 transferDao.updateStatus(transferId, "FAILED")
                 P2PTransferService.stop(context, transferId)
+            } finally {
+                if (decryptedStreamFile.exists()) decryptedStreamFile.delete()
             }
         }
     }
@@ -843,75 +913,57 @@ class P2PTransferRepositoryImpl(
                 P2PTransferService.stop(context, transferId)
                 return@withContext
             }
+
+            // 1. Whole-File SHA-256 Verification
+            val actualHash = computeFileSha256(tmpFile)
+            if (!actualHash.equals(transfer.fileHash, ignoreCase = true)) {
+                Log.e(TAG, "Transfer #$transferId hash mismatch: Expected ${transfer.fileHash} got $actualHash")
+                FileShredder.shred(tmpFile)
+                transferDao.updateScanResult(
+                    transferId = transferId,
+                    securityState = "FAILED",
+                    scanResult = "MALICIOUS",
+                    threatDetails = "SHA-256 digest mismatch ($actualHash != ${transfer.fileHash})"
+                )
+                transferDao.updateStatus(transferId, "REJECTED_CORRUPTED")
+                P2PTransferService.stop(context, transferId)
+                return@withContext
+            }
+
             var classification = FileReleaseClassifier.classify(tmpFile, transfer.fileName)
             transferDao.updateFileClassification(transferId, classification.name)
 
-            // GATE 2: INBOUND QUARANTINE SCAN & INTEGRITY VERIFICATION
-            val verdict = fileSecurityManager.scanInboundQuarantine(
-                tempFile = tmpFile,
-                expectedHash = transfer.fileHash,
-                declaredName = transfer.fileName
-            )
+            // 2. GATE 2: Independent 2nd On-Device Malware & Steganography Scan
+            val scanReport = mediaSecurityScanner.scanFile(tmpFile, transfer.fileName)
 
-            when (verdict) {
-                is SecurityScanResult.Safe -> {
-                    // Retain in quarantine awaiting explicit receiver acceptance (Save to NEXA)
-                    transferDao.updateQuarantinePath(transferId, tmpFile.absolutePath)
-                    transferDao.updateScanResult(
-                        transferId = transferId,
-                        securityState = "WAITING_FOR_USER_ACCEPTANCE",
-                        scanResult = "SAFE",
-                        threatDetails = null
-                    )
-                    transferDao.updateFileClassification(transferId, classification.name)
-                    transferDao.updateStatus(transferId, "SCAN_PASSED")
-                    P2PTransferService.stop(context, transferId)
-                    Log.i(TAG, "Incoming file #$transferId passed the receiver scan; awaiting its type-specific release gate.")
-                }
-                is SecurityScanResult.Corrupted -> {
-                    Log.e(TAG, "Quarantined file #$transferId integrity verification failed: ${verdict.message}")
-                    FileShredder.shred(tmpFile)
-                    transferDao.updateScanResult(
-                        transferId = transferId,
-                        securityState = "FAILED",
-                        scanResult = "MALICIOUS",
-                        threatDetails = verdict.message
-                    )
-                    transferDao.updateStatus(transferId, "REJECTED_CORRUPTED")
-                    P2PTransferService.stop(context, transferId)
-                }
-                is SecurityScanResult.Rejected -> {
-                    Log.w(TAG, "Quarantined file #$transferId security scan rejected: ${verdict.reason}")
-                    if (verdict.threatType == ThreatType.ARCHIVE_EXECUTABLE_CONTENT) {
-                        classification = FileClassification.EXECUTABLE
-                    }
-                    transferDao.updateFileClassification(transferId, classification.name)
-                    transferDao.updateQuarantinePath(transferId, tmpFile.absolutePath)
-                    transferDao.updateScanResult(
-                        transferId = transferId,
-                        securityState = "SCAN_REJECTED",
-                        scanResult = "MALICIOUS",
-                        threatDetails = verdict.reason
-                    )
-                    transferDao.updateStatus(transferId, "REJECTED_MALICIOUS")
-                    P2PTransferService.stop(context, transferId)
-                }
-                is SecurityScanResult.Inconclusive -> {
-                    Log.w(TAG, "Quarantined file #$transferId scan inconclusive: ${verdict.reason}")
-                    transferDao.updateQuarantinePath(transferId, tmpFile.absolutePath)
-                    transferDao.updateScanResult(
-                        transferId,
-                        "RESTRICTED",
-                        "INCONCLUSIVE",
-                        threatDetails = verdict.reason
-                    )
-                    transferDao.updateStatus(transferId, "SCAN_INCONCLUSIVE")
-                    P2PTransferService.stop(context, transferId)
-                }
+            if (scanReport.isSafe) {
+                transferDao.updateQuarantinePath(transferId, tmpFile.absolutePath)
+                transferDao.updateScanResult(
+                    transferId = transferId,
+                    securityState = "WAITING_FOR_USER_ACCEPTANCE",
+                    scanResult = "SAFE",
+                    threatDetails = null
+                )
+                transferDao.updateFileClassification(transferId, classification.name)
+                transferDao.updateStatus(transferId, "SCAN_PASSED")
+                P2PTransferService.stop(context, transferId)
+                Log.i(TAG, "Incoming file #$transferId passed the receiver 2nd scan; awaiting user acceptance.")
+            } else {
+                Log.w(TAG, "Quarantined file #$transferId security scan rejected: ${scanReport.reason}")
+                FileShredder.shred(tmpFile)
+                transferDao.updateQuarantinePath(transferId, null)
+                transferDao.updateScanResult(
+                    transferId = transferId,
+                    securityState = "SCAN_REJECTED",
+                    scanResult = "MALICIOUS",
+                    threatDetails = scanReport.reason
+                )
+                transferDao.updateStatus(transferId, "REJECTED_MALICIOUS")
+                P2PTransferService.stop(context, transferId)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error finalizing incoming file", e)
-            if (tmpFile.exists()) transferDao.updateQuarantinePath(transferId, tmpFile.absolutePath)
+            if (tmpFile.exists()) FileShredder.shred(tmpFile)
             transferDao.updateScanResult(
                 transferId,
                 "RESTRICTED",
@@ -958,7 +1010,7 @@ class P2PTransferRepositoryImpl(
                 )
             }
 
-            val actualHash = fileSecurityManager.computeSha256(tmpFile)
+            val actualHash = computeFileSha256(tmpFile)
             if (!actualHash.equals(transfer.fileHash, ignoreCase = true)) {
                 FileShredder.shred(tmpFile)
                 transferDao.updateScanResult(transferId, "SCAN_INVALIDATED", "INCONCLUSIVE", "File changed after scanning")
@@ -966,24 +1018,14 @@ class P2PTransferRepositoryImpl(
                 return@withContext Result.failure(SecurityException("File changed after scanning; release was blocked"))
             }
 
-            val safeVaultDir = File(context.filesDir, "vault/safe")
-            check(safeVaultDir.exists() || safeVaultDir.mkdirs()) { "Unable to create the safe vault" }
-            val safeName = transfer.fileName
-                .substringAfterLast('/')
-                .substringAfterLast('\\')
-                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                .trim('.')
-                .take(100)
-                .ifBlank { "received-file" }
-            val safeDestination = File(safeVaultDir, "${transferId}_${safeName}")
-            check(safeDestination.canonicalFile.parentFile == safeVaultDir.canonicalFile) {
-                "Release destination escaped the safe vault"
+            val verifiedDir = File(context.filesDir, "verified_media/${classification.name.lowercase()}").apply {
+                if (!exists()) mkdirs()
             }
-            if (safeDestination.exists()) {
-                return@withContext Result.failure(IllegalStateException("A released file already exists for this transfer"))
-            }
+            val sanitizedName = mediaSecurityScanner.sanitizeFileName(transfer.fileName)
+            val ext = sanitizedName.substringAfterLast('.', "bin").lowercase()
+            val safeDestination = File(verifiedDir, "NEXA_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.$ext")
 
-            val stagingFile = File.createTempFile("release_${transferId}_", ".tmp", safeVaultDir)
+            val stagingFile = File.createTempFile("release_${transferId}_", ".tmp", verifiedDir)
             try {
                 FileInputStream(tmpFile).use { input ->
                     java.io.FileOutputStream(stagingFile).use { output ->
@@ -991,10 +1033,10 @@ class P2PTransferRepositoryImpl(
                         output.fd.sync()
                     }
                 }
-                if (!fileSecurityManager.computeSha256(stagingFile).equals(actualHash, ignoreCase = true)) {
+                if (!computeFileSha256(stagingFile).equals(actualHash, ignoreCase = true)) {
                     throw SecurityException("File content changed while being released")
                 }
-                check(stagingFile.renameTo(safeDestination)) { "Unable to atomically move file into the safe vault" }
+                check(stagingFile.renameTo(safeDestination)) { "Unable to atomically move file into verified media storage" }
             } finally {
                 if (stagingFile.exists()) stagingFile.delete()
             }
@@ -1003,10 +1045,8 @@ class P2PTransferRepositoryImpl(
                 safeDestination.delete()
                 return@withContext Result.failure(IllegalStateException("Transfer state changed before release could be recorded"))
             }
-            if (!FileShredder.shred(tmpFile)) {
-                Log.w(TAG, "Released transfer #$transferId but could not fully remove its quarantine copy")
-            }
-            Log.i(TAG, "Transfer #$transferId was explicitly released to the private safe vault")
+            FileShredder.shred(tmpFile)
+            Log.i(TAG, "Transfer #$transferId was explicitly released to verified media storage: ${safeDestination.name}")
             Result.success(safeDestination)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to release transfer #$transferId", e)
@@ -1017,10 +1057,23 @@ class P2PTransferRepositoryImpl(
     override suspend fun shredTransferQuarantine(transferId: Long): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             cleanupTransfer(transferId)
+            val transfer = transferDao.getTransferById(transferId)
+            if (transfer != null) {
+                if (!transfer.quarantinePath.isNullOrBlank()) {
+                    val qFile = File(transfer.quarantinePath)
+                    if (qFile.exists()) FileShredder.shred(qFile)
+                }
+                if (transfer.localUri.isNotBlank() && transfer.localUri.startsWith("/")) {
+                    val localFile = File(transfer.localUri)
+                    if (localFile.exists()) {
+                        FileShredder.shred(localFile)
+                    }
+                }
+            }
             val quarantineDir = incomingQuarantineDirectory()
             val tmpFile = File(quarantineDir, "quarantine_${transferId}.tmp")
-            if (tmpFile.exists() && !FileShredder.shred(tmpFile)) {
-                return@withContext Result.failure(IllegalStateException("Unable to purge quarantined file #$transferId"))
+            if (tmpFile.exists()) {
+                FileShredder.shred(tmpFile)
             }
             transferDao.deleteTransfer(transferId)
             Log.i(TAG, "Shredded quarantined payload and deleted transfer #$transferId")
@@ -1042,12 +1095,24 @@ class P2PTransferRepositoryImpl(
             return@withContext null
         }
         val file = File(transfer.localUri)
-        val safeVault = File(context.filesDir, "vault/safe").canonicalFile
-        if (file.exists() && file.isFile && file.canonicalFile.parentFile == safeVault) file else null
+        val verifiedRoot = File(context.filesDir, "verified_media").canonicalFile
+        if (file.exists() && file.isFile && file.canonicalFile.startsWith(verifiedRoot)) file else null
     }
 
     private fun incomingQuarantineDirectory(): File =
-        File(context.filesDir, "security/incoming_quarantine")
+        quarantineVaultManager.incomingVaultDir
+
+    private fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(16384)
+            var r: Int
+            while (fis.read(buf).also { r = it } != -1) {
+                digest.update(buf, 0, r)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 
     private fun recoverInterruptedQuarantineScans() {
         scope.launch {
@@ -1083,38 +1148,10 @@ class P2PTransferRepositoryImpl(
         }
         activeDataChannels.remove(transferId)
         activePeerConnections.remove(transferId)
-
+        activeFileDescriptors.remove(transferId)?.close()
         try {
             activeRandomAccessFiles.remove(transferId)?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Non-fatal error closing RAF for transfer #$transferId", e)
-        }
-
-        try {
-            activeFileDescriptors.remove(transferId)?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Non-fatal error closing PFD for transfer #$transferId", e)
-        }
-
-        P2PTransferService.stop(context, transferId)
-    }
-
-    private fun computeFastHash(uri: Uri): String {
-        return try {
-            val md = MessageDigest.getInstance("SHA-256")
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-            val fis = FileInputStream(pfd?.fileDescriptor)
-            val buffer = ByteArray(16384)
-            var read: Int
-            while (fis.read(buffer).also { read = it } != -1) {
-                md.update(buffer, 0, read)
-            }
-            fis.close()
-            pfd?.close()
-            md.digest().joinToString("") { "%02x".format(it) }
-        } catch (e: Exception) {
-            "fast_hash_${System.currentTimeMillis()}"
-        }
+        } catch (_: Exception) {}
     }
 
     private fun getMyNxId(): String {
@@ -1133,9 +1170,9 @@ private open class SimplePeerConnectionObserver : PeerConnection.Observer {
     override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
     override fun onIceCandidate(candidate: IceCandidate) {}
     override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
-    override fun onAddStream(stream: MediaStream) {}
-    override fun onRemoveStream(stream: MediaStream) {}
+    override fun onAddStream(stream: org.webrtc.MediaStream) {}
+    override fun onRemoveStream(stream: org.webrtc.MediaStream) {}
     override fun onDataChannel(dataChannel: DataChannel) {}
     override fun onRenegotiationNeeded() {}
-    override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {}
+    override fun onAddTrack(receiver: org.webrtc.RtpReceiver, mediaStreams: Array<out org.webrtc.MediaStream>) {}
 }

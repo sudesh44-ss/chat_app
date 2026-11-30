@@ -13,20 +13,59 @@ import (
 type GroupMembershipProvider interface {
 	GetGroupMembers(ctx context.Context, groupId string) ([]string, error)
 	IsMember(ctx context.Context, groupId string, nxId string) (bool, error)
+	GetMemberRole(ctx context.Context, groupId, nxId string) (string, error)
 	AddMember(ctx context.Context, groupId, nxId, role string) error
 	RemoveMember(ctx context.Context, groupId, nxId string) error
+	GetGroupPermissions(ctx context.Context, groupId string) (string, string, error)
+	SetGroupPermissions(ctx context.Context, groupId, sendPerm, replyPerm string) error
 }
 
 // InMemoryGroupProvider provides a thread-safe in-memory group membership store for tests and standalone relay.
 type InMemoryGroupProvider struct {
-	mu      sync.RWMutex
-	members map[string]map[string]string // groupId -> nxId -> role
+	mu          sync.RWMutex
+	members     map[string]map[string]string // groupId -> nxId -> role
+	permissions map[string][2]string         // groupId -> [sendPerm, replyPerm]
 }
 
 func NewInMemoryGroupProvider() *InMemoryGroupProvider {
 	return &InMemoryGroupProvider{
-		members: make(map[string]map[string]string),
+		members:     make(map[string]map[string]string),
+		permissions: make(map[string][2]string),
 	}
+}
+
+func (p *InMemoryGroupProvider) GetMemberRole(ctx context.Context, groupId, nxId string) (string, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	groupMap, exists := p.members[groupId]
+	if !exists {
+		return "", fmt.Errorf("group %s not found", groupId)
+	}
+	role, found := groupMap[nxId]
+	if !found {
+		return "", fmt.Errorf("member %s not in group %s", nxId, groupId)
+	}
+	return role, nil
+}
+
+func (p *InMemoryGroupProvider) GetGroupPermissions(ctx context.Context, groupId string) (string, string, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	perms, exists := p.permissions[groupId]
+	if !exists {
+		return "EVERYONE", "EVERYONE", nil
+	}
+	return perms[0], perms[1], nil
+}
+
+func (p *InMemoryGroupProvider) SetGroupPermissions(ctx context.Context, groupId, sendPerm, replyPerm string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.permissions[groupId] = [2]string{sendPerm, replyPerm}
+	return nil
 }
 
 func (p *InMemoryGroupProvider) GetGroupMembers(ctx context.Context, groupId string) ([]string, error) {
@@ -153,6 +192,27 @@ func (p *RedisGroupProvider) RemoveMember(ctx context.Context, groupId, nxId str
 	}
 	if p.fallback != nil {
 		return p.fallback.RemoveMember(ctx, groupId, nxId)
+	}
+	return nil
+}
+
+func (p *RedisGroupProvider) GetMemberRole(ctx context.Context, groupId, nxId string) (string, error) {
+	if p.fallback != nil {
+		return p.fallback.GetMemberRole(ctx, groupId, nxId)
+	}
+	return "MEMBER", nil
+}
+
+func (p *RedisGroupProvider) GetGroupPermissions(ctx context.Context, groupId string) (string, string, error) {
+	if p.fallback != nil {
+		return p.fallback.GetGroupPermissions(ctx, groupId)
+	}
+	return "EVERYONE", "EVERYONE", nil
+}
+
+func (p *RedisGroupProvider) SetGroupPermissions(ctx context.Context, groupId, sendPerm, replyPerm string) error {
+	if p.fallback != nil {
+		return p.fallback.SetGroupPermissions(ctx, groupId, sendPerm, replyPerm)
 	}
 	return nil
 }

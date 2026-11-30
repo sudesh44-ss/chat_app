@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.nexa.app.data.local.dao.ActivityNotificationDao
+import com.nexa.app.data.local.dao.CallDao
 import com.nexa.app.data.local.dao.ChatDao
 import com.nexa.app.data.local.dao.ChatDraftDao
 import com.nexa.app.data.local.dao.ChatMemberDao
@@ -18,6 +20,7 @@ import com.nexa.app.data.local.dao.MessageAttachmentDao
 import com.nexa.app.data.local.dao.MessageDao
 import com.nexa.app.data.local.dao.MessageDedupDao
 import com.nexa.app.data.local.dao.MessageReactionDao
+import com.nexa.app.data.local.dao.MessageStatusDao
 import com.nexa.app.data.local.dao.MessageTransportDao
 import com.nexa.app.data.local.dao.PeerSyncCursorDao
 import com.nexa.app.data.local.dao.QuarantineDao
@@ -32,6 +35,8 @@ import com.nexa.app.data.local.dao.StatusViewDao
 import com.nexa.app.data.local.dao.SwarmCacheDao
 import com.nexa.app.data.local.dao.TransferSessionDao
 import com.nexa.app.data.local.dao.UserDao
+import com.nexa.app.data.local.entity.ActivityNotificationEntity
+import com.nexa.app.data.local.entity.CallHistoryEntity
 import com.nexa.app.data.local.entity.ChatDraftEntity
 import com.nexa.app.data.local.entity.ChatEntity
 import com.nexa.app.data.local.entity.ChatMemberEntity
@@ -44,6 +49,7 @@ import com.nexa.app.data.local.entity.MessageAttachmentEntity
 import com.nexa.app.data.local.entity.MessageDedupEntity
 import com.nexa.app.data.local.entity.MessageEntity
 import com.nexa.app.data.local.entity.MessageReactionEntity
+import com.nexa.app.data.local.entity.MessageStatusEntity
 import com.nexa.app.data.local.entity.MessageTransportEntity
 import com.nexa.app.data.local.entity.PeerSyncCursorEntity
 import com.nexa.app.data.local.entity.QuarantineEntity
@@ -89,15 +95,19 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
         SmsSessionEntity::class,
         SmsKeyMaterialEntity::class,
         SmsPacketEntity::class,
-        SmsInboundPartEntity::class
+        SmsInboundPartEntity::class,
+        CallHistoryEntity::class,
+        MessageStatusEntity::class,
+        ActivityNotificationEntity::class
     ],
-    version = 30,
+    version = 35,
     exportSchema = false
 )
 abstract class NexaDatabase : RoomDatabase() {
 
     abstract fun userDao(): UserDao
     abstract fun messageDao(): MessageDao
+    abstract fun messageStatusDao(): MessageStatusDao
     abstract fun messageDedupDao(): MessageDedupDao
     abstract fun messageTransportDao(): MessageTransportDao
     abstract fun peerSyncCursorDao(): PeerSyncCursorDao
@@ -122,6 +132,8 @@ abstract class NexaDatabase : RoomDatabase() {
     abstract fun smsKeyMaterialDao(): SmsKeyMaterialDao
     abstract fun smsPacketDao(): SmsPacketDao
     abstract fun smsInboundPartDao(): SmsInboundPartDao
+    abstract fun callDao(): CallDao
+    abstract fun activityNotificationDao(): ActivityNotificationDao
 
     /**
      * Exposes the underlying SupportSQLiteDatabase handle for zero-lock snapshots (VACUUM INTO).
@@ -770,6 +782,84 @@ abstract class NexaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_30_31 = object : Migration(30, 31) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `call_history` (
+                        `callId` TEXT NOT NULL,
+                        `peerNxId` TEXT NOT NULL,
+                        `isVideo` INTEGER NOT NULL,
+                        `direction` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `durationSeconds` INTEGER NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        PRIMARY KEY(`callId`)
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_call_history_peerNxId` ON `call_history` (`peerNxId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_call_history_timestamp` ON `call_history` (`timestamp`)")
+            }
+        }
+
+        val MIGRATION_31_32 = object : Migration(31, 32) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "file_transfers", "caption", "TEXT DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_32_33 = object : Migration(32, 33) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "chats", "about", "TEXT DEFAULT NULL")
+                addColumnIfNotExists(db, "chats", "inviteToken", "TEXT DEFAULT NULL")
+                addColumnIfNotExists(db, "chats", "sendPermission", "TEXT NOT NULL DEFAULT 'EVERYONE'")
+                addColumnIfNotExists(db, "chats", "replyPermission", "TEXT NOT NULL DEFAULT 'EVERYONE'")
+                addColumnIfNotExists(db, "chat_members", "epochJoined", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfNotExists(db, "messages", "isDeletedForEveryone", "INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `message_status_receipts` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `messageId` TEXT NOT NULL,
+                        `userNxId` TEXT NOT NULL,
+                        `deliveredAt` INTEGER DEFAULT NULL,
+                        `readAt` INTEGER DEFAULT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_message_status_receipts_messageId_userNxId` ON `message_status_receipts` (`messageId`, `userNxId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_status_receipts_messageId` ON `message_status_receipts` (`messageId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_status_receipts_userNxId` ON `message_status_receipts` (`userNxId`)")
+            }
+        }
+
+        val MIGRATION_33_34 = object : Migration(33, 34) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "call_history", "isSeenByUser", "INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_34_35 = object : Migration(34, 35) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `activity_notifications` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `category` TEXT NOT NULL,
+                        `sub_type` TEXT NOT NULL,
+                        `peer_nx_id` TEXT,
+                        `group_id` TEXT,
+                        `title` TEXT NOT NULL,
+                        `body` TEXT NOT NULL,
+                        `metadata_json` TEXT,
+                        `is_read` INTEGER NOT NULL DEFAULT 0,
+                        `action_state` TEXT NOT NULL DEFAULT 'NONE',
+                        `created_at` INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_activity_notifications_category` ON `activity_notifications` (`category`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_activity_notifications_created_at` ON `activity_notifications` (`created_at`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_activity_notifications_is_read` ON `activity_notifications` (`is_read`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_activity_notifications_peer_nx_id` ON `activity_notifications` (`peer_nx_id`)")
+            }
+        }
+
         private fun addColumnIfNotExists(db: SupportSQLiteDatabase, table: String, column: String, typeAndConstraints: String) {
             var exists = false
             try {
@@ -892,7 +982,12 @@ abstract class NexaDatabase : RoomDatabase() {
                     MIGRATION_26_27,
                     MIGRATION_27_28,
                     MIGRATION_28_29,
-                    MIGRATION_29_30
+                    MIGRATION_29_30,
+                    MIGRATION_30_31,
+                    MIGRATION_31_32,
+                    MIGRATION_32_33,
+                    MIGRATION_33_34,
+                    MIGRATION_34_35
                 )
                 .build()
         }

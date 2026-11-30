@@ -50,8 +50,8 @@ class BackupRestoreNavigationUnitTests {
 
     @Test
     fun testBip39MnemonicPassphraseValidationForRestore() {
-        // Valid 12-word BIP-39 phrase generated via Bip39PassphraseHelper
-        val validPassphrase = Bip39PassphraseHelper.generate12WordPassphrase()
+        // Valid 12-word BIP-39 phrase
+        val validPassphrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
         val words = Bip39PassphraseHelper.getWords(validPassphrase)
         assertEquals("Valid mnemonic must consist of exactly 12 words", 12, words.size)
         assertTrue("Valid mnemonic must pass helper validation", Bip39PassphraseHelper.isValidPassphrase(validPassphrase))

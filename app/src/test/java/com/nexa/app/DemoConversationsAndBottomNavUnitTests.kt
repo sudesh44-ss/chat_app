@@ -26,7 +26,7 @@ class DemoConversationsAndBottomNavUnitTests {
     @Test
     fun testInMemoryDemoConversations_containsExpectedTwoConversations() {
         val demoList = DemoDataSeeder.getInMemoryDemoConversations()
-        assertEquals(2, demoList.size)
+        assertEquals(3, demoList.size)
 
         val personal = demoList.first { !it.isGroup }
         assertEquals(DemoDataSeeder.DEMO_PERSONAL_CONVERSATION_ID, personal.conversationId)
@@ -35,12 +35,10 @@ class DemoConversationsAndBottomNavUnitTests {
         assertEquals("Hey! Welcome to NEXA.", personal.lastMessageText)
         assertFalse(personal.isGroup)
 
-        val group = demoList.first { it.isGroup }
-        assertEquals(DemoDataSeeder.DEMO_GROUP_CONVERSATION_ID, group.conversationId)
-        assertEquals("Demo Group", group.participantName)
-        assertEquals("NX-DEMO-GROUP", group.participantNxId)
-        assertEquals("Welcome everyone!", group.lastMessageText)
-        assertTrue(group.isGroup)
+        val groups = demoList.filter { it.isGroup }
+        assertEquals(2, groups.size)
+        assertTrue(groups.any { it.conversationId == DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID && it.participantName == "NEXA Core Team" })
+        assertTrue(groups.any { it.conversationId == DemoDataSeeder.DEMO_GROUP_COLLEGE_ID && it.participantName == "College Friends" })
     }
 
     @Test
@@ -52,8 +50,9 @@ class DemoConversationsAndBottomNavUnitTests {
         assertEquals("Demo Contact", chatsTabList[0].participantName)
 
         val groupsTabList = demoList.filter { it.isGroup }
-        assertEquals(1, groupsTabList.size)
-        assertEquals("Demo Group", groupsTabList[0].participantName)
+        assertEquals(2, groupsTabList.size)
+        assertTrue(groupsTabList.any { it.participantName == "NEXA Core Team" })
+        assertTrue(groupsTabList.any { it.participantName == "College Friends" })
     }
 
     @Test
@@ -80,21 +79,27 @@ class DemoConversationsAndBottomNavUnitTests {
         // Verify legacy was cleaned up
         assertNull(fakeChatDao.getChatById("demo_personal_alex"))
 
-        // Verify new "Demo Contact" and "Demo Group" were inserted
+        // Verify new "Demo Contact", "NEXA Core Team", and "College Friends" were inserted
         val personalChat = fakeChatDao.getChatById(DemoDataSeeder.DEMO_PERSONAL_CONVERSATION_ID)
         assertNotNull(personalChat)
         assertEquals("Demo Contact", personalChat?.participantName)
         assertEquals("Hey! Welcome to NEXA.", personalChat?.lastMessageText)
 
-        val groupChat = fakeChatDao.getChatById(DemoDataSeeder.DEMO_GROUP_CONVERSATION_ID)
-        assertNotNull(groupChat)
-        assertEquals("Demo Group", groupChat?.participantName)
-        assertEquals("Welcome everyone!", groupChat?.lastMessageText)
+        val coreGroup = fakeChatDao.getChatById(DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID)
+        assertNotNull(coreGroup)
+        assertEquals("NEXA Core Team", coreGroup?.participantName)
+        assertEquals("Next release v2.4 looks great! 🚀", coreGroup?.lastMessageText)
+
+        val collegeGroup = fakeChatDao.getChatById(DemoDataSeeder.DEMO_GROUP_COLLEGE_ID)
+        assertNotNull(collegeGroup)
+        assertEquals("College Friends", collegeGroup?.participantName)
+        assertEquals("Who is free this weekend?", collegeGroup?.lastMessageText)
 
         // Verify contacts and messages
         assertNotNull(fakeContactDao.getContact("NX-DEMO-CONTACT"))
         assertTrue(fakeMessageDao.messages.any { it.plainTextContent == "Hey! Welcome to NEXA." })
-        assertTrue(fakeMessageDao.messages.any { it.plainTextContent == "Welcome everyone!" })
+        assertTrue(fakeMessageDao.messages.any { it.plainTextContent == "Next release v2.4 looks great! 🚀" })
+        assertTrue(fakeMessageDao.messages.any { it.plainTextContent == "Who is free this weekend?" })
     }
 
     @Test

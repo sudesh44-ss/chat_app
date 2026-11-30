@@ -66,6 +66,18 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!-- Calling Permissions (Audio, Video, Foreground Services & Full-Screen Alerts) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+
     <application
         android:name=".NexaApplication"
         android:allowBackup="true"
@@ -95,6 +107,32 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Dedicated Full-Screen E2EE Call Activity (Screen Lock & Turn Screen On Flags) -->
+        <activity
+            android:name=".presentation.calling.CallActivity"
+            android:exported="false"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
+            android:theme="@style/Theme.Nexa_chat" />
+
+        <!-- Audio & Video Calling Foreground Service -->
+        <service
+            android:name=".core.calling.CallForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera|phoneCall" />
+
+        <!-- Self-Managed Telecom ConnectionService for GSM Call Collisions & Bluetooth SCO -->
+        <service
+            android:name=".core.calling.NexaConnectionService"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
 
         <!-- Firebase Cloud Messaging Wake-Up Service (Zero-Knowledge Silent Push) -->
         <service

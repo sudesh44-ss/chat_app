@@ -12,5 +12,6 @@ enum class MessageStatus {
 
     // Legacy Compatibility Aliases:
     PENDING,    // Alias for CREATED
-    SENT        // Alias for QUEUED
+    SENT,       // Alias for QUEUED
+    SEEN        // Alias for READ
 }

@@ -40,7 +40,9 @@ enum class ChatOverflowAction {
     MUTE_NOTIFICATIONS,
     ARCHIVE_CHAT,
     BLOCK_CONTACT,
-    UNBLOCK_CONTACT
+    UNBLOCK_CONTACT,
+    ENTER_GHOST_CHAT,
+    LEAVE_GHOST_CHAT
 }
 
 /**
@@ -75,15 +77,78 @@ fun NexaChatOverflowMenu(
         Column(
             modifier = Modifier.padding(vertical = 8.dp)
         ) {
-            OverflowMenuItem(
-                title = "View Profile",
-                iconRes = R.drawable.ic_nexa_view_contact,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ChatOverflowAction.VIEW_PROFILE)
-                    onDismiss()
+            if (isGhostModeActive) {
+                // Ghost Mode active: Minimal contextual actions (Info + Leave Ghost Chat)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_nexa_ghost),
+                        contentDescription = null,
+                        tint = Color(0xFF34D399),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Ghost Mode Active",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            ),
+                            color = Color(0xFF34D399)
+                        )
+                        Text(
+                            text = "Zero storage • Ephemeral RAM",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = if (isDark) Color(0xFFA0A7B5) else Color(0xFF666666)
+                        )
+                    }
                 }
-            )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
+                )
+
+                OverflowMenuItem(
+                    title = "Leave Ghost Chat",
+                    iconRes = R.drawable.ic_nexa_clear_chat,
+                    tint = dangerColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.LEAVE_GHOST_CHAT)
+                        onDismiss()
+                    }
+                )
+            } else {
+                // Normal Chat: Primary top action is Enter Ghost Chat
+                OverflowMenuItem(
+                    title = "👻 Enter Ghost Chat",
+                    iconRes = R.drawable.ic_nexa_ghost,
+                    tint = Color(0xFF34D399),
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.ENTER_GHOST_CHAT)
+                        onDismiss()
+                    }
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
+                )
+
+                OverflowMenuItem(
+                    title = "View Profile",
+                    iconRes = R.drawable.ic_nexa_view_contact,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.VIEW_PROFILE)
+                        onDismiss()
+                    }
+                )
 
             OverflowMenuItem(
                 title = "Search",
@@ -188,6 +253,7 @@ fun NexaChatOverflowMenu(
             }
         }
     }
+}
 }
 
 @Composable

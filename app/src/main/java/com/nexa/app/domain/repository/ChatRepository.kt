@@ -96,13 +96,15 @@ interface ChatRepository {
     suspend fun softDeleteMessage(packetId: String): Result<Unit> = Result.success(Unit)
     suspend fun starMessage(packetId: String, isStarred: Boolean): Result<Unit> = Result.success(Unit)
 
-    // --- GIF / Meme / Media Messaging ---
+    // --- GIF / Meme / Media / Voice Messaging ---
     suspend fun sendMediaMessage(
         recipientNxId: String,
         localPath: String,
         messageType: com.nexa.app.domain.model.MessageType,
         caption: String = "",
-        replyToMessageId: String? = null
+        replyToMessageId: String? = null,
+        durationMs: Long? = null,
+        waveform: List<Float> = emptyList()
     ): Result<Message> = Result.failure(UnsupportedOperationException())
 
     suspend fun isUserBlocked(targetNxId: String): Boolean = false

@@ -2,6 +2,7 @@ package com.nexa.app.presentation.profile
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.nexa.app.core.contacts.ContactVisibilityResolver
 import com.nexa.app.data.local.dao.ChatDao
 import com.nexa.app.data.local.dao.ContactDao
 import com.nexa.app.data.local.dao.FileTransferDao
@@ -78,13 +79,23 @@ class ContactProfileViewModel(
 
                 val originalName = if (isSelf) (myProfile?.fullName ?: effectiveName) else (contact?.displayName ?: effectiveName)
                 val nickname = if (isSelf) null else contact?.customNickname
-                val phone = if (isSelf) {
-                    myProfile?.phoneNumber
-                } else if (contact?.shouldShowPhoneNumber == true) {
-                    contact.phoneNumber
-                } else {
-                    null
-                }
+                val deviceContactName = if (isSelf) null else contact?.deviceContactName
+
+                // Contact Visibility Evaluation (3-Level: Contacts / Everyone / Nobody)
+                val rawPhone = if (isSelf) myProfile?.phoneNumber else contact?.phoneNumber
+                val rawEmail = if (isSelf) myProfile?.email else null
+
+                val visibilityResult = ContactVisibilityResolver.resolveVisibility(
+                    visibilityMode = chatPrivacyPrefs.contactInfoVisibility,
+                    phoneNumber = rawPhone,
+                    email = rawEmail,
+                    isPhoneInLocalAddressBook = if (isSelf) true else (contact?.isPhoneInLocalAddressBook ?: false),
+                    isPhoneSharedByPeer = if (isSelf) true else (contact?.isPhoneSharedByPeer ?: false),
+                    connectionSource = if (isSelf) "ADDRESS_BOOK" else contact?.connectionSource
+                )
+
+                val phone = visibilityResult.visiblePhoneNumber
+                val visibleEmail = visibilityResult.visibleEmail
                 val about = if (isSelf) (myProfile?.bio ?: "Hey there! I am using NEXA encrypted chat.") else "Hey there! I am using NEXA encrypted chat."
                 val avatar = contact?.effectiveAvatarUrl
                 val photoUri = if (isSelf) null else contact?.deviceContactPhotoUri
@@ -101,21 +112,29 @@ class ContactProfileViewModel(
                 } ?: (if (chat?.isPriorityBackup == true) ConversationBackupPolicy.PRIORITY else ConversationBackupPolicy.DEFAULT)
                 val parsedCategories = chat?.customBackupCategories?.let { ConversationCustomCategories.fromJson(it) }
 
+                val peerPresence = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().getPeerPresence(participantNxId)
+                val canView = chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY
+                val isEffectiveOnline = if (isSelf) canView else (canView && peerPresence.isOnline)
+                val effectiveOfflineMode = if (isSelf) chatPrivacyPrefs.offlineStatusMode else peerPresence.offlineMode
+
                 _uiState.update { current ->
                     current.copy(
                         displayName = effectiveName,
                         customNickname = nickname,
                         originalRegisteredName = originalName,
+                        deviceContactName = deviceContactName,
                         phoneNumber = phone,
+                        showPhoneNumber = visibilityResult.showPhoneNumber,
+                        showEmail = visibilityResult.showEmail,
+                        visiblePhoneNumber = visibilityResult.visiblePhoneNumber,
+                        visibleEmail = visibilityResult.visibleEmail,
+                        contactVisibilityReason = visibilityResult.visibilityReason,
+                        connectedEmail = visibleEmail,
                         aboutText = about,
                         avatarUrl = avatar,
                         deviceContactPhotoUri = photoUri,
-                        isOnline = chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY,
-                        lastSeenText = when (chatPrivacyPrefs.offlinePresenceMode) {
-                            OfflinePresenceMode.SHOW_OFFLINE -> "Offline"
-                            OfflinePresenceMode.LAST_SEEN_RECENTLY -> "Last seen recently"
-                            OfflinePresenceMode.TAKING_A_BREAK -> "${effectiveName} is taking a break — back soon"
-                        },
+                        isOnline = isEffectiveOnline,
+                        lastSeenText = effectiveOfflineMode.formatStatus(effectiveName),
                         isMuted = isMuted,
                         muteUntil = muteUntil,
                         wallpaper = wallpaper,
@@ -132,7 +151,29 @@ class ContactProfileViewModel(
                         isPhoneInAddressBook = contact?.isPhoneInLocalAddressBook ?: false
                     )
                 }
+                if (!isSelf) {
+                    observePeerPresence(participantNxId)
+                }
             }
+        }
+    }
+
+    private var peerPresenceJob: kotlinx.coroutines.Job? = null
+
+    private fun observePeerPresence(nxId: String) {
+        peerPresenceJob?.cancel()
+        peerPresenceJob = viewModelScope.launch {
+            com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
+                .observePeerPresence(nxId)
+                .collect { record ->
+                    _uiState.update { current ->
+                        val canView = chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY
+                        current.copy(
+                            isOnline = canView && record.isOnline,
+                            lastSeenText = record.offlineMode.formatStatus(current.displayName)
+                        )
+                    }
+                }
         }
     }
 
@@ -241,6 +282,11 @@ class ContactProfileViewModel(
     fun setOfflinePresenceMode(mode: OfflinePresenceMode) {
         chatPrivacyPrefs.offlinePresenceMode = mode
         _uiState.update { it.copy(offlinePresenceMode = mode) }
+    }
+
+    fun setSelectedOnlineStatusContacts(contacts: Set<String>) {
+        chatPrivacyPrefs.selectedOnlineStatusContacts = contacts
+        _uiState.update { it.copy(selectedOnlineStatusContacts = contacts.toList()) }
     }
 
     fun setTypingMode(mode: TypingPrivacyMode) {

@@ -7,6 +7,7 @@ sealed interface QrValidationResult {
     data object Expired : QrValidationResult
     data object SignatureMismatch : QrValidationResult
     data object MalformedData : QrValidationResult
+    data object SelfScan : QrValidationResult
 }
 
 /**
@@ -23,8 +24,8 @@ object QrSecurityValidator {
             return QrValidationResult.MalformedData
         }
 
-        // Public key must be exactly 32 bytes (64 hex characters)
-        if (payload.publicKeyHex.length != 64) {
+        // Both identity key (Ed25519) and DH key (X25519) must be exactly 32 bytes (64 hex characters)
+        if (payload.identityPubKeyHex.length != 64 || payload.dhPubKeyHex.length != 64) {
             return QrValidationResult.MalformedData
         }
 
@@ -43,11 +44,19 @@ object QrSecurityValidator {
 
         // 3. Cryptographic Anti-Tampering Signature Verification
         return try {
-            val canonicalData = payload.toCanonicalString().toByteArray(Charsets.UTF_8)
             val signatureBytes = fromHex(sigHex)
-            val publicKeyBytes = fromHex(payload.publicKeyHex)
+            val identityPubKeyBytes = fromHex(payload.identityPubKeyHex)
 
-            val isSignatureValid = Ed25519Signer.verify(canonicalData, signatureBytes, publicKeyBytes)
+            // Primary canonical verification
+            val canonicalData = payload.toCanonicalString().toByteArray(Charsets.UTF_8)
+            var isSignatureValid = Ed25519Signer.verify(canonicalData, signatureBytes, identityPubKeyBytes)
+
+            // Backward compatibility fallback for legacy v0 canonical string
+            if (!isSignatureValid && payload.version == 0) {
+                val legacyData = "${payload.nxId}|${payload.displayName}|${payload.publicKeyHex}|${payload.blePeerId}|${payload.expiresAtEpochSec ?: 0}".toByteArray(Charsets.UTF_8)
+                isSignatureValid = Ed25519Signer.verify(legacyData, signatureBytes, identityPubKeyBytes)
+            }
+
             if (isSignatureValid) {
                 QrValidationResult.Valid
             } else {
@@ -58,14 +67,19 @@ object QrSecurityValidator {
         }
     }
 
-    private fun fromHex(hex: String): ByteArray {
-        val len = hex.length
+    fun fromHex(hex: String): ByteArray {
+        val clean = hex.trim()
+        val len = clean.length
         val data = ByteArray(len / 2)
         var i = 0
         while (i < len) {
-            data[i / 2] = ((Character.digit(hex[i], 16) shl 4) + Character.digit(hex[i + 1], 16)).toByte()
+            data[i / 2] = ((Character.digit(clean[i], 16) shl 4) + Character.digit(clean[i + 1], 16)).toByte()
             i += 2
         }
         return data
+    }
+
+    fun toHex(bytes: ByteArray): String {
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 }

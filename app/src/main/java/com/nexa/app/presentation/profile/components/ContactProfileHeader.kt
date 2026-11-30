@@ -28,6 +28,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.R
+import com.nexa.app.core.identity.PeerIdentityResolver
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.presentation.common.avatar.NexaAvatar
@@ -60,6 +62,7 @@ fun ContactProfileHeader(
     displayName: String,
     customNickname: String?,
     originalRegisteredName: String?,
+    deviceContactName: String? = null,
     nxId: String,
     avatarUrl: String?,
     deviceContactPhotoUri: String?,
@@ -71,6 +74,15 @@ fun ContactProfileHeader(
 ) {
     val context = LocalContext.current
     val isDark = isSystemInDarkTheme()
+
+    val resolvedIdentity = remember(customNickname, deviceContactName, originalRegisteredName, displayName, nxId) {
+        PeerIdentityResolver.resolveIdentityDisplay(
+            customNickname = customNickname,
+            deviceContactName = deviceContactName,
+            originalRegisteredName = originalRegisteredName ?: displayName,
+            nxId = nxId
+        )
+    }
 
     val primaryTextColor = if (isDark) Color.White else Color(0xFF000000)
     val secondaryTextColor = if (isDark) Color(0xFFA0A7B5) else Color(0xFF555B66)
@@ -128,18 +140,20 @@ fun ContactProfileHeader(
                 )
             }
 
-            // Online Indicator Dot at Bottom-Right
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 12.dp, bottom = 8.dp)
-                    .size(22.dp)
-                    .clip(CircleShape)
-                    .background(statusDotBorder)
-                    .padding(2.5.dp)
-                    .clip(CircleShape)
-                    .background(if (isOnline) NexaVerifiedGreen else Color(0xFF737C8D))
-            )
+            // Online Indicator Dot at Bottom-Right (strictly hidden when offline)
+            if (isOnline) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 8.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(statusDotBorder)
+                        .padding(2.5.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF34D399))
+                )
+            }
 
             // Edit User Detail Button at Top-Right
             Box(
@@ -164,9 +178,9 @@ fun ContactProfileHeader(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Contact Primary Display Name
+        // Layer #1: Primary Display Name (Context-aware Nickname > Saved Contact Name > Registered Name)
         Text(
-            text = displayName,
+            text = resolvedIdentity.primaryDisplayName,
             style = MaterialTheme.typography.headlineMedium.copy(
                 fontWeight = FontWeight.Bold,
                 fontSize = 24.sp
@@ -176,13 +190,30 @@ fun ContactProfileHeader(
             overflow = TextOverflow.Ellipsis
         )
 
-        // Secondary Display Name / Registered Name if alias set
-        if (!customNickname.isNullOrBlank() && !originalRegisteredName.isNullOrBlank() && customNickname != originalRegisteredName) {
+        // Layer #2: Secondary Alias (when both Nickname & Device Contact Name exist)
+        if (!resolvedIdentity.secondarySubLabel.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "Registered: $originalRegisteredName",
+                text = resolvedIdentity.secondarySubLabel,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                ),
+                color = secondaryTextColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        // Layer #3: Original Registered Name (when an alias/contact name exists)
+        if (resolvedIdentity.hasCustomAlias && resolvedIdentity.originalRegisteredName.isNotBlank()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "Registered: ~ ${resolvedIdentity.originalRegisteredName}",
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                color = secondaryTextColor
+                color = secondaryTextColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 

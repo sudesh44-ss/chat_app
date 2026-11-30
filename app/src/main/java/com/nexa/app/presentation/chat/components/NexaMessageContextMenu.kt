@@ -30,11 +30,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.R
 import com.nexa.app.domain.model.Message
+import com.nexa.app.domain.model.MessageType
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
+
+const val EDIT_WINDOW_MS = 15 * 60 * 1000L
+
+fun Message.isEditable(now: Long = System.currentTimeMillis()): Boolean =
+    isOutgoing &&
+    !isDeleted &&
+    messageType == MessageType.TEXT &&
+    !plainTextContent.startsWith("📞") &&
+    !plainTextContent.startsWith("📹") &&
+    !plainTextContent.startsWith("🔒") &&
+    !plainTextContent.startsWith("⚠️") &&
+    (now - timestamp <= EDIT_WINDOW_MS)
 
 enum class ContextMenuAction {
     REPLY,
     COPY,
+    EDIT,
     FORWARD,
     PIN,
     MESSAGE_INFO,
@@ -67,7 +81,7 @@ fun NexaMessageContextMenu(
     }
 
     val contentColor = if (isDark) Color.White else Color(0xFF111111)
-    val deleteColor = MaterialTheme.colorScheme.error
+    val deleteColor = Color(0xFFF87171) // subtle crimson #F87171
 
     NexaGlassSurface(
         modifier = modifier.widthIn(min = 200.dp, max = 240.dp),
@@ -99,6 +113,19 @@ fun NexaMessageContextMenu(
                     onDismiss()
                 }
             )
+
+            // Edit (Outgoing text message within 15 mins)
+            if (message.isEditable()) {
+                ContextMenuItem(
+                    title = "Edit",
+                    iconRes = R.drawable.ic_nexa_edit,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ContextMenuAction.EDIT)
+                        onDismiss()
+                    }
+                )
+            }
 
             // 3. Forward
             ContextMenuItem(

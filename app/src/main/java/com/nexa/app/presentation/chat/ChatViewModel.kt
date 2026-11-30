@@ -81,6 +81,7 @@ data class ChatUiState(
     val showSmsFailureSheet: Boolean = false,
     val failedMessageCandidate: Message? = null,
     val isPeerOnline: Boolean = false,
+    val peerPresenceUiState: com.nexa.app.core.presence.PeerPresenceUiState = com.nexa.app.core.presence.PeerPresenceUiState.OFFLINE,
     val customNickname: String? = null,
     val deviceContactName: String? = null,
     val originalProfileName: String = "",
@@ -195,6 +196,7 @@ sealed interface ChatUiEvent {
 
     // Reactions & Message Management events
     data class ToggleReaction(val messageId: String, val emoji: String) : ChatUiEvent
+    data class EditMessage(val packetId: String, val newContent: String) : ChatUiEvent
     data class DeleteMessage(val message: Message) : ChatUiEvent
     data class ToggleStarMessage(val message: Message) : ChatUiEvent
 
@@ -214,6 +216,13 @@ sealed interface ChatUiEvent {
     data object UnblockContact : ChatUiEvent
     data class SetBlockDialogVisible(val visible: Boolean) : ChatUiEvent
     data class SetUnblockDialogVisible(val visible: Boolean) : ChatUiEvent
+
+    // Voice Note & Audio events
+    data class SendVoiceNote(
+        val filePath: String,
+        val durationMs: Long,
+        val waveform: List<Float> = emptyList()
+    ) : ChatUiEvent
 }
 
 class ChatViewModel(
@@ -489,7 +498,9 @@ class ChatViewModel(
 
             // GIF, Meme & Reactions
             is ChatUiEvent.SendGifMeme -> sendGifMeme(event.content, event.messageType)
+            is ChatUiEvent.SendVoiceNote -> sendVoiceNote(event.filePath, event.durationMs, event.waveform)
             is ChatUiEvent.ToggleReaction -> toggleReaction(event.messageId, event.emoji)
+            is ChatUiEvent.EditMessage -> editMessage(event.packetId, event.newContent)
             is ChatUiEvent.DeleteMessage -> deleteMessage(event.message)
             is ChatUiEvent.ToggleStarMessage -> toggleStarMessage(event.message)
 
@@ -741,13 +752,61 @@ class ChatViewModel(
         presenceJob?.cancel()
         if (participantNxId.isBlank()) return
         presenceJob = viewModelScope.launch {
-            chatRepository.getPresenceEvents().collect { (nxId, isOnline) ->
-                if (nxId == participantNxId) {
-                    val showOnline = chatPrivacyPrefs?.showOnlineStatus ?: true
-                    val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
-                    val canView = showOnline && presenceMode != OnlinePrivacyMode.NOBODY
-                    _uiState.update { it.copy(isPeerOnline = if (canView) isOnline else false) }
+            launch {
+                chatRepository.getPresenceEvents().collect { (nxId, isOnline) ->
+                    if (nxId == participantNxId) {
+                        com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerPresence(
+                            peerNxId = nxId,
+                            isOnline = isOnline
+                        )
+                        val showOnline = chatPrivacyPrefs?.showOnlineStatus ?: true
+                        val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
+                        val canView = showOnline && presenceMode != OnlinePrivacyMode.NOBODY
+                        val effectiveOnline = if (canView) isOnline else false
+                        _uiState.update { current ->
+                            val effectiveName = current.participantName.ifBlank { participantNxId }
+                            val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
+                                isPeerOnline = effectiveOnline,
+                                isPeerTyping = current.isPeerTyping,
+                                canViewOnline = canView,
+                                offlineMode = current.peerPresenceUiState.let { com.nexa.app.core.presence.OfflineStatusMode.OFFLINE },
+                                peerDisplayName = effectiveName,
+                                isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH || current.selectedTransport == TransportType.DTN_MESH,
+                                isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS || current.selectedTransport == TransportType.DATA_SMS
+                            )
+                            current.copy(
+                                isPeerOnline = effectiveOnline,
+                                peerPresenceUiState = presenceUi
+                            )
+                        }
+                    }
                 }
+            }
+            launch {
+                com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
+                    .observePeerPresence(participantNxId)
+                    .collect { record ->
+                        val showOnline = chatPrivacyPrefs?.showOnlineStatus ?: true
+                        val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
+                        val canView = showOnline && presenceMode != OnlinePrivacyMode.NOBODY
+                        val effectiveOnline = if (canView) record.isOnline else false
+                        _uiState.update { current ->
+                            val effectiveName = current.participantName.ifBlank { participantNxId }
+                            val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
+                                isPeerOnline = effectiveOnline,
+                                isPeerTyping = current.isPeerTyping,
+                                canViewOnline = canView,
+                                offlineMode = record.offlineMode,
+                                peerDisplayName = effectiveName,
+                                isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH || current.selectedTransport == TransportType.DTN_MESH,
+                                isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS || current.selectedTransport == TransportType.DATA_SMS
+                            )
+                            current.copy(
+                                isPeerOnline = effectiveOnline,
+                                peerPresenceUiState = presenceUi
+                            )
+                        }
+                    }
             }
         }
     }
@@ -1178,8 +1237,22 @@ class ChatViewModel(
         val text = SafeMessageParser.sanitizeInputText(state.inputText.trim())
         if (text.isBlank() || state.participantNxId.isBlank()) return
 
+        // Resolve authoritative transport strictly according to selectedRouteMode
+        val effectiveTransport = when (state.selectedRouteMode) {
+            TransportRouteMode.INTERNET -> TransportType.INTERNET
+            TransportRouteMode.MESH -> TransportType.DTN_MESH
+            TransportRouteMode.SMS -> TransportType.DATA_SMS
+            TransportRouteMode.AUTO -> {
+                if (state.connectionState is ConnectionState.Connected) {
+                    TransportType.INTERNET
+                } else {
+                    state.selectedTransport
+                }
+            }
+        }
+
         // If Data SMS mode is selected and destination phone is empty, prompt user for phone
-        if (state.selectedTransport == TransportType.DATA_SMS && state.destinationPhone.isBlank()) {
+        if (effectiveTransport == TransportType.DATA_SMS && state.destinationPhone.isBlank()) {
             _uiState.update { it.copy(showPhoneDialog = true) }
             return
         }
@@ -1192,8 +1265,8 @@ class ChatViewModel(
         }
 
         val replyTarget = state.replyingToMessage
-        _uiState.update { it.copy(inputText = "", replyingToMessage = null) }
-        NexaTelemetryEngine.recordMessageSent(state.selectedTransport)
+        _uiState.update { it.copy(inputText = "", replyingToMessage = null, selectedTransport = effectiveTransport) }
+        NexaTelemetryEngine.recordMessageSent(effectiveTransport)
 
         val convId = state.conversationId
         if (convId.isNotBlank()) {
@@ -1207,7 +1280,7 @@ class ChatViewModel(
             val result = chatRepository.sendMessage(
                 recipientNxId = state.participantNxId,
                 text = text,
-                transport = state.selectedTransport,
+                transport = effectiveTransport,
                 destinationPhone = state.destinationPhone,
                 replyToMessageId = replyTarget?.packetId
             )
@@ -1407,9 +1480,39 @@ class ChatViewModel(
         }
     }
 
+    private fun sendVoiceNote(filePath: String, durationMs: Long, waveform: List<Float>) {
+        val state = _uiState.value
+        if (state.participantNxId.isBlank()) return
+        val replyTarget = state.replyingToMessage
+        _uiState.update { it.copy(replyingToMessage = null) }
+        viewModelScope.launch {
+            chatRepository.sendMediaMessage(
+                recipientNxId = state.participantNxId,
+                localPath = filePath,
+                messageType = MessageType.VOICE,
+                caption = "",
+                replyToMessageId = replyTarget?.packetId,
+                durationMs = durationMs,
+                waveform = waveform
+            )
+        }
+    }
+
     private fun toggleReaction(messageId: String, emoji: String) {
         viewModelScope.launch {
             chatRepository.addReaction(messageId, emoji)
+        }
+    }
+
+    private fun editMessage(packetId: String, newContent: String) {
+        val trimmed = newContent.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                chatRepository.editMessage(packetId, trimmed)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error editing message: $packetId", e)
+            }
         }
     }
 

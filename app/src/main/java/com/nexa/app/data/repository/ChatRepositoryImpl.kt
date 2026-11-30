@@ -683,6 +683,7 @@ class ChatRepositoryImpl(
             status
         }
         val myNxId = getMyNxId()
+        val offlineWireValue = chatPrivacyPrefs?.offlineStatusMode?.wireValue ?: 0
         val packet = NexaWirePacket(
             packetId = UUID.randomUUID().toString(),
             type = PacketType.PACKET_PRESENCE,
@@ -691,7 +692,8 @@ class ChatRepositoryImpl(
             presence = PresencePayload(
                 nxId = myNxId,
                 status = effectiveStatus,
-                timestamp = System.currentTimeMillis()
+                timestamp = System.currentTimeMillis(),
+                offlineMode = offlineWireValue
             )
         )
         webSocketManager.sendPacket(packet)
@@ -869,12 +871,23 @@ class ChatRepositoryImpl(
                             PacketType.PACKET_MESSAGE_DELETE -> handleIncomingMessageDelete(packet)
                             PacketType.PACKET_TYPING -> {
                                 packet.typing?.let { t ->
+                                    com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerTyping(
+                                        peerNxId = packet.senderNxId,
+                                        isTyping = t.isTyping
+                                    )
                                     _typingFlow.tryEmit(Pair(t.conversationId, t.isTyping))
                                 }
                             }
                             PacketType.PACKET_PRESENCE -> {
                                 packet.presence?.let { pr ->
                                     val isOnline = pr.status == PresenceStatus.PRESENCE_ONLINE
+                                    val offlineMode = com.nexa.app.core.presence.OfflineStatusMode.fromWireValue(pr.offlineMode)
+                                    com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerPresence(
+                                        peerNxId = packet.senderNxId,
+                                        isOnline = isOnline,
+                                        offlineMode = offlineMode,
+                                        timestamp = pr.timestamp
+                                    )
                                     _presenceFlow.tryEmit(Pair(packet.senderNxId, isOnline))
                                 }
                             }
@@ -940,6 +953,7 @@ class ChatRepositoryImpl(
             replyToMessageId = parsedMessage.replyToMessageId,
             replyToSenderNxId = parsedMessage.replyToSenderNxId,
             replyToSnippet = parsedMessage.replyToSnippet,
+            messageType = parsedMessage.messageType.name,
             localSequence = nextSeq
         )
         messageDao.insertMessage(messageEntity)
@@ -947,9 +961,14 @@ class ChatRepositoryImpl(
         // 3. Update conversation list & unread count preserving pin/archive/mute metadata
         val existingChat = chatDao.getChatById(conversationId)
         val unread = (existingChat?.unreadCount ?: 0) + 1
+        val displaySummaryText = when (parsedMessage.messageType) {
+            MessageType.VOICE -> "🎤 Voice note"
+            MessageType.AUDIO -> "🎵 Audio"
+            else -> parsedMessage.plainText
+        }
         val updatedChat = chatDao.updateLastMessage(
             conversationId = conversationId,
-            text = parsedMessage.plainText,
+            text = displaySummaryText,
             timestamp = packet.timestamp,
             lastMessageId = packet.packetId,
             lastSenderNxId = senderNxId
@@ -962,7 +981,7 @@ class ChatRepositoryImpl(
                     conversationId = conversationId,
                     participantNxId = senderNxId,
                     participantName = existingChat?.participantName ?: senderNxId,
-                    lastMessageText = parsedMessage.plainText,
+                    lastMessageText = displaySummaryText,
                     lastMessageTimestamp = packet.timestamp,
                     lastMessageId = packet.packetId,
                     lastMessageSenderNxId = senderNxId,
@@ -987,7 +1006,7 @@ class ChatRepositoryImpl(
                     groupId = conversationId,
                     groupName = groupTitle,
                     senderName = resolvedName,
-                    decryptedText = parsedMessage.plainText,
+                    decryptedText = displaySummaryText,
                     messageId = packet.packetId,
                     myNxId = myProfile?.nxId,
                     myDisplayName = myProfile?.fullName
@@ -997,7 +1016,7 @@ class ChatRepositoryImpl(
                     conversationId = conversationId,
                     senderNxId = senderNxId,
                     senderDisplayName = resolvedName,
-                    decryptedText = parsedMessage.plainText,
+                    decryptedText = displaySummaryText,
                     messageId = packet.packetId
                 )
             }
@@ -1043,6 +1062,11 @@ class ChatRepositoryImpl(
         if (targetPacketId.isBlank()) return@withContext
 
         val existing = messageDao.getMessageByPacketId(targetPacketId) ?: return@withContext
+        val editedAt = if (editPayload.editedAt != 0L) editPayload.editedAt else System.currentTimeMillis()
+        if (editedAt - existing.timestamp > 16 * 60 * 1000L) {
+            Log.w(TAG, "Incoming edit for packet $targetPacketId rejected: exceeded 15-minute window")
+            return@withContext
+        }
         val senderNxId = packet.senderNxId
 
         val envelope = parseEnvelopeFromPayload(
@@ -1060,7 +1084,6 @@ class ChatRepositoryImpl(
         } else {
             "[Edited message - Decryption failed]"
         }
-        val editedAt = if (editPayload.editedAt != 0L) editPayload.editedAt else System.currentTimeMillis()
         messageDao.updateMessageContent(targetPacketId, newText, editedAt)
         chatDao.updateLastMessage(existing.conversationId, newText, existing.timestamp, existing.packetId, existing.senderNxId)
         Log.d(TAG, "Processed incoming edit for packet $targetPacketId from $senderNxId")
@@ -1087,19 +1110,33 @@ class ChatRepositoryImpl(
             }
 
             val now = System.currentTimeMillis()
-            messageDao.updateMessageContent(packetId, newContent, now)
-            chatDao.updateLastMessage(existing.conversationId, newContent, existing.timestamp, packetId, existing.senderNxId)
+            if (now - existing.timestamp > 15 * 60 * 1000L) {
+                return@withContext Result.failure(IllegalStateException("Message editing window has expired (15 minutes limit)"))
+            }
 
-            val rawPlainBytes = newContent.toByteArray(StandardCharsets.UTF_8)
+            val trimmed = newContent.trim()
+            if (trimmed.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Message content cannot be empty"))
+            }
+            if (trimmed == existing.plainTextContent.trim()) {
+                return@withContext Result.success(Unit)
+            }
+
+            messageDao.updateMessageContent(packetId, trimmed, now)
+            chatDao.updateLastMessage(existing.conversationId, trimmed, existing.timestamp, packetId, existing.senderNxId)
+
+            val rawPlainBytes = trimmed.toByteArray(StandardCharsets.UTF_8)
             val recipientContact = contactDao?.getContact(existing.recipientNxId)
             val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
 
             val envelope = doubleRatchetEngine.ratchetEncrypt(existing.recipientNxId, rawPlainBytes, recipientPubKey)
+            val isGroup = existing.conversationId.contains("group", ignoreCase = true) || existing.recipientNxId.startsWith("GRP-")
             val editPacket = NexaWirePacket(
                 packetId = UUID.randomUUID().toString(),
                 type = PacketType.PACKET_MESSAGE_EDIT,
                 senderNxId = getMyNxId(),
                 recipientNxId = existing.recipientNxId,
+                groupId = if (isGroup) existing.recipientNxId else "",
                 timestamp = now,
                 messageEdit = MessageEditPayload(
                     targetPacketId = packetId,
@@ -1435,7 +1472,9 @@ class ChatRepositoryImpl(
         localPath: String,
         messageType: MessageType,
         caption: String,
-        replyToMessageId: String?
+        replyToMessageId: String?,
+        durationMs: Long?,
+        waveform: List<Float>
     ): Result<Message> = withContext(Dispatchers.IO) {
         try {
             val myNxId = getMyNxId()
@@ -1452,7 +1491,7 @@ class ChatRepositoryImpl(
                 MessageType.GIF -> "image/gif"
                 MessageType.MEME, MessageType.IMAGE -> "image/jpeg"
                 MessageType.VIDEO -> "video/mp4"
-                MessageType.AUDIO, MessageType.VOICE -> "audio/ogg"
+                MessageType.AUDIO, MessageType.VOICE -> "audio/mp4"
                 else -> "application/octet-stream"
             }
 
@@ -1465,6 +1504,7 @@ class ChatRepositoryImpl(
                 fileSize = fileSize,
                 localPathReference = localPath,
                 thumbnailReference = localPath,
+                durationMs = durationMs,
                 transferState = "COMPLETED",
                 integrityState = "VERIFIED",
                 securityScanState = "SAFE",
@@ -1472,15 +1512,43 @@ class ChatRepositoryImpl(
             )
             messageAttachmentDao?.insertAttachment(attachment)
 
-            val displaySnippet = if (caption.isNotBlank()) caption else "[${messageType.name}]"
+            val finalContent = if (messageType == MessageType.VOICE || messageType == MessageType.AUDIO) {
+                com.nexa.app.core.audio.VoiceNoteMetadata(
+                    filePath = localPath,
+                    durationMs = durationMs ?: 0L,
+                    waveform = waveform,
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    isAudioFile = (messageType == MessageType.AUDIO)
+                ).toJson()
+            } else if (caption.isNotBlank()) {
+                caption
+            } else {
+                localPath
+            }
+
+            val displaySnippet = when (messageType) {
+                MessageType.VOICE -> {
+                    val durSec = ((durationMs ?: 0L) + 500) / 1000
+                    val durMin = durSec / 60
+                    val durRem = durSec % 60
+                    String.format(java.util.Locale.getDefault(), "🎤 Voice note (%d:%02d)", durMin, durRem)
+                }
+                MessageType.AUDIO -> "🎵 Audio: $fileName"
+                MessageType.GIF -> "🎬 GIF"
+                MessageType.MEME -> "🎭 MEME"
+                MessageType.IMAGE -> "📷 Photo"
+                MessageType.VIDEO -> "📹 Video"
+                else -> if (caption.isNotBlank()) caption else "[${messageType.name}]"
+            }
 
             val messageEntity = MessageEntity(
                 packetId = packetId,
                 conversationId = conversationId,
                 senderNxId = myNxId,
                 recipientNxId = recipientNxId,
-                plainTextContent = displaySnippet,
-                status = MessageStatus.DELIVERED.name,
+                plainTextContent = finalContent,
+                status = MessageStatus.SENT.name,
                 timestamp = timestamp,
                 isOutgoing = true,
                 transportType = TransportType.INTERNET.name,
@@ -1511,6 +1579,25 @@ class ChatRepositoryImpl(
                         unreadCount = 0
                     )
                 )
+            }
+
+            // Wire packet dispatch with Double Ratchet E2EE
+            try {
+                val rawPlainBytes = finalContent.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+                val recipientContact = contactDao?.getContact(recipientNxId)
+                val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
+                val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
+                val wirePacket = NexaWirePacket(
+                    packetId = packetId,
+                    type = PacketType.PACKET_MESSAGE,
+                    senderNxId = myNxId,
+                    recipientNxId = recipientNxId,
+                    timestamp = timestamp,
+                    message = envelope.toProtobufPayload()
+                )
+                webSocketManager.sendPacket(wirePacket)
+            } catch (e: Exception) {
+                Log.w(TAG, "Wire packet dispatch failed or offline: ${e.message}")
             }
 
             Result.success(messageEntity.toDomain())

@@ -2,6 +2,8 @@ package com.nexa.app.presentation.navigation
 
 import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
@@ -19,9 +21,13 @@ import com.nexa.app.presentation.badge.ProfileBadgeScreen
 import com.nexa.app.presentation.backup.BackupSettingsScreen
 import com.nexa.app.presentation.backup.BackupViewModel
 import com.nexa.app.presentation.backup.RestoreBackupScreen
+import com.nexa.app.presentation.calling.CallsScreen
+import com.nexa.app.presentation.calling.CallsViewModel
 import com.nexa.app.presentation.common.viewer.ProfileImageViewerScreen
 import com.nexa.app.presentation.chat.ChatScreen
 import com.nexa.app.presentation.chat.ChatViewModel
+import com.nexa.app.presentation.activity.ActivityCenterScreen
+import com.nexa.app.presentation.activity.ActivityCenterViewModel
 import com.nexa.app.presentation.contacts.ContactListScreen
 import com.nexa.app.presentation.contacts.ContactViewModel
 import com.nexa.app.presentation.contacts.PendingRequestsScreen
@@ -70,6 +76,8 @@ import com.nexa.app.presentation.settings.security.AppLockScreen
 import com.nexa.app.presentation.settings.security.ConnectedDevicesScreen
 import com.nexa.app.presentation.profile.ContactProfileScreen
 import com.nexa.app.presentation.profile.ContactProfileViewModel
+import com.nexa.app.presentation.group.GroupProfileScreen
+import com.nexa.app.presentation.group.GroupProfileViewModel
 import com.nexa.app.presentation.contacts.details.ContactDetailsScreen
 import com.nexa.app.presentation.media_explorer.MediaExplorerScreen
 import com.nexa.app.presentation.media_explorer.MediaExplorerViewModel
@@ -230,6 +238,7 @@ sealed class Screen(val route: String) {
     data object PermissionGateway : Screen("permission_gateway")
     data object Dashboard : Screen("dashboard")
     data object Status : Screen("status")
+    data object Calls : Screen("calls")
     data object Chat : Screen("chat/{conversationId}/{participantNxId}/{participantName}") {
         fun createRoute(conversationId: String, participantNxId: String, participantName: String): String {
             val safeConversationId = conversationId.ifBlank { "invalid_conversation" }
@@ -270,6 +279,11 @@ sealed class Screen(val route: String) {
     data object ContactProfile : Screen("contact_profile/{participantNxId}/{conversationId}") {
         fun createRoute(participantNxId: String, conversationId: String): String {
             return "contact_profile/${Uri.encode(participantNxId)}/${Uri.encode(conversationId)}"
+        }
+    }
+    data object GroupProfile : Screen("group_profile/{groupId}") {
+        fun createRoute(groupId: String): String {
+            return "group_profile/${Uri.encode(groupId)}"
         }
     }
     data object ContactDetails : Screen("contact_details/{participantNxId}/{conversationId}") {
@@ -826,7 +840,14 @@ fun AuthNavGraph(
                     navController.navigate(Screen.Search.route)
                 },
                 onOpenContactProfile = { nxId, conversationId ->
-                    navController.navigate(Screen.ContactProfile.createRoute(nxId, conversationId))
+                    val isGroup = conversationId.contains("group", ignoreCase = true) ||
+                                  nxId.contains("group", ignoreCase = true)
+                    if (isGroup) {
+                        val groupId = conversationId.ifBlank { nxId }
+                        navController.navigate(Screen.GroupProfile.createRoute(groupId))
+                    } else {
+                        navController.navigate(Screen.ContactProfile.createRoute(nxId, conversationId))
+                    }
                 },
                 onOpenQr = {
                     navController.navigate(Screen.QrDisplay.route)
@@ -854,6 +875,11 @@ fun AuthNavGraph(
                 },
                 onOpenStatus = {
                     navController.navigate(Screen.Status.route) {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenCalls = {
+                    navController.navigate(Screen.Calls.route) {
                         launchSingleTop = true
                     }
                 },
@@ -885,12 +911,69 @@ fun AuthNavGraph(
                         popUpTo(Screen.Dashboard.route) { inclusive = true }
                     }
                 },
+                onNavigateCalls = {
+                    navController.navigate(Screen.Calls.route) {
+                        launchSingleTop = true
+                    }
+                },
                 onNavigateProfile = {
                     navController.navigate(Screen.Account.route) {
                         launchSingleTop = true
                     }
                 },
-                onBack = { navController.popBackStack() }
+                onBack = { navController.popBackStack() },
+                onOpenContactProfile = { nxId ->
+                    navController.navigate(Screen.ContactProfile.createRoute(nxId, "")) {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenChat = { conversationId, participantNxId, participantName ->
+                    navController.navigate(Screen.Chat.createRoute(conversationId, participantNxId, participantName)) {
+                        launchSingleTop = true
+                    }
+                }
+            )
+        }
+
+        // 9b. E2EE Calls History Screen
+        composable(route = Screen.Calls.route) {
+            val app = LocalContext.current.applicationContext as NexaApplication
+            val callsViewModel: CallsViewModel = viewModel(
+                factory = CallsViewModel.Factory(
+                    callDao = app.database.callDao(),
+                    contactRepository = app.contactRepository,
+                    authRepository = authRepository
+                )
+            )
+
+            CallsScreen(
+                viewModel = callsViewModel,
+                onNavigateHome = {
+                    navController.navigate(Screen.Dashboard.route) {
+                        popUpTo(Screen.Dashboard.route) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                },
+                onNavigateProfile = {
+                    navController.navigate(Screen.Account.route) {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenChat = { peerNxId ->
+                    coroutineScope.launch {
+                        val chat = chatRepository.createOrGetConversation(peerNxId)
+                        val contact = app.contactRepository?.getContact(peerNxId)
+                        val name = contact?.effectiveDisplayName ?: peerNxId.take(8)
+                        navController.navigate(Screen.Chat.createRoute(chat.conversationId, peerNxId, name)) {
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onViewContact = { peerNxId ->
+                    navController.navigate(Screen.ContactProfile.createRoute(peerNxId, "")) {
+                        launchSingleTop = true
+                    }
+                }
             )
         }
 
@@ -929,7 +1012,14 @@ fun AuthNavGraph(
                 participantName = participantName,
                 onBack = { navController.popBackStack() },
                 onNavigateToProfile = { nxId, convId ->
-                    navController.navigate(Screen.ContactProfile.createRoute(nxId, convId))
+                    val isGroup = convId.contains("group", ignoreCase = true) ||
+                                  nxId.contains("group", ignoreCase = true)
+                    if (isGroup) {
+                        val groupId = convId.ifBlank { nxId }
+                        navController.navigate(Screen.GroupProfile.createRoute(groupId))
+                    } else {
+                        navController.navigate(Screen.ContactProfile.createRoute(nxId, convId))
+                    }
                 },
                 onNavigateToMediaExplorer = { convId, name ->
                     navController.navigate(Screen.MediaExplorer.createRoute(convId, name))
@@ -1078,6 +1168,11 @@ fun AuthNavGraph(
                         popUpTo(Screen.Dashboard.route) { inclusive = true }
                     }
                 },
+                onNavigateCalls = {
+                    navController.navigate(Screen.Calls.route) {
+                        launchSingleTop = true
+                    }
+                },
                 onNavigateProfile = {
                     navController.navigate(Screen.Account.route) {
                         launchSingleTop = true
@@ -1118,6 +1213,11 @@ fun AuthNavGraph(
                         navController.navigate(Screen.Dashboard.route) {
                             launchSingleTop = true
                         }
+                    }
+                },
+                onNavigateCalls = {
+                    navController.navigate(Screen.Calls.route) {
+                        launchSingleTop = true
                     }
                 },
                 onNavigateProfile = {
@@ -1197,6 +1297,7 @@ fun AuthNavGraph(
             PersonalPrivacyScreen(
                 chatPrivacyPrefs = app.chatPrivacyPrefs,
                 chatRepository = app.chatRepository,
+                contactRepository = app.contactRepository,
                 onNavigateBack = { navController.popBackStack() }
             )
         }
@@ -1338,6 +1439,19 @@ fun AuthNavGraph(
             val conversationId = backStackEntry.arguments?.getString("conversationId") ?: ""
             val app = LocalContext.current.applicationContext as NexaApplication
 
+            // Guard against groups opening 1-to-1 contact profile
+            val isGroupTarget = conversationId.contains("group", ignoreCase = true) ||
+                                participantNxId.contains("group", ignoreCase = true)
+            if (isGroupTarget) {
+                androidx.compose.runtime.LaunchedEffect(participantNxId, conversationId) {
+                    val targetGroupId = conversationId.ifBlank { participantNxId }
+                    navController.navigate(Screen.GroupProfile.createRoute(targetGroupId)) {
+                        popUpTo(Screen.ContactProfile.route) { inclusive = true }
+                    }
+                }
+                return@composable
+            }
+
             val profileViewModel = remember(participantNxId, conversationId) {
                 ContactProfileViewModel(
                     participantNxId = participantNxId,
@@ -1379,6 +1493,71 @@ fun AuthNavGraph(
                 },
                 onOpenPinnedMessages = { convId ->
                     navController.navigate(Screen.PinnedMessages.createRoute(convId))
+                }
+            )
+        }
+
+        // 24.b Group Profile Screen
+        composable(
+            route = Screen.GroupProfile.route,
+            arguments = listOf(
+                navArgument("groupId") { type = NavType.StringType }
+            )
+        ) { backStackEntry ->
+            val groupId = backStackEntry.arguments?.getString("groupId") ?: ""
+            val app = LocalContext.current.applicationContext as NexaApplication
+
+            val groupViewModel = remember(groupId) {
+                GroupProfileViewModel(
+                    groupId = groupId,
+                    chatDao = app.database.chatDao(),
+                    chatMemberDao = app.database.chatMemberDao(),
+                    contactDao = app.database.contactDao(),
+                    userDao = app.database.userDao(),
+                    messageDao = app.database.messageDao(),
+                    fileTransferDao = app.database.fileTransferDao()
+                )
+            }
+            val uiState by groupViewModel.uiState.collectAsState()
+
+            GroupProfileScreen(
+                uiState = uiState,
+                onBack = { navController.popBackStack() },
+                onOpenChat = {
+                    coroutineScope.launch {
+                        val chat = app.database.chatDao().getChatById(groupId)
+                            ?: app.database.chatDao().getChatByParticipant(groupId)
+                        val convId = chat?.conversationId ?: groupId
+                        val pNxId = chat?.participantNxId ?: groupId
+                        val pName = chat?.participantName ?: uiState.title
+                        navController.navigate(
+                            Screen.Chat.createRoute(convId, pNxId, pName)
+                        ) {
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onUpdateTitleAndAbout = { newTitle, newAbout ->
+                    groupViewModel.updateTitleAndAbout(newTitle, newAbout)
+                },
+                onUpdatePermissions = { sendPerm, replyPerm ->
+                    groupViewModel.updatePermissions(sendPerm, replyPerm)
+                },
+                onAddMemberWithHistory = { userNxId, options ->
+                    groupViewModel.addMemberWithHistory(userNxId, options)
+                },
+                onPromoteAdmin = { userNxId ->
+                    groupViewModel.promoteAdmin(userNxId)
+                },
+                onDemoteAdmin = { userNxId ->
+                    groupViewModel.demoteAdmin(userNxId)
+                },
+                onRemoveMember = { userNxId ->
+                    groupViewModel.removeMember(userNxId)
+                },
+                onLeaveGroup = {
+                    groupViewModel.leaveGroup()
+                    navController.popBackStack()
                 }
             )
         }
@@ -1512,14 +1691,46 @@ fun AuthNavGraph(
             )
         }
 
-        // 31. Pending Connection Requests Screen
+        // 31. Pending Connection Requests Screen -> Upgraded to Classified Activity & Requests Hub
         composable(route = Screen.PendingRequests.route) {
             val app = LocalContext.current.applicationContext as NexaApplication
             val contactViewModel = remember { ContactViewModel(app.contactRepository) }
+            val activityViewModel: ActivityCenterViewModel = viewModel(
+                factory = ActivityCenterViewModel.Factory(
+                    notificationRepository = app.activityNotificationRepository,
+                    contactViewModel = contactViewModel
+                )
+            )
 
-            PendingRequestsScreen(
-                viewModel = contactViewModel,
-                onNavigateBack = { navController.popBackStack() }
+            ActivityCenterScreen(
+                viewModel = activityViewModel,
+                onNavigateBack = { navController.popBackStack() },
+                onOpenChat = { peerNxId ->
+                    coroutineScope.launch {
+                        val chat = chatRepository.createOrGetConversation(peerNxId)
+                        val contact = app.contactRepository.getContact(peerNxId)
+                        val name = contact?.effectiveDisplayName ?: peerNxId.take(8)
+                        navController.navigate(Screen.Chat.createRoute(chat.conversationId, peerNxId, name)) {
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onOpenGroupChat = { groupId ->
+                    navController.navigate(Screen.Chat.createRoute(groupId, groupId, "Group Chat")) {
+                        launchSingleTop = true
+                    }
+                },
+                onViewContact = { peerNxId ->
+                    navController.navigate(Screen.ContactProfile.createRoute(peerNxId, "")) {
+                        launchSingleTop = true
+                    }
+                },
+                onVoiceCall = { peerNxId ->
+                    app.callManager.startCall(peerNxId = peerNxId, isVideo = false)
+                },
+                onVideoCall = { peerNxId ->
+                    app.callManager.startCall(peerNxId = peerNxId, isVideo = true)
+                }
             )
         }
     }

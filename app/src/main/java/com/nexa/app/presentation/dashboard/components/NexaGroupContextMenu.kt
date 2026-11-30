@@ -23,31 +23,36 @@ import com.nexa.app.presentation.common.glass.NexaGlassSurface
 /**
  * Group Context Menu (Long Press).
  *
- * Exact mandatory order:
- * 1. Pin / Unpin
- * 2. Archive
- * 3. View Group
- * 4. Mute / Unmute
- * 5. Select
- * 6. Delete Chats
- * 7. Mark as Read / Unread
- * 8. Leave Group
+ * Ordered list:
+ * 1. View Group Info
+ * 2. Pin / Unpin
+ * 3. Select All
+ * 4. Silent Notifications / Unmute
+ * 5. Mark as Read / Unread
+ * 6. Clear Chat
+ * 7. Archive / Unarchive
+ * 8. Exit Group
+ * 9. Delete Group (optional)
  */
 @Composable
 fun NexaGroupContextMenu(
     chat: ChatConversation,
     isPinned: Boolean = false,
     isMuted: Boolean = false,
+    isArchived: Boolean = chat.isArchived,
     onDismiss: () -> Unit,
-    onTogglePin: () -> Unit,
-    onArchive: () -> Unit,
     onViewGroup: () -> Unit,
+    onTogglePin: () -> Unit,
+    onSelectAll: () -> Unit,
     onToggleMute: () -> Unit,
-    onSelect: () -> Unit,
-    onDeleteChats: () -> Unit,
     onToggleRead: () -> Unit,
-    onLeaveGroup: () -> Unit
+    onClearChat: () -> Unit,
+    onArchive: () -> Unit,
+    onLeaveGroup: () -> Unit,
+    onDeleteGroup: (() -> Unit)? = null
 ) {
+    val isUnread = chat.unreadCount > 0 || chat.hasManualUnread
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -77,63 +82,72 @@ fun NexaGroupContextMenu(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
 
-                    // 1. Pin / Unpin
+                    // 1. View Group Info
+                    ContextMenuItemRow(
+                        label = "View Group Info",
+                        iconRes = R.drawable.ic_nexa_groups,
+                        onClick = { onDismiss(); onViewGroup() }
+                    )
+
+                    // 2. Pin / Unpin
                     ContextMenuItemRow(
                         label = if (isPinned) "Unpin" else "Pin",
                         iconRes = R.drawable.ic_nexa_pin,
                         onClick = { onDismiss(); onTogglePin() }
                     )
 
-                    // 2. Archive
+                    // 3. Select All
                     ContextMenuItemRow(
-                        label = "Archive",
-                        iconRes = R.drawable.ic_nexa_archive,
-                        onClick = { onDismiss(); onArchive() }
+                        label = "Select All",
+                        iconRes = R.drawable.ic_nexa_select,
+                        onClick = { onDismiss(); onSelectAll() }
                     )
 
-                    // 3. View Group
+                    // 4. Silent Notifications / Unmute
                     ContextMenuItemRow(
-                        label = "View Group",
-                        iconRes = R.drawable.ic_nexa_groups,
-                        onClick = { onDismiss(); onViewGroup() }
-                    )
-
-                    // 4. Mute / Unmute
-                    ContextMenuItemRow(
-                        label = if (isMuted) "Unmute" else "Mute",
+                        label = if (isMuted) "Unmute" else "Silent Notifications",
                         iconRes = if (isMuted) R.drawable.ic_nexa_bell else R.drawable.ic_nexa_mute,
                         onClick = { onDismiss(); onToggleMute() }
                     )
 
-                    // 5. Select
+                    // 5. Mark as Read / Unread
                     ContextMenuItemRow(
-                        label = "Select",
-                        iconRes = R.drawable.ic_nexa_select,
-                        onClick = { onDismiss(); onSelect() }
-                    )
-
-                    // 6. Delete Chats
-                    ContextMenuItemRow(
-                        label = "Delete Chats",
-                        iconRes = R.drawable.ic_nexa_delete,
-                        tint = MaterialTheme.colorScheme.error,
-                        onClick = { onDismiss(); onDeleteChats() }
-                    )
-
-                    // 7. Mark as Read / Unread
-                    ContextMenuItemRow(
-                        label = if (chat.unreadCount > 0) "Mark as Read" else "Mark as Unread",
+                        label = if (isUnread) "Mark as Read" else "Mark as Unread",
                         iconRes = R.drawable.ic_nexa_mark_read,
                         onClick = { onDismiss(); onToggleRead() }
                     )
 
-                    // 8. Leave Group
+                    // 6. Clear Chat
                     ContextMenuItemRow(
-                        label = "Leave Group",
+                        label = "Clear Chat",
+                        iconRes = R.drawable.ic_nexa_clear_chat,
+                        onClick = { onDismiss(); onClearChat() }
+                    )
+
+                    // 7. Archive / Unarchive
+                    ContextMenuItemRow(
+                        label = if (isArchived) "Unarchive" else "Archive",
+                        iconRes = R.drawable.ic_nexa_archive,
+                        onClick = { onDismiss(); onArchive() }
+                    )
+
+                    // 8. Exit Group
+                    ContextMenuItemRow(
+                        label = "Exit Group",
                         iconRes = R.drawable.ic_nexa_leave_group,
                         tint = MaterialTheme.colorScheme.error,
                         onClick = { onDismiss(); onLeaveGroup() }
                     )
+
+                    // 9. Delete Group (if supported)
+                    if (onDeleteGroup != null) {
+                        ContextMenuItemRow(
+                            label = "Delete Group",
+                            iconRes = R.drawable.ic_nexa_delete,
+                            tint = MaterialTheme.colorScheme.error,
+                            onClick = { onDismiss(); onDeleteGroup() }
+                        )
+                    }
                 }
             }
         }

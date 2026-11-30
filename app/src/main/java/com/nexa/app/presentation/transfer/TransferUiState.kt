@@ -31,7 +31,9 @@ sealed interface TransferUiEvent {
         val recipientNxId: String,
         val uri: Uri,
         val fileName: String,
-        val fileSizeBytes: Long
+        val fileSizeBytes: Long,
+        val caption: String? = null,
+        val isOriginalQuality: Boolean = false
     ) : TransferUiEvent
 
     data class SelectFileForPreview(

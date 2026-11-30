@@ -94,6 +94,11 @@ class QrViewModel(
                     QrValidationResult.Valid -> {
                         _uiState.update { it.copy(scannedPeer = payload, error = null) }
                     }
+                    QrValidationResult.SelfScan -> {
+                        _uiState.update {
+                            it.copy(error = "This is your own NEXA Identity QR code")
+                        }
+                    }
                     QrValidationResult.Expired -> {
                         _uiState.update {
                             it.copy(error = "This QR code has expired (15-minute anti-stalking limit). Please ask your peer to refresh.")

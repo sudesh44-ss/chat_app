@@ -3,13 +3,23 @@ package com.nexa.app.core.webrtc
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -173,6 +183,7 @@ class WebRtcClient(
     private val turnConfigProvider: () -> List<TurnServerConfig> = { TurnConfigManager.turnConfigs }
 ) {
 
+    val eglBase: EglBase by lazy { EglBase.create() }
     val peerConnectionFactory: PeerConnectionFactory
     private val isDisposed = AtomicBoolean(false)
 
@@ -182,9 +193,117 @@ class WebRtcClient(
             .createInitializationOptions()
         PeerConnectionFactory.initialize(options)
 
+        val defaultVideoEncoderFactory = DefaultVideoEncoderFactory(
+            eglBase.eglBaseContext,
+            true,
+            true
+        )
+        val defaultVideoDecoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+
         peerConnectionFactory = PeerConnectionFactory.builder()
             .setOptions(PeerConnectionFactory.Options())
+            .setVideoEncoderFactory(defaultVideoEncoderFactory)
+            .setVideoDecoderFactory(defaultVideoDecoderFactory)
             .createPeerConnectionFactory()
+    }
+
+    /**
+     * Creates a voice-optimized AudioTrack (Opus FEC, DTX, AEC, AGC, NS).
+     */
+    fun createAudioTrack(id: String = AUDIO_TRACK_ID): Pair<AudioSource, AudioTrack> {
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+        }
+        val source = peerConnectionFactory.createAudioSource(constraints)
+        val track = peerConnectionFactory.createAudioTrack(id, source)
+        track.setEnabled(true)
+        return Pair(source, track)
+    }
+
+    /**
+     * Creates a Camera2 video capturer defaulting to front camera.
+     */
+    fun createCameraCapturer(isFront: Boolean = true): CameraVideoCapturer? {
+        val enumerator = Camera2Enumerator(context)
+        val deviceNames = enumerator.deviceNames
+        for (name in deviceNames) {
+            if (isFront && enumerator.isFrontFacing(name)) {
+                return enumerator.createCapturer(name, null)
+            } else if (!isFront && enumerator.isBackFacing(name)) {
+                return enumerator.createCapturer(name, null)
+            }
+        }
+        for (name in deviceNames) {
+            val c = enumerator.createCapturer(name, null)
+            if (c != null) return c
+        }
+        return null
+    }
+
+    /**
+     * Creates a VideoSource and VideoTrack using CameraVideoCapturer.
+     */
+    fun createVideoTrack(
+        capturer: CameraVideoCapturer,
+        width: Int = 1280,
+        height: Int = 720,
+        fps: Int = 30,
+        id: String = VIDEO_TRACK_ID
+    ): Triple<SurfaceTextureHelper, VideoSource, VideoTrack> {
+        val surfaceHelper = SurfaceTextureHelper.create("CaptureThread", eglBase.eglBaseContext)
+        val videoSource = peerConnectionFactory.createVideoSource(capturer.isScreencast)
+        capturer.initialize(surfaceHelper, context, videoSource.capturerObserver)
+        capturer.startCapture(width, height, fps)
+        val track = peerConnectionFactory.createVideoTrack(id, videoSource)
+        track.setEnabled(true)
+        return Triple(surfaceHelper, videoSource, track)
+    }
+
+    /**
+     * Injects voice-optimized Opus codec parameters (FEC, DTX, minptime=10, 6-32 kbps adaptive bitrate).
+     */
+    fun optimizeOpusSdp(sdp: String): String {
+        if (!sdp.contains("opus")) return sdp
+        val lines = sdp.split("\r\n").toMutableList()
+        var opusPt: String? = null
+        for (line in lines) {
+            if (line.startsWith("a=rtpmap:") && line.contains("opus/48000")) {
+                opusPt = line.substringAfter("a=rtpmap:").substringBefore(" ")
+                break
+            }
+        }
+        if (opusPt == null) return sdp
+
+        val fmtpPrefix = "a=fmtp:$opusPt "
+        var fmtpFound = false
+        for (i in lines.indices) {
+            if (lines[i].startsWith(fmtpPrefix)) {
+                lines[i] = lines[i] + ";useinbandfec=1;usedtx=1;maxaveragebitrate=32000;minptime=10;cbr=0"
+                fmtpFound = true
+                break
+            }
+        }
+        if (!fmtpFound) {
+            for (i in lines.indices) {
+                if (lines[i].startsWith("a=rtpmap:$opusPt")) {
+                    lines.add(i + 1, "a=fmtp:$opusPt minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=32000;cbr=0")
+                    break
+                }
+            }
+        }
+        return lines.joinToString("\r\n")
+    }
+
+    /**
+     * Extracts DTLS SHA-256 fingerprint from SDP.
+     */
+    fun extractDtlsFingerprint(sdp: String): String? {
+        val regex = Regex("""a=fingerprint:sha-256\s+([A-Fa-f0-9:]+)""")
+        val match = regex.find(sdp) ?: return null
+        return match.groupValues[1]
     }
 
     /**
@@ -336,12 +455,17 @@ class WebRtcClient(
     }
 
     /**
-     * Releases PeerConnectionFactory on application shutdown.
+     * Releases PeerConnectionFactory and EglBase on application shutdown.
      */
     fun dispose() {
         if (isDisposed.compareAndSet(false, true)) {
             try {
                 peerConnectionFactory.dispose()
+                try {
+                    eglBase.release()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Non-fatal error releasing EglBase", e)
+                }
                 Log.d(TAG, "PeerConnectionFactory disposed successfully")
             } catch (e: Exception) {
                 Log.w(TAG, "Exception during PeerConnectionFactory disposal", e)
@@ -351,6 +475,8 @@ class WebRtcClient(
 
     companion object {
         const val DATA_CHANNEL_LABEL = "file_stream"
+        const val AUDIO_TRACK_ID = "ARDAMSa0"
+        const val VIDEO_TRACK_ID = "ARDAMSv0"
         private const val TAG = "WebRtcClient"
 
         /**

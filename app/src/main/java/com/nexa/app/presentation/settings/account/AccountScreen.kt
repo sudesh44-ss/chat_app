@@ -86,6 +86,7 @@ fun AccountScreen(
     authRepository: AuthRepository,
     onNavigateBack: () -> Unit,
     onNavigateHome: () -> Unit,
+    onNavigateCalls: () -> Unit = {},
     onNavigateProfile: () -> Unit,
     onNavigateChangePhone: () -> Unit,
     onNavigateSecurity: () -> Unit,
@@ -101,6 +102,10 @@ fun AccountScreen(
     val profileState by authRepository.getActiveProfile().collectAsState(initial = null)
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
+
+    val missedCallsCount by (remember(context) {
+        (context.applicationContext as? com.nexa.app.NexaApplication)?.database?.callDao()?.getUnseenMissedCallsCount()
+    } ?: remember { kotlinx.coroutines.flow.flowOf(0) }).collectAsState(initial = 0)
 
     var showEditNameDialog by remember { mutableStateOf(false) }
     var editNameText by remember { mutableStateOf("") }
@@ -207,7 +212,11 @@ fun AccountScreen(
             NexaFloatingBottomNavigation(
                 currentDestination = BottomNavDestination.PROFILE,
                 showPlusButton = false,
+                missedCallsCount = missedCallsCount,
+                userProfilePhotoUri = avatarUrl,
+                userDisplayName = displayName,
                 onNavigateHome = onNavigateHome,
+                onNavigateCalls = onNavigateCalls,
                 onNavigateProfile = onNavigateProfile
             )
         },

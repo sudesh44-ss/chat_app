@@ -1,6 +1,7 @@
 package com.nexa.app.presentation.dashboard.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,12 +9,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -27,7 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -36,10 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.R
 import com.nexa.app.core.network.ConnectionState
-import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.core.theme.NexaWarningOrange
-import com.nexa.app.presentation.common.avatar.NexaAvatar
 
 @Composable
 fun NexaTopAppBar(
@@ -47,8 +46,11 @@ fun NexaTopAppBar(
     profilePhotoUri: String? = null,
     avatarUrl: String? = null,
     displayName: String = "NEXA",
+    hasPendingRequests: Boolean = false,
+    unreadActivityCount: Int = 0,
     onAudioHeadphonesClick: () -> Unit = {},
     onBrandClick: () -> Unit = {},
+    onFriendRequestsClick: () -> Unit = {},
     onProfileClick: () -> Unit = {},
     onSettingsClick: () -> Unit = {},
     onNotificationSettingsClick: () -> Unit = {},
@@ -103,28 +105,34 @@ fun NexaTopAppBar(
                 RelayStatusBullet(connectionState = connectionState)
             }
 
-            // Right Actions: Profile Avatar + Three-dot Overflow Menu
+            // Right Actions: Friend Requests Icon + Sleek Rounded 3-Dot Overflow Menu
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onProfileClick)
+                // Monochrome Friend Requests Icon Button (replacing old profile avatar)
+                IconButton(
+                    onClick = {
+                        onFriendRequestsClick()
+                        onProfileClick()
+                    },
+                    modifier = Modifier.size(40.dp)
                 ) {
-                    if (avatarUrl != null || profilePhotoUri != null) {
-                        NexaAvatar(
-                            nexaAvatarUrl = avatarUrl,
-                            deviceContactPhotoUri = profilePhotoUri,
-                            displayName = displayName,
-                            size = 38.dp
-                        )
-                    } else {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
-                            painter = painterResource(id = R.drawable.ic_nexa_profile),
-                            contentDescription = "Profile Account",
-                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
-                            modifier = Modifier.size(38.dp)
+                            painter = painterResource(id = R.drawable.ic_nexa_friend_requests),
+                            contentDescription = "Friend Requests",
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                            modifier = Modifier.size(22.dp)
                         )
+                        if (hasPendingRequests || unreadActivityCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .align(Alignment.TopEnd)
+                                    .background(Color(0xFF34D399), CircleShape)
+                            )
+                        }
                     }
                 }
 
@@ -142,16 +150,34 @@ fun NexaTopAppBar(
                         )
                     }
 
+                    // Redesigned 3-dot popup menu: Rounded corners (20.dp), Liquid Glass style, only Settings & My QR Code
                     DropdownMenu(
                         expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
+                        onDismissRequest = { menuExpanded = false },
+                        shape = RoundedCornerShape(20.dp),
+                        containerColor = Color(0xFF16191E),
+                        modifier = Modifier.border(
+                            width = 1.dp,
+                            color = Color.White.copy(alpha = 0.10f),
+                            shape = RoundedCornerShape(20.dp)
+                        )
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Settings") },
+                            text = {
+                                Text(
+                                    text = "Settings",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 14.sp
+                                    ),
+                                    color = Color.White
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     painter = painterResource(id = R.drawable.ic_nexa_settings),
                                     contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.85f),
                                     modifier = Modifier.size(20.dp)
                                 )
                             },
@@ -161,46 +187,27 @@ fun NexaTopAppBar(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("My QR Code") },
+                            text = {
+                                Text(
+                                    text = "My QR Code",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 14.sp
+                                    ),
+                                    color = Color.White
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     painter = painterResource(id = R.drawable.ic_nexa_qr_code),
                                     contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.85f),
                                     modifier = Modifier.size(20.dp)
                                 )
                             },
                             onClick = {
                                 menuExpanded = false
                                 onQrClick()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Notification Settings") },
-                            leadingIcon = {
-                                Icon(
-                                    painter = painterResource(id = R.drawable.ic_nexa_bell),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onNotificationSettingsClick()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Lock / Reset Session", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = {
-                                Icon(
-                                    painter = painterResource(id = R.drawable.ic_nexa_shield),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onLogoutClick()
                             }
                         )
                     }

@@ -56,6 +56,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 }
                 val app = context.applicationContext as? NexaApplication
                 app?.soundManager?.stopCallRingtone()
+                app?.callManager?.endCall("declined")
             }
             ACTION_REPLY -> {
                 val remoteInput = RemoteInput.getResultsFromIntent(intent)

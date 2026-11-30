@@ -34,8 +34,18 @@ object DemoDataSeeder {
     const val DEMO_GROUP_PARTICIPANT_NX_ID = "NX-DEMO-GROUP"
     const val DEMO_GROUP_PARTICIPANT_NAME = "Demo Group"
 
-    const val DEMO_MEMBER_SAM_NX_ID = "NX-DEMO-SAM"
+    const val DEMO_GROUP_NEXA_CORE_ID = "demo_group_nexa_core"
+    const val DEMO_GROUP_NEXA_CORE_NAME = "NEXA Core Team"
+
+    const val DEMO_GROUP_COLLEGE_ID = "demo_group_college_friends"
+    const val DEMO_GROUP_COLLEGE_NAME = "College Friends"
+
+    const val DEMO_MEMBER_RAHUL_NX_ID = "NX-DEMO-RAHUL"
     const val DEMO_MEMBER_PRIYA_NX_ID = "NX-DEMO-PRIYA"
+    const val DEMO_MEMBER_AMIT_NX_ID = "NX-DEMO-AMIT"
+    const val DEMO_MEMBER_NEHA_NX_ID = "NX-DEMO-NEHA"
+    const val DEMO_MEMBER_VIKRAM_NX_ID = "NX-DEMO-VIKRAM"
+    const val DEMO_MEMBER_SAM_NX_ID = "NX-DEMO-SAM"
 
     fun getInMemoryDemoConversations(): List<com.nexa.app.domain.model.ChatConversation> {
         val now = System.currentTimeMillis()
@@ -49,11 +59,19 @@ object DemoDataSeeder {
                 unreadCount = 0
             ),
             com.nexa.app.domain.model.ChatConversation(
-                conversationId = DEMO_GROUP_CONVERSATION_ID,
-                participantNxId = DEMO_GROUP_PARTICIPANT_NX_ID,
-                participantName = DEMO_GROUP_PARTICIPANT_NAME,
-                lastMessageText = "Welcome everyone!",
-                lastMessageTimestamp = now - 30_000,
+                conversationId = DEMO_GROUP_NEXA_CORE_ID,
+                participantNxId = DEMO_GROUP_NEXA_CORE_ID,
+                participantName = DEMO_GROUP_NEXA_CORE_NAME,
+                lastMessageText = "Next release v2.4 looks great! 🚀",
+                lastMessageTimestamp = now - 20_000,
+                unreadCount = 0
+            ),
+            com.nexa.app.domain.model.ChatConversation(
+                conversationId = DEMO_GROUP_COLLEGE_ID,
+                participantNxId = DEMO_GROUP_COLLEGE_ID,
+                participantName = DEMO_GROUP_COLLEGE_NAME,
+                lastMessageText = "Who is free this weekend?",
+                lastMessageTimestamp = now - 40_000,
                 unreadCount = 0
             )
         )
@@ -65,7 +83,8 @@ object DemoDataSeeder {
             messageDao = database.messageDao(),
             contactDao = database.contactDao(),
             fileTransferDao = database.fileTransferDao(),
-            userDao = database.userDao()
+            userDao = database.userDao(),
+            chatMemberDao = database.chatMemberDao()
         )
     }
 
@@ -74,7 +93,8 @@ object DemoDataSeeder {
         messageDao: com.nexa.app.data.local.dao.MessageDao,
         contactDao: com.nexa.app.data.local.dao.ContactDao,
         fileTransferDao: com.nexa.app.data.local.dao.FileTransferDao? = null,
-        userDao: com.nexa.app.data.local.dao.UserDao? = null
+        userDao: com.nexa.app.data.local.dao.UserDao? = null,
+        chatMemberDao: com.nexa.app.data.local.dao.ChatMemberDao? = null
     ) {
         if (!com.nexa.app.BuildConfig.DEBUG && !AppLaunchConfig.isBypassAuthToHomeScreenEnabled) {
             Log.d(TAG, "Neither debug nor bypass mode active; skipping demo data seeding")
@@ -116,11 +136,15 @@ object DemoDataSeeder {
                 if (legacyAlex != null) {
                     chatDao.deleteChat("demo_personal_alex")
                 }
+                val legacyGroup = chatDao.getChatById(DEMO_GROUP_CONVERSATION_ID)
+                if (legacyGroup != null) {
+                    chatDao.deleteChat(DEMO_GROUP_CONVERSATION_ID)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Legacy demo cleanup ignored: ${e.message}")
             }
 
-            // 1. Seed Contacts (Demo Contact, Sam, Priya)
+            // 1. Seed Contacts (Demo Contact, Rahul, Priya, Amit, Neha, Vikram, Sam)
             val demoContacts = listOf(
                 ContactEntity(
                     nxId = DEMO_PERSONAL_PARTICIPANT_NX_ID,
@@ -131,18 +155,50 @@ object DemoDataSeeder {
                     createdAtTimestamp = now - 3600_000
                 ),
                 ContactEntity(
-                    nxId = DEMO_MEMBER_SAM_NX_ID,
-                    displayName = "Sam",
-                    publicKeyHex = "00".repeat(32),
-                    customNickname = "Sam",
+                    nxId = DEMO_MEMBER_RAHUL_NX_ID,
+                    displayName = "Rahul Sharma",
+                    publicKeyHex = "01".repeat(32),
+                    customNickname = "Rahul",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
                 ContactEntity(
                     nxId = DEMO_MEMBER_PRIYA_NX_ID,
-                    displayName = "Priya",
-                    publicKeyHex = "00".repeat(32),
+                    displayName = "Priya Patel",
+                    publicKeyHex = "02".repeat(32),
                     customNickname = "Priya",
+                    status = ContactStatus.MUTUAL_FRIEND,
+                    createdAtTimestamp = now - 3600_000
+                ),
+                ContactEntity(
+                    nxId = DEMO_MEMBER_AMIT_NX_ID,
+                    displayName = "Amit Verma",
+                    publicKeyHex = "03".repeat(32),
+                    customNickname = "Amit",
+                    status = ContactStatus.MUTUAL_FRIEND,
+                    createdAtTimestamp = now - 3600_000
+                ),
+                ContactEntity(
+                    nxId = DEMO_MEMBER_NEHA_NX_ID,
+                    displayName = "Neha Gupta",
+                    publicKeyHex = "04".repeat(32),
+                    customNickname = "Neha",
+                    status = ContactStatus.MUTUAL_FRIEND,
+                    createdAtTimestamp = now - 3600_000
+                ),
+                ContactEntity(
+                    nxId = DEMO_MEMBER_VIKRAM_NX_ID,
+                    displayName = "Vikram Singh",
+                    publicKeyHex = "05".repeat(32),
+                    customNickname = "Vikram",
+                    status = ContactStatus.MUTUAL_FRIEND,
+                    createdAtTimestamp = now - 3600_000
+                ),
+                ContactEntity(
+                    nxId = DEMO_MEMBER_SAM_NX_ID,
+                    displayName = "Sam",
+                    publicKeyHex = "06".repeat(32),
+                    customNickname = "Sam",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 )
@@ -222,7 +278,8 @@ object DemoDataSeeder {
                                 totalChunks = 10,
                                 status = "COMPLETED",
                                 isIncoming = false,
-                                timestamp = now - 150_000
+                                timestamp = now - 150_000,
+                                caption = "4K Sunset in the valley 🏔️"
                             ),
                             com.nexa.app.data.local.entity.TransferEntity(
                                 transferId = 1002L,
@@ -235,7 +292,8 @@ object DemoDataSeeder {
                                 totalChunks = 50,
                                 status = "COMPLETED",
                                 isIncoming = true,
-                                timestamp = now - 130_000
+                                timestamp = now - 130_000,
+                                caption = "Weekly sync recording with architecture breakdown"
                             ),
                             com.nexa.app.data.local.entity.TransferEntity(
                                 transferId = 1003L,
@@ -248,7 +306,8 @@ object DemoDataSeeder {
                                 totalChunks = 20,
                                 status = "COMPLETED",
                                 isIncoming = false,
-                                timestamp = now - 90_000
+                                timestamp = now - 90_000,
+                                caption = "Confidential protocol spec & security model"
                             ),
                             com.nexa.app.data.local.entity.TransferEntity(
                                 transferId = 1004L,
@@ -261,7 +320,8 @@ object DemoDataSeeder {
                                 totalChunks = 80,
                                 status = "COMPLETED",
                                 isIncoming = true,
-                                timestamp = now - 45_000
+                                timestamp = now - 45_000,
+                                caption = "Encrypted key store backup"
                             )
                         )
                         for (tr in demoTransfers) {
@@ -272,59 +332,186 @@ object DemoDataSeeder {
                 Log.i(TAG, "Successfully seeded Personal Demo Conversation ($DEMO_PERSONAL_CONVERSATION_ID)")
             }
 
-            // 3. Seed Group Demo Conversation ("Demo Group")
-            val existingGroupChat = chatDao.getChatById(DEMO_GROUP_CONVERSATION_ID)
-            if (existingGroupChat == null || existingGroupChat.participantName != DEMO_GROUP_PARTICIPANT_NAME) {
-                val groupChat = ChatEntity(
-                    conversationId = DEMO_GROUP_CONVERSATION_ID,
-                    participantNxId = DEMO_GROUP_PARTICIPANT_NX_ID,
-                    participantName = DEMO_GROUP_PARTICIPANT_NAME,
-                    lastMessageText = "Welcome everyone!",
-                    lastMessageTimestamp = now - 30_000,
-                    unreadCount = 0
+            // 3. Seed Demo Group 1: "NEXA Core Team" (Admin Demo)
+            val existingCoreGroup = chatDao.getChatById(DEMO_GROUP_NEXA_CORE_ID)
+            if (existingCoreGroup == null || existingCoreGroup.participantName != DEMO_GROUP_NEXA_CORE_NAME) {
+                val coreGroupChat = ChatEntity(
+                    conversationId = DEMO_GROUP_NEXA_CORE_ID,
+                    participantNxId = DEMO_GROUP_NEXA_CORE_ID,
+                    participantName = DEMO_GROUP_NEXA_CORE_NAME,
+                    lastMessageText = "Next release v2.4 looks great! 🚀",
+                    lastMessageTimestamp = now - 20_000,
+                    unreadCount = 0,
+                    chatType = "GROUP",
+                    about = "Official development & architecture team for NEXA protocol."
                 )
-                chatDao.upsertChat(groupChat)
+                chatDao.upsertChat(coreGroupChat)
 
-                val groupMessages = listOf(
+                val coreMessages = listOf(
                     MessageEntity(
-                        packetId = "demo_group_msg_1",
-                        conversationId = DEMO_GROUP_CONVERSATION_ID,
-                        senderNxId = DEMO_MEMBER_SAM_NX_ID,
-                        recipientNxId = DEMO_GROUP_PARTICIPANT_NX_ID,
-                        plainTextContent = "Testing local offline mesh and store-carry-forward routing.",
+                        packetId = "demo_core_msg_1",
+                        conversationId = DEMO_GROUP_NEXA_CORE_ID,
+                        senderNxId = DEMO_MEMBER_RAHUL_NX_ID,
+                        recipientNxId = DEMO_GROUP_NEXA_CORE_ID,
+                        plainTextContent = "Architecture review for v2.4 E2EE protocol is scheduled at 4 PM.",
                         status = MessageStatus.READ.name,
                         timestamp = now - 150_000,
-                        isOutgoing = false,
-                        transportType = TransportType.DTN_MESH.name
-                    ),
-                    MessageEntity(
-                        packetId = "demo_group_msg_2",
-                        conversationId = DEMO_GROUP_CONVERSATION_ID,
-                        senderNxId = DEMO_MEMBER_PRIYA_NX_ID,
-                        recipientNxId = DEMO_GROUP_PARTICIPANT_NX_ID,
-                        plainTextContent = "All systems verified locally. High-priority privacy active.",
-                        status = MessageStatus.READ.name,
-                        timestamp = now - 90_000,
                         isOutgoing = false,
                         transportType = TransportType.INTERNET.name
                     ),
                     MessageEntity(
-                        packetId = "demo_group_msg_3",
-                        conversationId = DEMO_GROUP_CONVERSATION_ID,
-                        senderNxId = DEMO_PERSONAL_PARTICIPANT_NX_ID,
-                        recipientNxId = DEMO_GROUP_PARTICIPANT_NX_ID,
-                        plainTextContent = "Welcome everyone!",
+                        packetId = "demo_core_msg_2",
+                        conversationId = DEMO_GROUP_NEXA_CORE_ID,
+                        senderNxId = DEMO_MEMBER_AMIT_NX_ID,
+                        recipientNxId = DEMO_GROUP_NEXA_CORE_ID,
+                        plainTextContent = "Benchmarking DTN mesh transfer rates on local nodes now.",
+                        status = MessageStatus.READ.name,
+                        timestamp = now - 90_000,
+                        isOutgoing = false,
+                        transportType = TransportType.DTN_MESH.name
+                    ),
+                    MessageEntity(
+                        packetId = "demo_core_msg_3",
+                        conversationId = DEMO_GROUP_NEXA_CORE_ID,
+                        senderNxId = DEMO_MEMBER_NEHA_NX_ID,
+                        recipientNxId = DEMO_GROUP_NEXA_CORE_ID,
+                        plainTextContent = "Next release v2.4 looks great! 🚀",
                         status = MessageStatus.DELIVERED.name,
-                        timestamp = now - 30_000,
+                        timestamp = now - 20_000,
                         isOutgoing = false,
                         transportType = TransportType.INTERNET.name
                     )
                 )
 
-                for (msg in groupMessages) {
+                for (msg in coreMessages) {
                     messageDao.insertMessageIfNotExists(msg)
                 }
-                Log.i(TAG, "Successfully seeded Group Demo Conversation ($DEMO_GROUP_CONVERSATION_ID)")
+
+                chatMemberDao?.let { cmDao ->
+                    val myProfile = userDao?.getLocalProfile()
+                    val myNxId = myProfile?.nxId ?: "NX-DEV-USER"
+                    val members = listOf(
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_NEXA_CORE_ID,
+                            userNxId = myNxId,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_ADMIN,
+                            joinedAt = now - 3600_000
+                        ),
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_NEXA_CORE_ID,
+                            userNxId = DEMO_MEMBER_RAHUL_NX_ID,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_ADMIN,
+                            joinedAt = now - 3600_000
+                        ),
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_NEXA_CORE_ID,
+                            userNxId = DEMO_MEMBER_AMIT_NX_ID,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_MEMBER,
+                            joinedAt = now - 3600_000
+                        ),
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_NEXA_CORE_ID,
+                            userNxId = DEMO_MEMBER_NEHA_NX_ID,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_MEMBER,
+                            joinedAt = now - 3600_000
+                        )
+                    )
+                    for (m in members) {
+                        cmDao.upsertMember(m)
+                    }
+                }
+                Log.i(TAG, "Successfully seeded Demo Group 1: NEXA Core Team ($DEMO_GROUP_NEXA_CORE_ID)")
+            }
+
+            // 4. Seed Demo Group 2: "College Friends" (Member Demo)
+            val existingCollegeGroup = chatDao.getChatById(DEMO_GROUP_COLLEGE_ID)
+            if (existingCollegeGroup == null || existingCollegeGroup.participantName != DEMO_GROUP_COLLEGE_NAME) {
+                val collegeGroupChat = ChatEntity(
+                    conversationId = DEMO_GROUP_COLLEGE_ID,
+                    participantNxId = DEMO_GROUP_COLLEGE_ID,
+                    participantName = DEMO_GROUP_COLLEGE_NAME,
+                    lastMessageText = "Who is free this weekend?",
+                    lastMessageTimestamp = now - 40_000,
+                    unreadCount = 0,
+                    chatType = "GROUP",
+                    about = "Weekend hangouts, study syncs, and coding meetups."
+                )
+                chatDao.upsertChat(collegeGroupChat)
+
+                val collegeMessages = listOf(
+                    MessageEntity(
+                        packetId = "demo_college_msg_1",
+                        conversationId = DEMO_GROUP_COLLEGE_ID,
+                        senderNxId = DEMO_MEMBER_PRIYA_NX_ID,
+                        recipientNxId = DEMO_GROUP_COLLEGE_ID,
+                        plainTextContent = "Hey everyone! Welcome to the group chat.",
+                        status = MessageStatus.READ.name,
+                        timestamp = now - 180_000,
+                        isOutgoing = false,
+                        transportType = TransportType.INTERNET.name
+                    ),
+                    MessageEntity(
+                        packetId = "demo_college_msg_2",
+                        conversationId = DEMO_GROUP_COLLEGE_ID,
+                        senderNxId = DEMO_MEMBER_VIKRAM_NX_ID,
+                        recipientNxId = DEMO_GROUP_COLLEGE_ID,
+                        plainTextContent = "Are we meeting up near the campus library tomorrow?",
+                        status = MessageStatus.READ.name,
+                        timestamp = now - 110_000,
+                        isOutgoing = false,
+                        transportType = TransportType.INTERNET.name
+                    ),
+                    MessageEntity(
+                        packetId = "demo_college_msg_3",
+                        conversationId = DEMO_GROUP_COLLEGE_ID,
+                        senderNxId = DEMO_MEMBER_RAHUL_NX_ID,
+                        recipientNxId = DEMO_GROUP_COLLEGE_ID,
+                        plainTextContent = "Who is free this weekend?",
+                        status = MessageStatus.DELIVERED.name,
+                        timestamp = now - 40_000,
+                        isOutgoing = false,
+                        transportType = TransportType.INTERNET.name
+                    )
+                )
+
+                for (msg in collegeMessages) {
+                    messageDao.insertMessageIfNotExists(msg)
+                }
+
+                chatMemberDao?.let { cmDao ->
+                    val myProfile = userDao?.getLocalProfile()
+                    val myNxId = myProfile?.nxId ?: "NX-DEV-USER"
+                    val members = listOf(
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_COLLEGE_ID,
+                            userNxId = DEMO_MEMBER_RAHUL_NX_ID,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_ADMIN,
+                            joinedAt = now - 7200_000
+                        ),
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_COLLEGE_ID,
+                            userNxId = DEMO_MEMBER_PRIYA_NX_ID,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_ADMIN,
+                            joinedAt = now - 7200_000
+                        ),
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_COLLEGE_ID,
+                            userNxId = myNxId,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_MEMBER,
+                            joinedAt = now - 3600_000
+                        ),
+                        com.nexa.app.data.local.entity.ChatMemberEntity(
+                            chatId = DEMO_GROUP_COLLEGE_ID,
+                            userNxId = DEMO_MEMBER_VIKRAM_NX_ID,
+                            role = com.nexa.app.core.group.GroupConfig.ROLE_MEMBER,
+                            joinedAt = now - 3600_000
+                        )
+                    )
+                    for (m in members) {
+                        cmDao.upsertMember(m)
+                    }
+                }
+                Log.i(TAG, "Successfully seeded Demo Group 2: College Friends ($DEMO_GROUP_COLLEGE_ID)")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error while seeding demo conversations", e)

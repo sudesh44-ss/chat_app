@@ -1,24 +1,30 @@
 package com.nexa.app.presentation.chat.components
 
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -26,8 +32,11 @@ import androidx.compose.ui.unit.sp
 import com.nexa.app.R
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaWarningOrange
+import com.nexa.app.data.local.preferences.TransportRouteMode
 import com.nexa.app.domain.model.TransportType
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
+
+typealias ChatTransportMode = TransportRouteMode
 
 enum class NexaTransportOption {
     INTERNET,
@@ -37,11 +46,189 @@ enum class NexaTransportOption {
 }
 
 /**
- * Message Transport Selector with exact 4 options:
- * 1. Internet
- * 2. SMS
- * 3. Mesh / Nearby Bluetooth
- * 4. Auto
+ * Compact, floating top-right DropdownMenu for Transport Routing Mode.
+ * Anchored directly beneath the `ic_route` icon in NexaChatHeader.
+ *
+ * Matching Three-Dots menu style:
+ * - Corner radius: 16.dp
+ * - Surface color: #1A1D21 (dark-slate)
+ * - Border: 1.dp #2E333D
+ * - Width: widthIn(min = 190.dp, max = 225.dp)
+ * - Single-line items:
+ *   - Left: 20.dp monochrome stroke icon
+ *   - Center: Clean single-line label (Auto, Internet, Mesh, SMS)
+ *   - Right: Subtle mint checkmark (✓, #34D399) on active mode
+ *   - SMS: Muted (alpha = 0.45f) with inline "(No number)" tag and brief toast if tapped when phone is missing.
+ */
+@Composable
+fun TransportModeDropdownMenu(
+    expanded: Boolean,
+    currentMode: TransportRouteMode,
+    isPeerPhoneAvailable: Boolean,
+    onModeSelected: (TransportRouteMode) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+
+    MaterialTheme(
+        colorScheme = MaterialTheme.colorScheme.copy(
+            surface = Color(0xFF1A1D21)
+        )
+    ) {
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismiss,
+            shape = RoundedCornerShape(16.dp),
+            modifier = modifier
+                .widthIn(min = 190.dp, max = 225.dp)
+                .background(Color(0xFF1A1D21), RoundedCornerShape(16.dp))
+                .border(
+                    BorderStroke(1.dp, Color(0xFF2E333D)),
+                    RoundedCornerShape(16.dp)
+                )
+        ) {
+            // 1. Auto
+            TransportModeDropdownItem(
+                label = "Auto",
+                iconRes = R.drawable.ic_transport_auto,
+                isSelected = currentMode == TransportRouteMode.AUTO,
+                isEnabled = true,
+                onClick = {
+                    onModeSelected(TransportRouteMode.AUTO)
+                    onDismiss()
+                }
+            )
+
+            // 2. Internet
+            TransportModeDropdownItem(
+                label = "Internet",
+                iconRes = R.drawable.ic_transport_internet,
+                isSelected = currentMode == TransportRouteMode.INTERNET,
+                isEnabled = true,
+                onClick = {
+                    onModeSelected(TransportRouteMode.INTERNET)
+                    onDismiss()
+                }
+            )
+
+            // 3. Mesh
+            TransportModeDropdownItem(
+                label = "Mesh",
+                iconRes = R.drawable.ic_transport_mesh,
+                isSelected = currentMode == TransportRouteMode.MESH,
+                isEnabled = true,
+                onClick = {
+                    onModeSelected(TransportRouteMode.MESH)
+                    onDismiss()
+                }
+            )
+
+            // 4. SMS
+            TransportModeDropdownItem(
+                label = "SMS",
+                iconRes = R.drawable.ic_transport_sms,
+                isSelected = isPeerPhoneAvailable && currentMode == TransportRouteMode.SMS,
+                isEnabled = isPeerPhoneAvailable,
+                unavailableTag = if (!isPeerPhoneAvailable) "(No number)" else null,
+                onClick = {
+                    if (isPeerPhoneAvailable) {
+                        onModeSelected(TransportRouteMode.SMS)
+                        onDismiss()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "Peer phone number is required for SMS routing",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransportModeDropdownItem(
+    label: String,
+    iconRes: Int,
+    isSelected: Boolean,
+    isEnabled: Boolean,
+    unavailableTag: String? = null,
+    onClick: () -> Unit
+) {
+    val rowModifier = Modifier
+        .fillMaxWidth()
+        .clickable(onClick = onClick)
+        .padding(horizontal = 16.dp, vertical = 12.dp)
+        .let { if (!isEnabled) it.alpha(0.45f) else it }
+
+    Row(
+        modifier = rowModifier,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            painter = painterResource(id = iconRes),
+            contentDescription = label,
+            tint = if (isSelected) Color(0xFF34D399) else Color.White,
+            modifier = Modifier.size(20.dp)
+        )
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                fontSize = 14.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                color = Color.White
+            )
+            if (unavailableTag != null) {
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = unavailableTag,
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8)
+                )
+            }
+        }
+
+        if (isSelected) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                painter = painterResource(id = R.drawable.ic_nexa_check),
+                contentDescription = "Active Mode",
+                tint = Color(0xFF34D399),
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Legacy modal bottom sheet kept for backwards compatibility.
+ */
+@Composable
+fun TransportModeSelectorSheet(
+    currentMode: TransportRouteMode,
+    isPeerPhoneAvailable: Boolean,
+    onModeSelected: (TransportRouteMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    TransportModeDropdownMenu(
+        expanded = true,
+        currentMode = currentMode,
+        isPeerPhoneAvailable = isPeerPhoneAvailable,
+        onModeSelected = onModeSelected,
+        onDismiss = {}
+    )
+}
+
+/**
+ * Legacy Message Transport Selector supporting NexaTransportOption.
  */
 @Composable
 fun NexaTransportSelector(
@@ -50,162 +237,26 @@ fun NexaTransportSelector(
     modifier: Modifier = Modifier,
     isSmsSupported: Boolean = false
 ) {
-    val isDark = isSystemInDarkTheme()
-
-    val surfaceColor = if (isDark) {
-        Color(0xEE1E1E1E)
-    } else {
-        Color(0xEEFFFFFF)
+    val mode = when (currentOption) {
+        NexaTransportOption.AUTO -> TransportRouteMode.AUTO
+        NexaTransportOption.INTERNET -> TransportRouteMode.INTERNET
+        NexaTransportOption.MESH_BLUETOOTH -> TransportRouteMode.MESH
+        NexaTransportOption.SMS -> TransportRouteMode.SMS
     }
-
-    val contentColor = if (isDark) Color.White else Color(0xFF111111)
-    val subtitleColor = if (isDark) Color(0xFF9E9E9E) else Color(0xFF666666)
-
-    NexaGlassSurface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        surfaceColor = surfaceColor,
-        elevation = 10.dp
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "Message Transport",
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                color = contentColor
-            )
-            Text(
-                text = "All transports strictly maintain end-to-end encryption (E2EE).",
-                fontSize = 12.sp,
-                color = subtitleColor
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // 1. Internet
-            TransportOptionItem(
-                title = "Internet",
-                description = "Zero-disk RAM relay. Lowest latency & rich media.",
-                iconRes = R.drawable.ic_nexa_wifi,
-                tint = MaterialTheme.colorScheme.primary,
-                isSelected = currentOption == NexaTransportOption.INTERNET,
-                isEnabled = true,
-                onClick = { onOptionSelected(NexaTransportOption.INTERNET) }
-            )
-
-            // 2. Encrypted SMS fallback (zero SMS permissions, external composer)
-            TransportOptionItem(
-                title = "Encrypted SMS",
-                description = if (isSmsSupported) "When Internet and mesh are unavailable. Text only, sent by your SMS app." else "Unavailable: this device does not report SMS capability.",
-                iconRes = R.drawable.ic_nexa_messages_square,
-                tint = if (isSmsSupported) NexaWarningOrange else Color.Gray,
-                isSelected = isSmsSupported && currentOption == NexaTransportOption.SMS,
-                isEnabled = isSmsSupported,
-                onClick = {
-                    if (isSmsSupported) {
-                        onOptionSelected(NexaTransportOption.SMS)
-                    }
+    TransportModeDropdownMenu(
+        expanded = true,
+        currentMode = mode,
+        isPeerPhoneAvailable = isSmsSupported,
+        onModeSelected = { selected ->
+            onOptionSelected(
+                when (selected) {
+                    TransportRouteMode.AUTO -> NexaTransportOption.AUTO
+                    TransportRouteMode.INTERNET -> NexaTransportOption.INTERNET
+                    TransportRouteMode.MESH -> NexaTransportOption.MESH_BLUETOOTH
+                    TransportRouteMode.SMS -> NexaTransportOption.SMS
                 }
             )
-
-            // 3. Mesh / Nearby Bluetooth
-            TransportOptionItem(
-                title = "Mesh / Nearby Bluetooth",
-                description = "Peer-to-peer store-carry-forward. Zero infrastructure.",
-                iconRes = R.drawable.ic_nexa_mesh,
-                tint = NexaBadgeMonospace,
-                isSelected = currentOption == NexaTransportOption.MESH_BLUETOOTH,
-                isEnabled = true,
-                onClick = { onOptionSelected(NexaTransportOption.MESH_BLUETOOTH) }
-            )
-
-            // 4. Auto
-            TransportOptionItem(
-                title = "Auto",
-                description = "Intelligently routes via fastest available channel.",
-                iconRes = R.drawable.ic_nexa_badge_check,
-                tint = contentColor,
-                isSelected = currentOption == NexaTransportOption.AUTO,
-                isEnabled = true,
-                onClick = { onOptionSelected(NexaTransportOption.AUTO) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun TransportOptionItem(
-    title: String,
-    description: String,
-    iconRes: Int,
-    tint: Color,
-    isSelected: Boolean,
-    isEnabled: Boolean = true,
-    onClick: () -> Unit
-) {
-    val isDark = isSystemInDarkTheme()
-    val effectiveTint = if (isEnabled) tint else Color.Gray
-    val bgColor = if (isSelected && isEnabled) {
-        tint.copy(alpha = if (isDark) 0.18f else 0.12f)
-    } else {
-        Color.Transparent
-    }
-
-    NexaGlassSurface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = isEnabled, onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        surfaceColor = bgColor,
-        isSelected = isSelected && isEnabled,
-        elevation = if (isSelected && isEnabled) 2.dp else 0.dp
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                painter = painterResource(id = iconRes),
-                contentDescription = title,
-                tint = effectiveTint,
-                modifier = Modifier.size(24.dp)
-            )
-            Spacer(modifier = Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = title,
-                        fontSize = 15.sp,
-                        fontWeight = if (isSelected && isEnabled) FontWeight.Bold else FontWeight.Medium,
-                        color = if (!isEnabled) Color.Gray else if (isDark) Color.White else Color.Black
-                    )
-                    if (!isEnabled) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "(Disabled)",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.8f)
-                        )
-                    }
-                }
-                Text(
-                    text = description,
-                    fontSize = 12.sp,
-                    color = if (!isEnabled) Color.Gray.copy(alpha = 0.8f) else if (isDark) Color(0xFFAAAAAA) else Color(0xFF666666)
-                )
-            }
-            if (isSelected && isEnabled) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_nexa_check),
-                    contentDescription = "Selected",
-                    tint = effectiveTint,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
-    }
+        },
+        onDismiss = {}
+    )
 }

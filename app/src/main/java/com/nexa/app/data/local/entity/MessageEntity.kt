@@ -39,6 +39,7 @@ data class MessageEntity(
     val messageType: String = "TEXT",
     val localSequence: Long = 0L,
     val isDeleted: Boolean = false,
+    val isDeletedForEveryone: Boolean = false,
     val isStarred: Boolean = false,
     val editedAt: Long? = null,
     val localState: String = "PERSISTED"
@@ -51,7 +52,20 @@ fun MessageEntity.toDomain(): Message {
         senderNxId = senderNxId,
         recipientNxId = recipientNxId,
         plainTextContent = plainTextContent,
-        status = MessageStatus.valueOf(status),
+        status = try {
+            when (status.uppercase()) {
+                "CREATED", "PENDING" -> MessageStatus.PENDING
+                "QUEUED", "SENT" -> MessageStatus.SENT
+                "RELAYED" -> MessageStatus.RELAYED
+                "DELIVERED" -> MessageStatus.DELIVERED
+                "READ", "SEEN" -> MessageStatus.READ
+                "FAILED" -> MessageStatus.FAILED
+                "EXPIRED" -> MessageStatus.EXPIRED
+                else -> MessageStatus.valueOf(status)
+            }
+        } catch (e: Exception) {
+            MessageStatus.PENDING
+        },
         timestamp = timestamp,
         isOutgoing = isOutgoing,
         transportType = try {

@@ -33,13 +33,14 @@ class ChatScreenRedesignUnitTests {
     @Test
     fun testContextMenu_exactSixItemsInExactOrder() {
         val actions = ContextMenuAction.values()
-        assertEquals(6, actions.size)
+        assertEquals(7, actions.size)
         assertEquals(ContextMenuAction.REPLY, actions[0])
         assertEquals(ContextMenuAction.COPY, actions[1])
-        assertEquals(ContextMenuAction.FORWARD, actions[2])
-        assertEquals(ContextMenuAction.PIN, actions[3])
-        assertEquals(ContextMenuAction.MESSAGE_INFO, actions[4])
-        assertEquals(ContextMenuAction.DELETE, actions[5])
+        assertEquals(ContextMenuAction.EDIT, actions[2])
+        assertEquals(ContextMenuAction.FORWARD, actions[3])
+        assertEquals(ContextMenuAction.PIN, actions[4])
+        assertEquals(ContextMenuAction.MESSAGE_INFO, actions[5])
+        assertEquals(ContextMenuAction.DELETE, actions[6])
     }
 
     // ==========================================
@@ -99,7 +100,7 @@ class ChatScreenRedesignUnitTests {
     @Test
     fun testChatOverflowMenu_exactEightItemsInExactOrder() {
         val items = ChatOverflowAction.values()
-        assertEquals(11, items.size)
+        assertEquals(13, items.size)
         assertEquals(ChatOverflowAction.VIEW_PROFILE, items[0])
         assertEquals(ChatOverflowAction.SEARCH_CHAT, items[1])
         assertEquals(ChatOverflowAction.BACKUP_POLICY, items[2])
@@ -111,6 +112,8 @@ class ChatScreenRedesignUnitTests {
         assertEquals(ChatOverflowAction.ARCHIVE_CHAT, items[8])
         assertEquals(ChatOverflowAction.BLOCK_CONTACT, items[9])
         assertEquals(ChatOverflowAction.UNBLOCK_CONTACT, items[10])
+        assertEquals(ChatOverflowAction.ENTER_GHOST_CHAT, items[11])
+        assertEquals(ChatOverflowAction.LEAVE_GHOST_CHAT, items[12])
     }
 
     // ==========================================

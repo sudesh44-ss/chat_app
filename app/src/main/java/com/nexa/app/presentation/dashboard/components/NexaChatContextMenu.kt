@@ -36,6 +36,7 @@ fun NexaChatContextMenu(
     isPinned: Boolean = false,
     isMuted: Boolean = false,
     isBlocked: Boolean = false,
+    isArchived: Boolean = chat.isArchived,
     onDismiss: () -> Unit,
     onViewContact: () -> Unit,
     onTogglePin: () -> Unit,
@@ -45,8 +46,10 @@ fun NexaChatContextMenu(
     onViewStatus: () -> Unit,
     onMarkUnread: () -> Unit,
     onClearChat: () -> Unit,
-    onArchive: () -> Unit
+    onArchive: () -> Unit,
+    onDeleteChat: (() -> Unit)? = null
 ) {
+    val isUnread = chat.unreadCount > 0 || chat.hasManualUnread
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -75,18 +78,25 @@ fun NexaChatContextMenu(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
 
+                    // 1. View Contact
                     ContextMenuItemRow("View Contact", R.drawable.ic_nexa_view_contact) {
                         onDismiss()
                         onViewContact()
                     }
+
+                    // 2. Pin / Unpin
                     ContextMenuItemRow(if (isPinned) "Unpin" else "Pin", R.drawable.ic_nexa_pin) {
                         onDismiss()
                         onTogglePin()
                     }
+
+                    // 3. Select All
                     ContextMenuItemRow("Select All", R.drawable.ic_nexa_select) {
                         onDismiss()
                         onSelectAll()
                     }
+
+                    // 4. Block / Unblock
                     ContextMenuItemRow(
                         if (isBlocked) "Unblock" else "Block",
                         R.drawable.ic_nexa_block,
@@ -95,28 +105,50 @@ fun NexaChatContextMenu(
                         onDismiss()
                         onToggleBlock()
                     }
+
+                    // 5. Silent Notifications / Unmute
                     ContextMenuItemRow(
-                        if (isMuted) "Unmute Notifications" else "Silent Notifications",
+                        if (isMuted) "Unmute" else "Silent Notifications",
                         if (isMuted) R.drawable.ic_nexa_bell else R.drawable.ic_nexa_mute
                     ) {
                         onDismiss()
                         onToggleMute()
                     }
+
+                    // 6. View Status
                     ContextMenuItemRow("View Status", R.drawable.ic_nexa_clock_fading) {
                         onDismiss()
                         onViewStatus()
                     }
-                    ContextMenuItemRow("Mark as Unread", R.drawable.ic_nexa_mark_read) {
+
+                    // 7. Mark as Read / Unread
+                    ContextMenuItemRow(if (isUnread) "Mark as Read" else "Mark as Unread", R.drawable.ic_nexa_mark_read) {
                         onDismiss()
                         onMarkUnread()
                     }
+
+                    // 8. Clear Chat
                     ContextMenuItemRow("Clear Chat", R.drawable.ic_nexa_clear_chat) {
                         onDismiss()
                         onClearChat()
                     }
-                    ContextMenuItemRow("Archive", R.drawable.ic_nexa_archive) {
+
+                    // 9. Archive / Unarchive
+                    ContextMenuItemRow(if (isArchived) "Unarchive" else "Archive", R.drawable.ic_nexa_archive) {
                         onDismiss()
                         onArchive()
+                    }
+
+                    // 10. Delete
+                    if (onDeleteChat != null) {
+                        ContextMenuItemRow(
+                            label = "Delete",
+                            iconRes = R.drawable.ic_nexa_delete,
+                            tint = MaterialTheme.colorScheme.error
+                        ) {
+                            onDismiss()
+                            onDeleteChat()
+                        }
                     }
                 }
             }

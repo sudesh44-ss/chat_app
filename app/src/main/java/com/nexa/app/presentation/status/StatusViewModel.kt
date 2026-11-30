@@ -138,6 +138,16 @@ class StatusViewModel(
         }
     }
 
+    fun setStatusMuted(userNxId: String, isMuted: Boolean) {
+        viewModelScope.launch {
+            try {
+                statusRepository.setStatusMuted(userNxId, isMuted)
+            } catch (e: Exception) {
+                android.util.Log.e("StatusViewModel", "Failed to update status mute", e)
+            }
+        }
+    }
+
     fun createTextStatus(caption: String, privacy: String = "CONTACTS") {
         if (caption.isBlank()) return
         viewModelScope.launch {

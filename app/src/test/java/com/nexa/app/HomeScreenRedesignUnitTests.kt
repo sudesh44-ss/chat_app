@@ -158,8 +158,9 @@ class HomeScreenRedesignUnitTests {
     @Test
     fun testBottomNavDestinations() {
         val destinations = BottomNavDestination.values()
-        assertEquals(3, destinations.size)
+        assertEquals(4, destinations.size)
         assertTrue(destinations.contains(BottomNavDestination.HOME))
+        assertTrue(destinations.contains(BottomNavDestination.CALLS))
         assertTrue(destinations.contains(BottomNavDestination.PROFILE))
         assertTrue(destinations.contains(BottomNavDestination.SETTINGS))
     }

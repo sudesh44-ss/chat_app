@@ -262,19 +262,21 @@ object SafeMessageParser {
         val plainText: String,
         val replyToMessageId: String? = null,
         val replyToSenderNxId: String? = null,
-        val replyToSnippet: String? = null
+        val replyToSnippet: String? = null,
+        val messageType: com.nexa.app.domain.model.MessageType = com.nexa.app.domain.model.MessageType.TEXT
     )
 
     /**
      * Parses decrypted text from Double Ratchet AEAD.
-     * If the payload is a structured CHAT_MESSAGE JSON envelope containing reply metadata,
-     * extracts text and reply references. Otherwise returns original text.
+     * If the payload is a structured CHAT_MESSAGE or VOICE_NOTE JSON envelope,
+     * extracts text, reply references, and message type. Otherwise returns original text.
      */
     fun parseIncomingPayload(decryptedText: String): DecryptedChatMessage {
-        if (decryptedText.startsWith("{") && decryptedText.contains("\"type\":\"CHAT_MESSAGE\"")) {
+        if (decryptedText.startsWith("{")) {
             try {
                 val json = org.json.JSONObject(decryptedText)
-                if (json.optString("type") == "CHAT_MESSAGE") {
+                val type = json.optString("type")
+                if (type == "CHAT_MESSAGE") {
                     val text = json.optString("text", "")
                     val replyId = json.optString("replyToMessageId").takeIf { it.isNotBlank() }
                     val replySender = json.optString("replyToSender").takeIf { it.isNotBlank() }
@@ -283,7 +285,14 @@ object SafeMessageParser {
                         plainText = text,
                         replyToMessageId = replyId,
                         replyToSenderNxId = replySender,
-                        replyToSnippet = replySnippet
+                        replyToSnippet = replySnippet,
+                        messageType = com.nexa.app.domain.model.MessageType.TEXT
+                    )
+                } else if (type == "VOICE_NOTE" || type == "AUDIO_FILE") {
+                    val isAudio = type == "AUDIO_FILE" || json.optBoolean("isAudioFile", false)
+                    return DecryptedChatMessage(
+                        plainText = decryptedText,
+                        messageType = if (isAudio) com.nexa.app.domain.model.MessageType.AUDIO else com.nexa.app.domain.model.MessageType.VOICE
                     )
                 }
             } catch (ignored: Exception) {}

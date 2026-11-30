@@ -24,5 +24,6 @@ data class ChatMemberEntity(
     val role: String = "MEMBER", // ADMIN, MEMBER
     val joinedAt: Long = System.currentTimeMillis(),
     val leftAt: Long? = null,
-    val membershipState: String = "ACTIVE" // ACTIVE, LEFT, REMOVED
+    val membershipState: String = "ACTIVE", // ACTIVE, LEFT, REMOVED
+    val epochJoined: Long = 1L
 )

@@ -97,6 +97,9 @@ class NexaApplication : Application() {
     lateinit var webRtcClient: WebRtcClient
         private set
 
+    lateinit var callManager: com.nexa.app.core.calling.CallManager
+        private set
+
     lateinit var p2pTransferRepository: P2PTransferRepository
         private set
 
@@ -155,6 +158,9 @@ class NexaApplication : Application() {
         private set
 
     lateinit var contactRepository: com.nexa.app.domain.repository.ContactRepository
+        private set
+
+    lateinit var activityNotificationRepository: com.nexa.app.domain.repository.ActivityNotificationRepository
         private set
 
     lateinit var statusRepository: com.nexa.app.domain.repository.StatusRepository
@@ -594,6 +600,19 @@ class NexaApplication : Application() {
             r2FallbackService = r2MediaFallbackService
         )
 
+        // Initialize E2EE Audio & Video Call Manager
+        callManager = com.nexa.app.core.calling.CallManager(
+            context = this,
+            webSocketManager = webSocketManager,
+            webRtcClient = webRtcClient,
+            keystoreManager = keystoreManager,
+            secureStorage = secureStorage,
+            contactDao = database.contactDao(),
+            ratchetDao = database.ratchetDao(),
+            soundManager = soundManager,
+            callDao = database.callDao()
+        )
+
         // 11. Initialize Quarantine Sandbox, Swarm Coordinator & Secure File Transfer Repository
         quarantineSandbox = QuarantineSandbox(this)
         swarmSignalingClient = SwarmSignalingClient()
@@ -675,6 +694,9 @@ class NexaApplication : Application() {
             statusViewDao = database.statusViewDao(),
             userDao = database.userDao(),
             contactDao = database.contactDao()
+        )
+        activityNotificationRepository = com.nexa.app.data.repository.ActivityNotificationRepositoryImpl(
+            dao = database.activityNotificationDao()
         )
 
         try {

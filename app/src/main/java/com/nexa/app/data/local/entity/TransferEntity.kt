@@ -32,5 +32,6 @@ data class TransferEntity(
     val threatDetails: String? = null,
     val isExplicitlyAccepted: Boolean = false,
     val expiryTimestamp: Long = 0L,
-    val fileClassification: String = "UNKNOWN"
+    val fileClassification: String = "UNKNOWN",
+    val caption: String? = null
 )

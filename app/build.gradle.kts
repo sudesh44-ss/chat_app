@@ -115,6 +115,7 @@ dependencies {
 
     // WebRTC DataChannel Direct P2P Engine
     implementation(libs.stream.webrtc)
+    implementation("androidx.core:core-telecom:1.0.0-alpha03")
 
     // Room & SQLCipher
     implementation(libs.androidx.room.runtime)
@@ -143,10 +144,12 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
 
-    // AndroidX Media3 Hardware-Accelerated Video Compression
+    // AndroidX Media3 Hardware-Accelerated Video Compression & Playback
     implementation(libs.androidx.media3.transformer)
     implementation(libs.androidx.media3.effect)
     implementation(libs.androidx.media3.common)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.ui)
 
     // Coil Image Loading Pipeline
     implementation(libs.coil.compose)

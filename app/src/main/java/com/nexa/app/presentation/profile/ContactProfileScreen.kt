@@ -1,6 +1,11 @@
 package com.nexa.app.presentation.profile
 
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import com.nexa.app.NexaApplication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +39,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.nexa.app.core.status.StatusAvailabilityResolver
+import com.nexa.app.core.theme.NexaGlassTokens
+import com.nexa.app.presentation.common.glass.NexaGlassSurface
+import com.nexa.app.presentation.common.viewer.FullScreenProfilePhotoViewer
 import com.nexa.app.presentation.common.viewer.ProfileImageViewerScreen
 import com.nexa.app.presentation.profile.components.ClearChatDialog
 import com.nexa.app.presentation.settings.privacy.BlockContactConfirmationDialog
@@ -86,8 +107,11 @@ fun ContactProfileScreen(
     val scrollState = rememberScrollState()
     var isStatusViewerVisible by remember { mutableStateOf(false) }
     var showStatusUnavailableDialog by remember { mutableStateOf(false) }
+    var showSelectedAudienceDialog by remember { mutableStateOf(false) }
     val activeStatusGroup = remember(uiState.nxId, uiState.displayName, uiState.avatarUrl, uiState.activeStatuses) {
-        uiState.activeStatuses.takeIf { it.isNotEmpty() }?.let { statuses ->
+        val now = System.currentTimeMillis()
+        val activeStatuses = StatusAvailabilityResolver.filterActiveStatuses(uiState.activeStatuses, now)
+        activeStatuses.takeIf { it.isNotEmpty() }?.let { statuses ->
             UserStatusGroup(
                 userNxId = uiState.nxId,
                 displayName = uiState.displayName,
@@ -121,6 +145,48 @@ fun ContactProfileScreen(
         }
     }
 
+    var pendingCallIsVideo by remember { mutableStateOf(false) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val audioGranted = permissions[android.Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val cameraGranted = !pendingCallIsVideo ||
+            permissions[android.Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        if (audioGranted && cameraGranted && uiState.nxId.isNotBlank()) {
+            val app = context.applicationContext as? NexaApplication
+            app?.callManager?.startCall(peerNxId = uiState.nxId, isVideo = pendingCallIsVideo)
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Call permissions are required to place a call.")
+            }
+        }
+    }
+
+    val initiateCall: (Boolean) -> Unit = { isVideo ->
+        if (uiState.nxId.isNotBlank()) {
+            val audioGranted = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val cameraGranted = !isVideo || ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+            if (audioGranted && cameraGranted) {
+                val app = context.applicationContext as? NexaApplication
+                app?.callManager?.startCall(peerNxId = uiState.nxId, isVideo = isVideo)
+            } else {
+                pendingCallIsVideo = isVideo
+                val perms = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
+                if (isVideo) perms.add(android.Manifest.permission.CAMERA)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+                callPermissionLauncher.launch(perms.toTypedArray())
+            }
+        }
+    }
+
     Scaffold(
         modifier = modifier
             .fillMaxSize()
@@ -145,6 +211,7 @@ fun ContactProfileScreen(
                     displayName = uiState.displayName,
                     customNickname = uiState.customNickname,
                     originalRegisteredName = uiState.originalRegisteredName,
+                    deviceContactName = uiState.deviceContactName,
                     nxId = uiState.nxId,
                     avatarUrl = uiState.avatarUrl,
                     deviceContactPhotoUri = uiState.deviceContactPhotoUri,
@@ -160,32 +227,74 @@ fun ContactProfileScreen(
                     }
                 )
 
-                Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    TextButton(
-                        enabled = activeStatusGroup != null,
-                        onClick = {
-                            if (uiState.activeStatuses.isNotEmpty()) {
+                // 1.5 Dynamic See Status Action Row
+                val hasActiveStatus = StatusAvailabilityResolver.hasActiveStatus(activeStatusGroup)
+                val statusAlpha = if (hasActiveStatus) 1.0f else 0.45f
+                val statusAccentColor = if (hasActiveStatus) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+
+                NexaGlassSurface(
+                    shape = RoundedCornerShape(NexaGlassTokens.SmallCardRadius),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clickable {
+                            if (hasActiveStatus && activeStatusGroup != null) {
                                 isStatusViewerVisible = true
                             } else {
                                 showStatusUnavailableDialog = true
                             }
                         }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (hasActiveStatus) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_nexa_clock_fading),
+                                contentDescription = null,
+                                tint = statusAccentColor,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(14.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "See Status",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 15.sp,
+                                    fontWeight = if (hasActiveStatus) FontWeight.SemiBold else FontWeight.Normal
+                                ),
+                                color = if (hasActiveStatus) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = if (hasActiveStatus) "Available" else "Not available",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                color = if (hasActiveStatus) Color(0xFF34D399) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            )
+                        }
+
                         Icon(
-                            painter = painterResource(R.drawable.ic_nexa_clock_fading),
-                            contentDescription = null
+                            painter = painterResource(R.drawable.ic_nexa_chevron_right),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = statusAlpha),
+                            modifier = Modifier.size(16.dp)
                         )
-                        Text("See Status", modifier = Modifier.padding(start = 8.dp))
                     }
-                    Text(
-                        text = if (activeStatusGroup != null) "Available" else "Not available",
-                        color = if (activeStatusGroup != null) {
-                            androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                        },
-                        modifier = Modifier.padding(start = 12.dp)
-                    )
                 }
 
                 // 2. Four Actions in 2-Column Capsule Layout (Chat, Video Call, Voice Call, Share)
@@ -193,16 +302,8 @@ fun ContactProfileScreen(
                     onChatClick = {
                         onOpenChat(uiState.conversationId, uiState.nxId, uiState.displayName)
                     },
-                    onVideoCallClick = {
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar("Initiating Secure Video Call with ${uiState.displayName}...")
-                        }
-                    },
-                    onVoiceCallClick = {
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar("Initiating Secure Voice Call with ${uiState.displayName}...")
-                        }
-                    },
+                    onVideoCallClick = { initiateCall(true) },
+                    onVoiceCallClick = { initiateCall(false) },
                     onShareClick = {
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
@@ -215,10 +316,13 @@ fun ContactProfileScreen(
                     }
                 )
 
-                // 3. Contact Information Card (Phone Number & About)
+                // 3. Contact Information Card (Phone Number, Email & About)
                 ContactInfoCard(
-                    phoneNumber = uiState.phoneNumber,
-                    aboutText = uiState.aboutText
+                    phoneNumber = uiState.visiblePhoneNumber,
+                    email = uiState.visibleEmail,
+                    aboutText = uiState.aboutText,
+                    showPhoneNumber = uiState.showPhoneNumber,
+                    showEmail = uiState.showEmail
                 )
 
                 // 4. Media, Links & Docs Preview (Horizontal Scroll Row)
@@ -241,7 +345,8 @@ fun ContactProfileScreen(
                     onToggleShowOnlineStatus = { viewModel.setShowOnlineStatus(it) },
                     onTogglePresenceMode = { viewModel.setPresenceMode(it) },
                     onOfflinePresenceModeChanged = { viewModel.setOfflinePresenceMode(it) },
-                    onToggleTypingMode = { viewModel.setTypingMode(it) }
+                    onToggleTypingMode = { viewModel.setTypingMode(it) },
+                    onManageSelectedAudience = { showSelectedAudienceDialog = true }
                 )
 
                 // 6. Settings & Operations Rows (Details, Pinned, Connectivity, Mute, Custom, Wallpaper, Clear, Block)
@@ -361,9 +466,24 @@ fun ContactProfileScreen(
             // Full-Screen Profile Image Viewer
             val photoModel = uiState.avatarUrl ?: uiState.deviceContactPhotoUri
             if (uiState.showPhotoViewer && photoModel != null) {
-                ProfileImageViewerScreen(
+                FullScreenProfilePhotoViewer(
                     imageModel = photoModel,
-                    onCloseClick = { viewModel.setPhotoViewerVisible(false) }
+                    contactName = uiState.displayName,
+                    isGroup = false,
+                    onCloseClick = { viewModel.setPhotoViewerVisible(false) },
+                    onOpenChat = {
+                        viewModel.setPhotoViewerVisible(false)
+                        onOpenChat(uiState.conversationId, uiState.nxId, uiState.displayName)
+                    },
+                    onVoiceCall = {
+                        viewModel.setPhotoViewerVisible(false)
+                        initiateCall(false)
+                    },
+                    onVideoCall = {
+                        viewModel.setPhotoViewerVisible(false)
+                        initiateCall(true)
+                    },
+                    onViewContact = null
                 )
             }
 
@@ -385,6 +505,15 @@ fun ContactProfileScreen(
                     group = activeStatusGroup,
                     onDismiss = { isStatusViewerVisible = false },
                     onMarkViewed = viewModel::markStatusViewed
+                )
+            }
+
+            if (showSelectedAudienceDialog) {
+                com.nexa.app.presentation.settings.privacy.components.SelectedOnlineAudienceDialog(
+                    availableContacts = emptyList(),
+                    initialSelectedNxIds = uiState.selectedOnlineStatusContacts.toSet(),
+                    onSaveSelected = { viewModel.setSelectedOnlineStatusContacts(it) },
+                    onDismissRequest = { showSelectedAudienceDialog = false }
                 )
             }
         }

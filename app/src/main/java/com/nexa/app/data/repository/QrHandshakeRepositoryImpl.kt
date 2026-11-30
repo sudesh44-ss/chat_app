@@ -50,8 +50,8 @@ class QrHandshakeRepositoryImpl(
     override suspend fun generateMyQrPayload(isEphemeral: Boolean): String = withContext(Dispatchers.Default) {
         val nxId = getMyNxId()
         val displayName = getMyDisplayName()
-        val (_, dhPubKeyHex) = getOrCreateIdentityDhKeyPair()
-        val (signPrivKey, _) = getOrCreateIdentitySigningKeyPair()
+        val identityKeyPair = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+        val dhKeyPair = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
         val blePeerId = getOrCreateBlePeerId()
 
         val expiresAt = if (isEphemeral) {
@@ -63,12 +63,16 @@ class QrHandshakeRepositoryImpl(
         val unsignedPayload = QrPeerPayload(
             nxId = nxId,
             displayName = displayName,
-            publicKeyHex = dhPubKeyHex,
+            identityPubKeyHex = identityKeyPair.publicKeyHex,
+            dhPubKeyHex = dhKeyPair.publicKeyHex,
             blePeerId = blePeerId,
-            expiresAtEpochSec = expiresAt
+            expiresAtEpochSec = expiresAt,
+            version = 1
         )
 
-        QrPayloadCodec.encode(unsignedPayload, signPrivKey)
+        keystoreManager.withDecryptedPrivateKey(identityKeyPair) { rawPrivKey ->
+            QrPayloadCodec.encode(unsignedPayload, rawPrivKey)
+        }
     }
 
     override suspend fun generateMyQrBitmap(isEphemeral: Boolean, sizePx: Int): Bitmap = withContext(Dispatchers.Default) {
@@ -78,6 +82,12 @@ class QrHandshakeRepositoryImpl(
 
     override suspend fun processScannedQr(payload: QrPeerPayload): Result<QrValidationResult> = withContext(Dispatchers.IO) {
         try {
+            // Self-Scan Detection: If scanning own NX-ID QR code during testing
+            val myNxId = getMyNxId()
+            if (payload.nxId.equals(myNxId, ignoreCase = true)) {
+                return@withContext Result.success(QrValidationResult.SelfScan)
+            }
+
             // 1. Cryptographic Signature & Expiry Gate
             val validationResult = QrSecurityValidator.validate(payload)
             if (validationResult != QrValidationResult.Valid) {
@@ -88,7 +98,7 @@ class QrHandshakeRepositoryImpl(
             val contact = ContactEntity(
                 nxId = payload.nxId,
                 displayName = payload.displayName,
-                publicKeyHex = payload.publicKeyHex,
+                publicKeyHex = payload.dhPubKeyHex,
                 introMessage = "Verified via Instant QR Handshake",
                 status = ContactStatus.CONTACT_VERIFIED,
                 blePeerId = payload.blePeerId,
@@ -97,16 +107,20 @@ class QrHandshakeRepositoryImpl(
             contactDao.upsertContact(contact)
 
             // 3. Seed Double Ratchet Session Locally (Day-0 Offline Trust)
-            val (dhPrivKey, dhPubKeyHex) = getOrCreateIdentityDhKeyPair()
-            val localPub = fromHex(dhPubKeyHex)
-            val remotePub = fromHex(payload.publicKeyHex)
-            doubleRatchetEngine.initBilateralSession(payload.nxId, dhPrivKey, localPub, remotePub)
+            val dhKeyPair = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
+            val dhPrivKey = keystoreManager.decryptWithMasterKey(dhKeyPair.iv, dhKeyPair.encryptedPrivateKey)
+            val localPub = fromHex(dhKeyPair.publicKeyHex)
+            val remotePub = fromHex(payload.dhPubKeyHex)
+            try {
+                doubleRatchetEngine.initBilateralSession(payload.nxId, dhPrivKey, localPub, remotePub)
+            } finally {
+                java.util.Arrays.fill(dhPrivKey, 0.toByte())
+            }
 
             // 4. Whitelist Peer in Local Bluetooth / DTN Mesh Radio
             dtnRepository.whitelistMeshPeer(payload.blePeerId)
 
             // 5. Opportunistic Cloud Sync if Online
-            val myNxId = getMyNxId()
             if (networkMonitor.isOnline.value) {
                 qrSyncApi.syncQrHandshake(
                     scannerNxId = myNxId,
@@ -135,53 +149,15 @@ class QrHandshakeRepositoryImpl(
     }
 
     private fun getOrCreateIdentityDhKeyPair(): Pair<ByteArray, String> {
-        val prefs = context.getSharedPreferences("nexa_handshake_keys", Context.MODE_PRIVATE)
-        val privEncHex = prefs.getString("dh_priv_enc", null)
-        val privIvHex = prefs.getString("dh_priv_iv", null)
-        val pubHex = prefs.getString("dh_pub", null)
-
-        if (!privEncHex.isNullOrBlank() && !privIvHex.isNullOrBlank() && !pubHex.isNullOrBlank()) {
-            val decryptedPriv = keystoreManager.decryptWithMasterKey(fromHex(privIvHex), fromHex(privEncHex))
-            return Pair(decryptedPriv, pubHex)
-        }
-
-        val newPriv = X25519.generatePrivateKey()
-        val newPub = X25519.publicFromPrivate(newPriv)
-        val newPubHex = toHex(newPub)
-
-        val (iv, encPriv) = keystoreManager.encryptWithMasterKey(newPriv)
-        prefs.edit()
-            .putString("dh_priv_enc", toHex(encPriv))
-            .putString("dh_priv_iv", toHex(iv))
-            .putString("dh_pub", newPubHex)
-            .apply()
-
-        return Pair(newPriv, newPubHex)
+        val dhKeyPair = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
+        val decryptedPriv = keystoreManager.decryptWithMasterKey(dhKeyPair.iv, dhKeyPair.encryptedPrivateKey)
+        return Pair(decryptedPriv, dhKeyPair.publicKeyHex)
     }
 
     private fun getOrCreateIdentitySigningKeyPair(): Pair<ByteArray, String> {
-        val prefs = context.getSharedPreferences("nexa_handshake_keys", Context.MODE_PRIVATE)
-        val privEncHex = prefs.getString("sign_priv_enc", null)
-        val privIvHex = prefs.getString("sign_priv_iv", null)
-        val pubHex = prefs.getString("sign_pub", null)
-
-        if (!privEncHex.isNullOrBlank() && !privIvHex.isNullOrBlank() && !pubHex.isNullOrBlank()) {
-            val decryptedPriv = keystoreManager.decryptWithMasterKey(fromHex(privIvHex), fromHex(privEncHex))
-            return Pair(decryptedPriv, pubHex)
-        }
-
-        val newPriv = ByteArray(32).also { secureRandom.nextBytes(it) }
-        val newPub = Ed25519Signer.derivePublicKey(newPriv)
-        val newPubHex = toHex(newPub)
-
-        val (iv, encPriv) = keystoreManager.encryptWithMasterKey(newPriv)
-        prefs.edit()
-            .putString("sign_priv_enc", toHex(encPriv))
-            .putString("sign_priv_iv", toHex(iv))
-            .putString("sign_pub", newPubHex)
-            .apply()
-
-        return Pair(newPriv, newPubHex)
+        val identityKeyPair = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+        val decryptedPriv = keystoreManager.decryptWithMasterKey(identityKeyPair.iv, identityKeyPair.encryptedPrivateKey)
+        return Pair(decryptedPriv, identityKeyPair.publicKeyHex)
     }
 
     private fun toHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }

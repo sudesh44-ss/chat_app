@@ -32,6 +32,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import com.nexa.app.core.util.FileShredder
+import java.io.File
 import java.util.UUID
 
 class StatusRepositoryImpl(
@@ -153,8 +155,21 @@ class StatusRepositoryImpl(
     }
 
     override suspend fun setStatusMuted(userNxId: String, isMuted: Boolean): Unit = withContext(ioDispatcher) {
-        check(contactDao.updateStatusMuted(userNxId, isMuted) == 1) {
-            "Contact is no longer available"
+        val updated = contactDao.updateStatusMuted(userNxId, isMuted)
+        if (updated == 0) {
+            val contact = contactDao.getContact(userNxId)
+            if (contact != null) {
+                contactDao.upsertContact(contact.copy(isStatusMuted = isMuted))
+            } else {
+                contactDao.upsertContact(
+                    com.nexa.app.data.local.entity.ContactEntity(
+                        nxId = userNxId,
+                        displayName = userNxId,
+                        publicKeyHex = "",
+                        isStatusMuted = isMuted
+                    )
+                )
+            }
         }
     }
 
@@ -215,6 +230,19 @@ class StatusRepositoryImpl(
     }
 
     override suspend fun deleteStatus(statusId: String): Unit = withContext(ioDispatcher) {
+        val existing = statusUpdateDao.getStatus(statusId)
+        existing?.mediaReference?.let { mediaPath ->
+            try {
+                val cleanPath = when {
+                    mediaPath.startsWith("file://") -> mediaPath.removePrefix("file://")
+                    else -> mediaPath
+                }
+                val file = File(cleanPath)
+                if (file.exists()) {
+                    FileShredder.shred(file)
+                }
+            } catch (_: Exception) {}
+        }
         statusUpdateDao.deleteStatus(statusId)
         statusViewDao.deleteViewsForStatus(statusId)
     }

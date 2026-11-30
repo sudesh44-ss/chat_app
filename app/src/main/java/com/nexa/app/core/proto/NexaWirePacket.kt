@@ -22,7 +22,11 @@ enum class PacketType(val value: Int) {
     PACKET_CUSTODY_ACK(15),
     PACKET_PRESENCE(16),
     PACKET_MESSAGE_EDIT(17),
-    PACKET_MESSAGE_DELETE(18);
+    PACKET_MESSAGE_DELETE(18),
+    PACKET_GHOST_MSG(20),
+    PACKET_GHOST_TYPING(21),
+    PACKET_GHOST_RECEIPT(22),
+    PACKET_GHOST_SCREENSHOT(23);
 
     companion object {
         fun fromValue(v: Int): PacketType = entries.find { it.value == v } ?: PACKET_UNKNOWN
@@ -306,7 +310,8 @@ enum class PresenceStatus(val value: Int) {
 data class PresencePayload(
     val nxId: String = "",
     val status: PresenceStatus = PresenceStatus.PRESENCE_OFFLINE,
-    val timestamp: Long = 0L
+    val timestamp: Long = 0L,
+    val offlineMode: Int = 0
 )
 
 data class MessageEditPayload(
@@ -697,6 +702,10 @@ data class NexaWirePacket(
             if (pr.timestamp != 0L) {
                 writeTag(prOut, 3, 0)
                 writeVarint(prOut, pr.timestamp)
+            }
+            if (pr.offlineMode != 0) {
+                writeTag(prOut, 4, 0)
+                writeVarint(prOut, pr.offlineMode.toLong())
             }
             writeTag(out, 16, 2)
             writeLengthDelimited(out, prOut.toByteArray())
@@ -1160,6 +1169,7 @@ data class NexaWirePacket(
             var nxId = ""
             var status = PresenceStatus.PRESENCE_OFFLINE
             var timestamp = 0L
+            var offlineMode = 0
 
             while (input.available() > 0) {
                 val tag = readVarint(input)
@@ -1170,10 +1180,11 @@ data class NexaWirePacket(
                     1 -> nxId = String(readLengthDelimited(input), Charsets.UTF_8)
                     2 -> status = PresenceStatus.fromValue(readVarint(input).toInt())
                     3 -> timestamp = readVarint(input)
+                    4 -> offlineMode = readVarint(input).toInt()
                     else -> skipField(input, wireType)
                 }
             }
-            return PresencePayload(nxId, status, timestamp)
+            return PresencePayload(nxId, status, timestamp, offlineMode)
         }
 
         private fun decodeMessageEditPayload(bytes: ByteArray): MessageEditPayload {

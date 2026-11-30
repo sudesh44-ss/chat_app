@@ -306,6 +306,24 @@ func main() {
 	dtnHandler := api.NewDtnHandler(hub)
 	http.HandleFunc("/api/v1/relay/opportunistic-dump", dtnHandler.HandleOpportunisticDump)
 
+	// 8b. Register Call Status Endpoint (Stale Wake-Up Race Guard)
+	http.HandleFunc("/api/v1/calls/", func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/v1/calls/")
+		parts := strings.Split(path, "/")
+		if len(parts) != 2 || parts[1] != "status" || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		callId := parts[0]
+		status := hub.GetCallStatus(callId)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"call_id":   callId,
+			"status":    status,
+			"timestamp": time.Now().UnixMilli(),
+		})
+	})
+
 	// 9. Register Root & Health Diagnostics Endpoints
 	http.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -330,7 +348,7 @@ func main() {
 			"version":  "1.0",
 			"endpoints": []string{
 				"/health", "/api/v1/telemetry/metrics", "/api/v1/telemetry/batch",
-				"/api/v1/media/upload-ticket", "/api/v1/media/purge-ack", "/ws", "/ws/signaling",
+				"/api/v1/media/upload-ticket", "/api/v1/media/purge-ack", "/ws", "/ws/signaling", "/api/v1/calls/{call_id}/status",
 				"/api/v1/auth/otp/request", "/api/v1/auth/otp/verify", "/api/v1/auth/initiate-reverse-sms", "/api/v1/auth/verification-status", "/api/v1/webhooks/sms-inbound",
 				"/api/v1/users/discover", "/api/v1/connections/request", "/api/v1/connections/requests/incoming", "/api/v1/connections/requests/outgoing",
 				"/api/v1/connections/requests/accept", "/api/v1/connections/requests/reject", "/api/v1/connections/requests/cancel",

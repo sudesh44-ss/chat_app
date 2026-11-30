@@ -3,6 +3,7 @@ package signaling
 import (
 	"encoding/json"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,24 +17,46 @@ const (
 	maxMessageSize = 256 * 1024 // 256 KB max for SDP envelopes
 )
 
+type bufferedOffer struct {
+	data      []byte
+	expiresAt time.Time
+}
+
 // SignalingHub coordinates real-time ephemeral WebRTC SDP & ICE candidate exchange.
 // It stores ZERO files, ZERO byte payloads, and writes nothing to disk.
 type SignalingHub struct {
-	mu       sync.RWMutex
-	sessions map[string]*SignalingSession
+	mu             sync.RWMutex
+	sessions       map[string]*SignalingSession
+	bufferedOffers map[string][]bufferedOffer
 }
 
 func NewSignalingHub() *SignalingHub {
 	return &SignalingHub{
-		sessions: make(map[string]*SignalingSession),
+		sessions:       make(map[string]*SignalingSession),
+		bufferedOffers: make(map[string][]bufferedOffer),
 	}
 }
 
 func (h *SignalingHub) Register(session *SignalingSession) {
 	h.mu.Lock()
 	h.sessions[session.NxId] = session
+	var toDeliver [][]byte
+	now := time.Now()
+	if offers, ok := h.bufferedOffers[session.NxId]; ok {
+		for _, o := range offers {
+			if now.Before(o.expiresAt) {
+				toDeliver = append(toDeliver, o.data)
+			}
+		}
+		delete(h.bufferedOffers, session.NxId)
+	}
 	h.mu.Unlock()
 	log.Printf("[SignalingHub] Registered peer: %s", session.NxId)
+
+	for _, raw := range toDeliver {
+		session.SafeSend(raw)
+		log.Printf("[SignalingHub] Relayed buffered offer to newly connected peer: %s", session.NxId)
+	}
 }
 
 func (h *SignalingHub) Unregister(session *SignalingSession) {
@@ -51,6 +74,10 @@ type SignalingEnvelope struct {
 	TransferId    int64  `json:"transfer_id"`
 	SenderNxId   string `json:"sender_nx_id"`
 	RecipientNxId string `json:"recipient_nx_id"`
+	GroupId       string `json:"group_id,omitempty"`
+	IsGroupCall   bool   `json:"is_group_call,omitempty"`
+	OfflineMode   int32  `json:"offline_mode,omitempty"`
+	Status        string `json:"status,omitempty"`
 }
 
 func (h *SignalingHub) RouteMessage(from *SignalingSession, rawData []byte) {
@@ -58,6 +85,19 @@ func (h *SignalingHub) RouteMessage(from *SignalingSession, rawData []byte) {
 	if err := json.Unmarshal(rawData, &env); err != nil {
 		log.Printf("[SignalingHub] Invalid JSON envelope from %s: %v", from.NxId, err)
 		return
+	}
+
+	// PART 5: Calling Scope Policy (Exclude Group Calls, Preserve 1-to-1)
+	if env.GroupId != "" || env.IsGroupCall || strings.HasPrefix(env.RecipientNxId, "GRP-") || strings.HasPrefix(env.RecipientNxId, "group_") {
+		if env.Action == "offer" || env.Action == "answer" || env.Action == "candidate" || strings.HasPrefix(env.Action, "call_") {
+			log.Printf("[SignalingHub] REJECTED Group Call signaling attempt from %s (group: %s, action: %s): Group calls are not permitted by policy", from.NxId, env.GroupId, env.Action)
+			return
+		}
+	}
+
+	if env.Action == "presence" {
+		from.OfflineMode = env.OfflineMode
+		log.Printf("[SignalingHub] Peer %s updated presence metadata: status=%s, offlineMode=%d", from.NxId, env.Status, env.OfflineMode)
 	}
 
 	if env.RecipientNxId == "" {
@@ -71,6 +111,18 @@ func (h *SignalingHub) RouteMessage(from *SignalingSession, rawData []byte) {
 
 	if !exists {
 		log.Printf("[SignalingHub] Recipient %s not connected for action %s (transferId: %d)", env.RecipientNxId, env.Action, env.TransferId)
+		if env.Action == "offer" || strings.HasPrefix(env.Action, "ghost_") {
+			h.mu.Lock()
+			current := h.bufferedOffers[env.RecipientNxId]
+			if len(current) < 16 {
+				h.bufferedOffers[env.RecipientNxId] = append(current, bufferedOffer{
+					data:      rawData,
+					expiresAt: time.Now().Add(60 * time.Second),
+				})
+				log.Printf("[SignalingHub] Buffered %s in RAM for offline peer %s (TTL 60s, transferId: %d)", env.Action, env.RecipientNxId, env.TransferId)
+			}
+			h.mu.Unlock()
+		}
 		return
 	}
 
@@ -97,10 +149,11 @@ func (s *SignalingSession) SafeSend(data []byte) (sent bool) {
 }
 
 type SignalingSession struct {
-	Hub  *SignalingHub
-	Conn *websocket.Conn
-	NxId string
-	Send chan []byte
+	Hub         *SignalingHub
+	Conn        *websocket.Conn
+	NxId        string
+	Send        chan []byte
+	OfflineMode int32
 }
 
 func NewSignalingSession(hub *SignalingHub, conn *websocket.Conn, nxId string) *SignalingSession {

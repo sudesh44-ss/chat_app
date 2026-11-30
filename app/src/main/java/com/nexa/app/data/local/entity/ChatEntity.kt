@@ -47,7 +47,15 @@ data class ChatEntity(
     @ColumnInfo(defaultValue = "'DEFAULT'")
     val backupPolicy: String = "DEFAULT",
     @ColumnInfo(defaultValue = "NULL")
-    val customBackupCategories: String? = null
+    val customBackupCategories: String? = null,
+    @ColumnInfo(defaultValue = "NULL")
+    val about: String? = null,
+    @ColumnInfo(defaultValue = "NULL")
+    val inviteToken: String? = null,
+    @ColumnInfo(defaultValue = "'EVERYONE'")
+    val sendPermission: String = "EVERYONE", // EVERYONE, ADMINS_ONLY
+    @ColumnInfo(defaultValue = "'EVERYONE'")
+    val replyPermission: String = "EVERYONE" // EVERYONE, ADMINS_ONLY
 )
 
 fun ChatEntity.toDomain(): ChatConversation {

@@ -39,6 +39,9 @@ interface StatusRepository {
             UserStatusGroup(userNxId = userNxId, displayName = userNxId, statuses = it)
         }
 
+    suspend fun hasActiveStatus(userNxId: String, now: Long = System.currentTimeMillis()): Boolean =
+        com.nexa.app.core.status.StatusAvailabilityResolver.hasActiveStatus(getStatusGroup(userNxId), now)
+
     suspend fun setStatusMuted(userNxId: String, isMuted: Boolean) {}
 
     /**

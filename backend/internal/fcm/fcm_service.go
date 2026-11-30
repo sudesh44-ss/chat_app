@@ -44,24 +44,34 @@ func NewFcmService() *FcmService {
 
 // SendWakeUp sends a silent, high-priority background wake-up ping to the specified device FCM token.
 func (s *FcmService) SendWakeUp(ctx context.Context, fcmToken string) error {
+	return s.SendWakeUpWithType(ctx, fcmToken, "WAKE_UP", "")
+}
+
+// SendWakeUpWithType sends a high-priority push notification with a custom type and optional call ID.
+func (s *FcmService) SendWakeUpWithType(ctx context.Context, fcmToken string, wakeType string, callId string) error {
 	if fcmToken == "" {
 		return nil
 	}
 
 	if s.isMock {
-		log.Printf("[FCM] Simulated wake-up ping dispatched to device token: %s... (Payload: {type: 'WAKE_UP'})", fcmToken[:min(len(fcmToken), 12)])
+		log.Printf("[FCM] Simulated %s ping dispatched to device token: %s... (CallID: %s)", wakeType, fcmToken[:min(len(fcmToken), 12)], callId)
 		return nil
 	}
 
 	url := fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", s.projectId)
 	
+	dataMap := map[string]string{
+		"type":      wakeType,
+		"timestamp": fmt.Sprintf("%d", time.Now().UnixMilli()),
+	}
+	if callId != "" {
+		dataMap["call_id"] = callId
+	}
+
 	payload := map[string]interface{}{
 		"message": map[string]interface{}{
 			"token": fcmToken,
-			"data": map[string]string{
-				"type":      "WAKE_UP",
-				"timestamp": fmt.Sprintf("%d", time.Now().UnixMilli()),
-			},
+			"data":  dataMap,
 			"android": map[string]interface{}{
 				"priority": "HIGH",
 			},
@@ -93,16 +103,21 @@ func (s *FcmService) SendWakeUp(ctx context.Context, fcmToken string) error {
 		return fmt.Errorf("FCM API returned error status: %d", resp.StatusCode)
 	}
 
-	log.Printf("[FCM] Successfully delivered wake-up ping to device token: %s...", fcmToken[:min(len(fcmToken), 12)])
+	log.Printf("[FCM] Successfully delivered %s ping to device token: %s...", wakeType, fcmToken[:min(len(fcmToken), 12)])
 	return nil
 }
 
 // SendWakeUpBatch sends wake-up pings to multiple device tokens concurrently.
 func (s *FcmService) SendWakeUpBatch(ctx context.Context, fcmTokens []string) {
+	s.SendWakeUpWithTypeBatch(ctx, fcmTokens, "WAKE_UP", "")
+}
+
+// SendWakeUpWithTypeBatch sends custom wake-up pings to multiple device tokens concurrently.
+func (s *FcmService) SendWakeUpWithTypeBatch(ctx context.Context, fcmTokens []string, wakeType string, callId string) {
 	for _, token := range fcmTokens {
 		go func(t string) {
-			if err := s.SendWakeUp(ctx, t); err != nil {
-				log.Printf("[FCM] Error dispatching wake-up to %s: %v", t[:min(len(t), 12)], err)
+			if err := s.SendWakeUpWithType(ctx, t, wakeType, callId); err != nil {
+				log.Printf("[FCM] Error dispatching %s to %s: %v", wakeType, t[:min(len(t), 12)], err)
 			}
 		}(token)
 	}

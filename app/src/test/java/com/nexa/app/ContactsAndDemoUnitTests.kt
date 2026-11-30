@@ -194,24 +194,33 @@ class ContactsAndDemoUnitTests {
         assertEquals("Demo Contact", personalChat?.participantName)
         assertEquals("NX-DEMO-CONTACT", personalChat?.participantNxId)
 
-        val groupChat = fakeChatDao.getChatById(DemoDataSeeder.DEMO_GROUP_CONVERSATION_ID)
-        assertNotNull(groupChat)
-        assertEquals("Demo Group", groupChat?.participantName)
-        assertEquals("NX-DEMO-GROUP", groupChat?.participantNxId)
+        val coreGroup = fakeChatDao.getChatById(DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID)
+        assertNotNull(coreGroup)
+        assertEquals("NEXA Core Team", coreGroup?.participantName)
+        assertEquals(DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID, coreGroup?.participantNxId)
+
+        val collegeGroup = fakeChatDao.getChatById(DemoDataSeeder.DEMO_GROUP_COLLEGE_ID)
+        assertNotNull(collegeGroup)
+        assertEquals("College Friends", collegeGroup?.participantName)
+        assertEquals(DemoDataSeeder.DEMO_GROUP_COLLEGE_ID, collegeGroup?.participantNxId)
 
         val demoContact = fakeContactDao.getContact("NX-DEMO-CONTACT")
         assertNotNull(demoContact)
         assertEquals("Demo Contact", demoContact?.displayName)
 
-        val groupMessages = fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_CONVERSATION_ID }
-        assertEquals(3, groupMessages.size)
+        val coreMessages = fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID }
+        assertEquals(3, coreMessages.size)
+
+        val collegeMessages = fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_COLLEGE_ID }
+        assertEquals(3, collegeMessages.size)
 
         val personalMessages = fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_PERSONAL_CONVERSATION_ID }
         assertEquals(3, personalMessages.size)
 
         // Second Seed should be completely idempotent
         DemoDataSeeder.seedDemoConversations(fakeChatDao, fakeMessageDao, fakeContactDao)
-        assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_CONVERSATION_ID }.size)
+        assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID }.size)
+        assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_COLLEGE_ID }.size)
         assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_PERSONAL_CONVERSATION_ID }.size)
     }
 

@@ -20,6 +20,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,8 +47,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import com.nexa.app.R
+import com.nexa.app.core.status.StatusAvailabilityResolver
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -57,12 +64,15 @@ import com.nexa.app.domain.repository.ContactRepository
 import com.nexa.app.domain.repository.StatusRepository
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import com.nexa.app.presentation.common.viewer.ProfileImageViewerDialog
+import com.nexa.app.presentation.common.viewer.QuickContactAvatarPopover
+import com.nexa.app.presentation.common.viewer.FullScreenProfilePhotoViewerDialog
 import com.nexa.app.presentation.settings.privacy.BlockContactConfirmationDialog
 import com.nexa.app.presentation.settings.privacy.UnblockContactConfirmationDialog
 import com.nexa.app.presentation.dashboard.components.BottomNavDestination
 import com.nexa.app.presentation.dashboard.components.HomeDashboardTab
 import com.nexa.app.presentation.dashboard.components.NexaChatContextMenu
 import com.nexa.app.presentation.dashboard.components.NexaChatGroupSwitcher
+import com.nexa.app.presentation.dashboard.components.NexaBulkContextMenu
 import com.nexa.app.presentation.dashboard.components.NexaConversationItem
 import com.nexa.app.presentation.dashboard.components.NexaFloatingBottomNavigation
 import com.nexa.app.presentation.dashboard.components.NexaGroupContextMenu
@@ -71,6 +81,7 @@ import com.nexa.app.presentation.dashboard.components.NexaSearchBar
 import com.nexa.app.presentation.dashboard.components.NexaSelectionToolbar
 import com.nexa.app.presentation.dashboard.components.NexaStoriesRow
 import com.nexa.app.presentation.status.StatusViewModel
+import com.nexa.app.presentation.status.components.CreateStatusBottomSheet
 import com.nexa.app.presentation.status.components.CreateStatusDialog
 import com.nexa.app.presentation.status.components.NexaSequentialStoryViewer
 import com.nexa.app.presentation.status.components.StatusViewersSheet
@@ -118,6 +129,7 @@ fun MainChatDashboardScreen(
     onOpenAccount: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     onOpenStatus: () -> Unit = {},
+    onOpenCalls: () -> Unit = {},
     onLogout: () -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -154,6 +166,21 @@ fun MainChatDashboardScreen(
     val activeProfile by authRepository.getActiveProfile().collectAsState(initial = null)
     val rawConversations by chatRepository.getConversations().collectAsState(initial = emptyList())
     val connectionState by chatRepository.getConnectionState().collectAsState()
+    val presenceMap by com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().observeAllPresence().collectAsState()
+
+    val missedCallsCount by (remember(context) {
+        (context.applicationContext as? NexaApplication)?.database?.callDao()?.getUnseenMissedCallsCount()
+    } ?: remember { kotlinx.coroutines.flow.flowOf(0) }).collectAsState(initial = 0)
+
+    val unreadNotificationsCount by (remember(context) {
+        (context.applicationContext as? NexaApplication)?.activityNotificationRepository?.getUnreadCount()
+    } ?: remember { kotlinx.coroutines.flow.flowOf(0) }).collectAsState(initial = 0)
+
+    val pendingIncomingCount by (remember(context) {
+        (context.applicationContext as? NexaApplication)?.contactRepository?.getPendingCount()
+    } ?: remember { kotlinx.coroutines.flow.flowOf(0) }).collectAsState(initial = 0)
+
+    val totalActivityUnreadCount = unreadNotificationsCount + pendingIncomingCount
 
     // Provide immediate demo conversations if DB is empty during development/testing
     val conversations = remember(rawConversations) {
@@ -170,6 +197,7 @@ fun MainChatDashboardScreen(
     var isSearchActive by remember { mutableStateOf(false) }
     var isPlusMenuOpen by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
+    val hapticFeedback = LocalHapticFeedback.current
 
     // Multi-Selection State
     var selectedChatIds by remember { mutableStateOf(setOf<String>()) }
@@ -191,14 +219,136 @@ fun MainChatDashboardScreen(
     var unavailableStatusContact by remember { mutableStateOf<String?>(null) }
     var groupToLeave by remember { mutableStateOf<ChatConversation?>(null) }
     var showBulkDeleteDialog by remember { mutableStateOf(false) }
+    var showBulkClearDialog by remember { mutableStateOf(false) }
+    var showBulkContextMenu by remember { mutableStateOf(false) }
 
     // New Conversation Dialog State
     var showNewChatDialog by remember { mutableStateOf(false) }
     var targetNxIdInput by remember { mutableStateOf("") }
     var targetNameInput by remember { mutableStateOf("") }
 
-    // Profile Photo Viewer State
+    // Profile Photo Viewer & Quick Contact Popover States
     var activeViewerPhoto by remember { mutableStateOf<Any?>(null) }
+    var popoverChat by remember { mutableStateOf<ChatConversation?>(null) }
+    var fullScreenViewerChat by remember { mutableStateOf<ChatConversation?>(null) }
+    var pendingCallNxId by remember { mutableStateOf<String?>(null) }
+    var pendingCallIsVideo by remember { mutableStateOf(false) }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val audioGranted = permissions[android.Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val cameraGranted = !pendingCallIsVideo ||
+            permissions[android.Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        val targetNxId = pendingCallNxId
+        if (audioGranted && cameraGranted && !targetNxId.isNullOrBlank()) {
+            val app = context.applicationContext as? NexaApplication
+            app?.callManager?.startCall(peerNxId = targetNxId, isVideo = pendingCallIsVideo)
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Call permissions are required to place a call.")
+            }
+        }
+        pendingCallNxId = null
+    }
+
+    val initiateCall: (String, Boolean) -> Unit = { peerNxId, isVideo ->
+        if (peerNxId.isNotBlank()) {
+            val audioGranted = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val cameraGranted = !isVideo || ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+            if (audioGranted && cameraGranted) {
+                val app = context.applicationContext as? NexaApplication
+                app?.callManager?.startCall(peerNxId = peerNxId, isVideo = isVideo)
+            } else {
+                pendingCallNxId = peerNxId
+                pendingCallIsVideo = isVideo
+                val perms = mutableListOf(android.Manifest.permission.RECORD_AUDIO)
+                if (isVideo) perms.add(android.Manifest.permission.CAMERA)
+                callPermissionLauncher.launch(perms.toTypedArray())
+            }
+        }
+    }
+
+    // Quick Contact Avatar Popover
+    popoverChat?.let { chat ->
+        QuickContactAvatarPopover(
+            contactName = chat.participantName,
+            avatarUrl = chat.avatarUrl,
+            deviceContactPhotoUri = null,
+            isGroup = chat.isGroup,
+            isFromChatHeader = false,
+            onDismiss = { popoverChat = null },
+            onPhotoClick = {
+                val target = popoverChat
+                popoverChat = null
+                fullScreenViewerChat = target
+            },
+            onOpenChat = {
+                val target = popoverChat
+                popoverChat = null
+                if (target != null) {
+                    onOpenChat(target.conversationId, target.participantNxId, target.participantName)
+                }
+            },
+            onVoiceCall = {
+                val target = popoverChat
+                popoverChat = null
+                if (target != null) {
+                    initiateCall(target.participantNxId, false)
+                }
+            },
+            onVideoCall = null,
+            onViewContact = {
+                val target = popoverChat
+                popoverChat = null
+                if (target != null) {
+                    onOpenContactProfile(target.participantNxId, target.conversationId)
+                }
+            }
+        )
+    }
+
+    // Full-Screen Profile Photo Viewer
+    fullScreenViewerChat?.let { chat ->
+        FullScreenProfilePhotoViewerDialog(
+            imageModel = chat.avatarUrl,
+            contactName = chat.participantName,
+            isGroup = chat.isGroup,
+            onDismiss = { fullScreenViewerChat = null },
+            onOpenChat = {
+                val target = fullScreenViewerChat
+                fullScreenViewerChat = null
+                if (target != null) {
+                    onOpenChat(target.conversationId, target.participantNxId, target.participantName)
+                }
+            },
+            onVoiceCall = {
+                val target = fullScreenViewerChat
+                fullScreenViewerChat = null
+                if (target != null) {
+                    initiateCall(target.participantNxId, false)
+                }
+            },
+            onVideoCall = {
+                val target = fullScreenViewerChat
+                fullScreenViewerChat = null
+                if (target != null) {
+                    initiateCall(target.participantNxId, true)
+                }
+            },
+            onViewContact = {
+                val target = fullScreenViewerChat
+                fullScreenViewerChat = null
+                if (target != null) {
+                    onOpenContactProfile(target.participantNxId, target.conversationId)
+                }
+            }
+        )
+    }
 
     val photoToView = activeViewerPhoto
     if (photoToView != null) {
@@ -315,6 +465,17 @@ fun MainChatDashboardScreen(
                     },
                     onBulkDelete = {
                         showBulkDeleteDialog = true
+                    },
+                    onMoreOptions = {
+                        if (currentSelectedChatIds.size == 1) {
+                            val singleId = currentSelectedChatIds.first()
+                            val singleChat = displayedConversations.find { it.conversationId == singleId }
+                            if (singleChat != null) {
+                                chatForContextMenu = singleChat
+                            }
+                        } else if (currentSelectedChatIds.size > 1) {
+                            showBulkContextMenu = true
+                        }
                     }
                 )
             } else {
@@ -323,12 +484,15 @@ fun MainChatDashboardScreen(
                     profilePhotoUri = activeProfile?.avatarUrl,
                     avatarUrl = activeProfile?.avatarUrl,
                     displayName = activeProfile?.fullName ?: "NEXA",
+                    hasPendingRequests = (totalActivityUnreadCount > 0),
+                    unreadActivityCount = totalActivityUnreadCount,
                     onAudioHeadphonesClick = {
                         coroutineScope.launch {
                             snackbarHostState.showSnackbar("Audio / Radio Mesh is ready")
                         }
                     },
                     onBrandClick = onOpenSettings,
+                    onFriendRequestsClick = onOpenPendingRequests,
                     onProfileClick = onOpenPendingRequests,
                     onSettingsClick = onOpenSettings,
                     onNotificationSettingsClick = onOpenNotificationSettings,
@@ -378,6 +542,8 @@ fun MainChatDashboardScreen(
                             myStatusGroup = myStatusGroup,
                             otherStatusGroups = otherStatusGroups,
                             mutedStatusGroups = mutedStatusGroups,
+                            myDisplayName = activeProfile?.fullName,
+                            myAvatarUrl = activeProfile?.avatarUrl,
                             onMyStatusClick = {
                                 myStatusGroup?.let { statusViewModel?.openStatusGroup(it) }
                             },
@@ -454,6 +620,25 @@ fun MainChatDashboardScreen(
                         val isSelected = chat.conversationId in currentSelectedChatIds
                         val isPinned = chat.isPinned
                         val isMuted = chat.isMuted
+                        val peerPresence = presenceMap[chat.participantNxId]
+                        val myNxId = activeProfile?.nxId ?: ""
+                        val presenceUi = remember(peerPresence, chat.participantName, myNxId) {
+                            if (peerPresence != null) {
+                                com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
+                                    actualOnline = peerPresence.isOnline,
+                                    isTyping = peerPresence.isTyping,
+                                    showOnlineStatus = peerPresence.showOnlineStatus,
+                                    onlinePrivacyMode = peerPresence.onlinePrivacyMode,
+                                    viewerNxId = myNxId,
+                                    isViewerInContacts = true,
+                                    selectedAllowedNxIds = peerPresence.allowedViewerNxIds,
+                                    offlineMode = peerPresence.offlineMode,
+                                    peerDisplayName = chat.participantName
+                                )
+                            } else {
+                                com.nexa.app.core.presence.PeerPresenceUiState.OFFLINE
+                            }
+                        }
 
                         NexaConversationItem(
                             chat = chat,
@@ -461,6 +646,9 @@ fun MainChatDashboardScreen(
                             isSelected = isSelected,
                             isPinned = isPinned,
                             isMuted = isMuted,
+                            isPeerOnline = presenceUi.isGreenDotVisible,
+                            isPeerTyping = presenceUi.isTyping,
+                            peerOfflineStatusText = presenceUi.statusText,
                             onClick = {
                                 if (isSelectionMode) {
                                     selectedChatIds = if (isSelected) {
@@ -473,16 +661,20 @@ fun MainChatDashboardScreen(
                                 }
                             },
                             onLongClick = {
-                                if (!isSelectionMode) {
-                                    selectedChatIds = currentSelectedChatIds + chat.conversationId
-                                } else if (isSelected) {
-                                    chatForContextMenu = chat
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (isSelectionMode) {
+                                    selectedChatIds = if (isSelected) {
+                                        currentSelectedChatIds - chat.conversationId
+                                    } else {
+                                        currentSelectedChatIds + chat.conversationId
+                                    }
                                 } else {
-                                    selectedChatIds = currentSelectedChatIds + chat.conversationId
+                                    selectedChatIds = setOf(chat.conversationId)
+                                    chatForContextMenu = chat
                                 }
                             },
-                            onPhotoClick = { photo ->
-                                activeViewerPhoto = photo
+                            onPhotoClick = { chatObj ->
+                                popoverChat = (chatObj as? ChatConversation) ?: chat
                             }
                         )
                     }
@@ -493,12 +685,16 @@ fun MainChatDashboardScreen(
             NexaFloatingBottomNavigation(
                 currentDestination = BottomNavDestination.HOME,
                 isPlusMenuOpen = isPlusMenuOpen,
+                missedCallsCount = missedCallsCount,
+                userProfilePhotoUri = activeProfile?.avatarUrl,
+                userDisplayName = activeProfile?.fullName ?: "",
                 onNavigateHome = {
                     currentTab = HomeDashboardTab.CHATS
                     searchQuery = ""
                     isSearchActive = false
                     selectedChatIds = emptySet()
                 },
+                onNavigateCalls = onOpenCalls,
                 onNavigateProfile = onOpenAccount,
                 onTogglePlusMenu = {
                     isPlusMenuOpen = !isPlusMenuOpen
@@ -549,40 +745,49 @@ fun MainChatDashboardScreen(
                 chat = chat,
                 isPinned = isPinned,
                 isMuted = isMuted,
+                isArchived = chat.isArchived,
                 onDismiss = { chatForContextMenu = null },
+                onViewGroup = {
+                    onOpenContactProfile(chat.participantNxId, chat.conversationId)
+                },
                 onTogglePin = {
                     coroutineScope.launch {
                         chatRepository.pinConversation(chat.conversationId, !isPinned)
                     }
                 },
-                onArchive = {
-                    coroutineScope.launch {
-                        chatRepository.archiveConversation(chat.conversationId, true)
-                        snackbarHostState.showSnackbar("Group archived")
-                    }
-                },
-                onViewGroup = {
-                    onOpenChat(chat.conversationId, chat.participantNxId, chat.participantName)
+                onSelectAll = {
+                    selectedChatIds = displayedConversations.map { it.conversationId }.toSet()
                 },
                 onToggleMute = {
                     coroutineScope.launch {
                         chatRepository.muteConversation(chat.conversationId, !isMuted)
                     }
                 },
-                onSelect = {
-                    selectedChatIds = currentSelectedChatIds + chat.conversationId
-                },
-                onDeleteChats = {
-                    chatToDelete = chat
-                },
                 onToggleRead = {
-                    val currentUnread = chat.unreadCount
-                    if (currentUnread > 0) {
-                        coroutineScope.launch { chatRepository.markConversationRead(chat.conversationId) }
+                    val isCurrentlyUnread = chat.unreadCount > 0 || chat.hasManualUnread
+                    coroutineScope.launch {
+                        if (isCurrentlyUnread) {
+                            chatRepository.markConversationRead(chat.conversationId)
+                        } else {
+                            chatRepository.markConversationUnread(chat.conversationId)
+                        }
+                    }
+                },
+                onClearChat = {
+                    chatToClear = chat
+                },
+                onArchive = {
+                    val targetArchive = !chat.isArchived
+                    coroutineScope.launch {
+                        chatRepository.archiveConversation(chat.conversationId, targetArchive)
+                        snackbarHostState.showSnackbar(if (targetArchive) "Group archived" else "Group unarchived")
                     }
                 },
                 onLeaveGroup = {
                     groupToLeave = chat
+                },
+                onDeleteGroup = {
+                    chatToDelete = chat
                 }
             )
         } else {
@@ -591,6 +796,7 @@ fun MainChatDashboardScreen(
                 isPinned = isPinned,
                 isMuted = isMuted,
                 isBlocked = isContextContactBlocked,
+                isArchived = chat.isArchived,
                 onDismiss = { chatForContextMenu = null },
                 onViewContact = {
                     onOpenContactProfile(chat.participantNxId, chat.conversationId)
@@ -633,26 +839,32 @@ fun MainChatDashboardScreen(
                             val repository = statusRepository
                                 ?: throw IllegalStateException("Status actions are unavailable")
                             val group = repository.getStatusGroup(chat.participantNxId)
-                            if (group == null) {
-                                unavailableStatusContact = chat.participantName
-                            } else if (statusViewModel != null) {
+                            val now = System.currentTimeMillis()
+                            val hasActive = StatusAvailabilityResolver.hasActiveStatus(group, now)
+                            if (hasActive && group != null && statusViewModel != null) {
                                 statusViewModel.openStatusGroup(group)
                             } else {
-                                snackbarHostState.showSnackbar("Status viewer is unavailable")
+                                unavailableStatusContact = chat.participantName
                             }
                         } catch (e: Exception) {
                             Log.e("MainChatDashboard", "Unable to load contact status", e)
-                            snackbarHostState.showSnackbar(e.message ?: "Unable to open status")
+                            unavailableStatusContact = chat.participantName
                         }
                     }
                 },
                 onMarkUnread = {
                     coroutineScope.launch {
                         try {
-                            chatRepository.markConversationUnread(chat.conversationId)
-                            snackbarHostState.showSnackbar("Chat marked as unread")
+                            val isCurrentlyUnread = chat.unreadCount > 0 || chat.hasManualUnread
+                            if (isCurrentlyUnread) {
+                                chatRepository.markConversationRead(chat.conversationId)
+                                snackbarHostState.showSnackbar("Chat marked as read")
+                            } else {
+                                chatRepository.markConversationUnread(chat.conversationId)
+                                snackbarHostState.showSnackbar("Chat marked as unread")
+                            }
                         } catch (e: Exception) {
-                            Log.e("MainChatDashboard", "Unable to mark chat unread", e)
+                            Log.e("MainChatDashboard", "Unable to update unread status", e)
                             snackbarHostState.showSnackbar(e.message ?: "Unable to mark chat unread")
                         }
                     }
@@ -661,18 +873,121 @@ fun MainChatDashboardScreen(
                     chatToClear = chat
                 },
                 onArchive = {
+                    val targetArchive = !chat.isArchived
                     coroutineScope.launch {
                         try {
-                            chatRepository.archiveConversation(chat.conversationId, true)
-                            snackbarHostState.showSnackbar("Chat archived")
+                            chatRepository.archiveConversation(chat.conversationId, targetArchive)
+                            snackbarHostState.showSnackbar(if (targetArchive) "Chat archived" else "Chat unarchived")
                         } catch (e: Exception) {
                             Log.e("MainChatDashboard", "Unable to archive chat", e)
-                            snackbarHostState.showSnackbar(e.message ?: "Unable to archive chat")
+                            snackbarHostState.showSnackbar(e.message ?: "Unable to update archive state")
                         }
                     }
                 },
+                onDeleteChat = {
+                    chatToDelete = chat
+                }
             )
         }
+    }
+
+    // Bulk Context Menu Handling
+    if (showBulkContextMenu && currentSelectedChatIds.size > 1) {
+        val currentSelectedConversations = remember(displayedConversations, currentSelectedChatIds) {
+            displayedConversations.filter { it.conversationId in currentSelectedChatIds }
+        }
+        val allPinned = currentSelectedConversations.all { it.isPinned }
+        val allSelected = displayedConversations.isNotEmpty() &&
+            displayedConversations.all { it.conversationId in currentSelectedChatIds }
+        val allMuted = currentSelectedConversations.all { it.isMuted }
+        val hasUnread = currentSelectedConversations.any { it.unreadCount > 0 || it.hasManualUnread }
+        val allArchived = currentSelectedConversations.all { it.isArchived }
+
+        NexaBulkContextMenu(
+            selectedCount = currentSelectedChatIds.size,
+            allPinned = allPinned,
+            allSelected = allSelected,
+            allMuted = allMuted,
+            hasUnread = hasUnread,
+            allArchived = allArchived,
+            onDismiss = { showBulkContextMenu = false },
+            onTogglePinSelected = {
+                val targetPin = !allPinned
+                val ids = currentSelectedChatIds.toList()
+                coroutineScope.launch {
+                    ids.forEach { id -> chatRepository.pinConversation(id, targetPin) }
+                    snackbarHostState.showSnackbar(if (targetPin) "Chats pinned" else "Chats unpinned")
+                }
+            },
+            onToggleSelectAll = {
+                val displayedIds = displayedConversations.map { it.conversationId }.toSet()
+                selectedChatIds = if (allSelected) emptySet() else currentSelectedChatIds + displayedIds
+            },
+            onToggleMuteSelected = {
+                val targetMute = !allMuted
+                val ids = currentSelectedChatIds.toList()
+                coroutineScope.launch {
+                    ids.forEach { id -> chatRepository.muteConversation(id, targetMute) }
+                    snackbarHostState.showSnackbar(if (targetMute) "Notifications muted" else "Notifications unmuted")
+                }
+            },
+            onToggleReadSelected = {
+                val ids = currentSelectedChatIds.toList()
+                coroutineScope.launch {
+                    ids.forEach { id ->
+                        if (hasUnread) chatRepository.markConversationRead(id)
+                        else chatRepository.markConversationUnread(id)
+                    }
+                    snackbarHostState.showSnackbar(if (hasUnread) "Chats marked as read" else "Chats marked as unread")
+                }
+            },
+            onClearSelectedChats = {
+                showBulkClearDialog = true
+            },
+            onToggleArchiveSelected = {
+                val targetArchive = !allArchived
+                val ids = currentSelectedChatIds.toList()
+                selectedChatIds = emptySet()
+                coroutineScope.launch {
+                    ids.forEach { id -> chatRepository.archiveConversation(id, targetArchive) }
+                    snackbarHostState.showSnackbar(if (targetArchive) "Chats archived" else "Chats unarchived")
+                }
+            },
+            onDeleteSelectedChats = {
+                showBulkDeleteDialog = true
+            }
+        )
+    }
+
+    if (showBulkClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showBulkClearDialog = false },
+            title = { Text("Clear Selected Chats") },
+            text = { Text("Clear all messages across ${currentSelectedChatIds.size} selected conversations? The conversations and their settings will remain.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val idsToClear = currentSelectedChatIds.toList()
+                        showBulkClearDialog = false
+                        selectedChatIds = emptySet()
+                        coroutineScope.launch {
+                            idsToClear.forEach { id ->
+                                chatRepository.clearChatMessages(id)
+                            }
+                            snackbarHostState.showSnackbar("Selected chats cleared")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Clear")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBulkClearDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     chatToClear?.let { chat ->
@@ -798,7 +1113,7 @@ fun MainChatDashboardScreen(
     if (unavailableStatusContact != null) {
         AlertDialog(
             onDismissRequest = { unavailableStatusContact = null },
-            title = { Text("Status not available") },
+            title = { Text("Status unavailable") },
             text = { Text("Status not posted by this contact.") },
             confirmButton = {
                 TextButton(onClick = { unavailableStatusContact = null }) {
@@ -957,9 +1272,9 @@ fun MainChatDashboardScreen(
         )
     }
 
-    // Create Status Dialog
+    // Create Status Bottom Sheet (Unified across dashboard and status screen)
     if (showCreateStatusDialog) {
-        CreateStatusDialog(
+        CreateStatusBottomSheet(
             onDismiss = { statusViewModel?.dismissCreateDialog() },
             onCreateTextStatus = { text -> statusViewModel?.createTextStatus(text) },
             onCreateMediaStatus = { uri, caption, type ->

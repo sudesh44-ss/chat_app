@@ -1,6 +1,7 @@
 package com.nexa.app.presentation.chat.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,6 +38,7 @@ import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaGlassTokens
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.core.theme.NexaWarningOrange
+import com.nexa.app.data.local.preferences.TransportRouteMode
 import com.nexa.app.domain.model.TransportType
 import com.nexa.app.presentation.common.avatar.NexaAvatar
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
@@ -45,6 +51,7 @@ import com.nexa.app.presentation.common.glass.NexaGlassSurface
  * - Back button
  * - Avatar with presence dot
  * - Contact display name & presence / status text
+ * - Route / Transport mode selector action
  * - Voice Call, Video Call, and Overflow Menu actions
  */
 @Composable
@@ -55,10 +62,17 @@ fun NexaChatHeader(
     isPeerOnline: Boolean,
     connectionState: ConnectionState,
     selectedTransport: TransportType,
+    selectedRouteMode: TransportRouteMode = TransportRouteMode.AUTO,
+    isPeerPhoneAvailable: Boolean = true,
+    isGroup: Boolean = false,
     avatarUrl: String? = null,
     deviceContactPhotoUri: String? = null,
+    peerOfflineStatusText: String? = null,
     onBack: () -> Unit,
     onAvatarClick: (() -> Unit)? = null,
+    onTitleClick: (() -> Unit)? = null,
+    onRouteClick: () -> Unit = {},
+    onRouteModeSelected: (TransportRouteMode) -> Unit = {},
     onVoiceCallClick: () -> Unit,
     onVideoCallClick: () -> Unit,
     onOverflowClick: () -> Unit,
@@ -76,12 +90,17 @@ fun NexaChatHeader(
     val subtitleColor = if (isDark) Color(0xFF9E9E9E) else Color(0xFF666666)
 
     val (statusColor, statusText) = when {
-        isPeerTyping -> Pair(MaterialTheme.colorScheme.primary, "Typing...")
-        selectedTransport == TransportType.DATA_SMS -> Pair(NexaWarningOrange, "SMS Airwaves")
-        selectedTransport == TransportType.DTN_MESH -> Pair(NexaBadgeMonospace, "Nearby Mesh")
-        isPeerOnline || connectionState is ConnectionState.Connected -> Pair(NexaVerifiedGreen, "Online")
-        connectionState is ConnectionState.Connecting -> Pair(NexaWarningOrange, "Connecting...")
-        else -> Pair(subtitleColor, "Offline")
+        isPeerTyping -> Pair(MaterialTheme.colorScheme.primary, "typing...")
+        selectedRouteMode == TransportRouteMode.MESH || selectedTransport == TransportType.DTN_MESH ->
+            Pair(NexaBadgeMonospace, "Nearby Mesh")
+        selectedRouteMode == TransportRouteMode.SMS || selectedTransport == TransportType.DATA_SMS ->
+            Pair(NexaWarningOrange, "Encrypted SMS")
+        isPeerOnline || connectionState is ConnectionState.Connected ->
+            Pair(NexaVerifiedGreen, "Online")
+        connectionState is ConnectionState.Connecting ->
+            Pair(NexaWarningOrange, "Connecting...")
+        else ->
+            Pair(subtitleColor, peerOfflineStatusText?.ifBlank { "Offline" } ?: "Offline")
     }
 
     NexaGlassSurface(
@@ -118,7 +137,11 @@ fun NexaChatHeader(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(CircleShape),
+                    .clip(CircleShape)
+                    .then(
+                        if (onAvatarClick != null) Modifier.clickable(onClick = onAvatarClick)
+                        else Modifier
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 NexaAvatar(
@@ -128,12 +151,16 @@ fun NexaChatHeader(
                     size = 40.dp,
                     onPhotoClick = { onAvatarClick?.invoke() }
                 )
-                if (isPeerOnline || connectionState is ConnectionState.Connected) {
+                if (isPeerOnline && !isGroup) {
                     Box(
                         modifier = Modifier
-                            .size(10.dp)
                             .align(Alignment.BottomEnd)
-                            .background(statusColor, CircleShape)
+                            .size(11.dp)
+                            .clip(CircleShape)
+                            .background(if (isDark) Color(0xFF121212) else Color.White)
+                            .padding(1.5.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF34D399))
                     )
                 }
             }
@@ -144,7 +171,12 @@ fun NexaChatHeader(
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(vertical = 2.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .then(
+                        if (onTitleClick != null) Modifier.clickable(onClick = onTitleClick)
+                        else Modifier
+                    )
+                    .padding(vertical = 2.dp, horizontal = 2.dp)
             ) {
                 Text(
                     text = participantName,
@@ -172,29 +204,63 @@ fun NexaChatHeader(
                 }
             }
 
-            // Action Icons (Voice Call, Video Call, Overflow Menu)
-            IconButton(
-                onClick = onVoiceCallClick,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_nexa_phone_call),
-                    contentDescription = "Voice Call",
-                    tint = contentColor,
-                    modifier = Modifier.size(18.dp)
+            // Action Icons (Transport Route Dropdown, Voice Call, Video Call, Overflow Menu)
+            var isRouteMenuOpen by remember { mutableStateOf(false) }
+            val isManualOverride = selectedRouteMode != TransportRouteMode.AUTO
+            val routeTint = if (isManualOverride) Color(0xFF34D399) else contentColor
+
+            Box {
+                IconButton(
+                    onClick = {
+                        isRouteMenuOpen = true
+                        onRouteClick()
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_route),
+                        contentDescription = "Transport Mode (${selectedRouteMode.label})",
+                        tint = routeTint,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                TransportModeDropdownMenu(
+                    expanded = isRouteMenuOpen,
+                    currentMode = selectedRouteMode,
+                    isPeerPhoneAvailable = isPeerPhoneAvailable,
+                    onModeSelected = { mode ->
+                        isRouteMenuOpen = false
+                        onRouteModeSelected(mode)
+                    },
+                    onDismiss = { isRouteMenuOpen = false }
                 )
             }
 
-            IconButton(
-                onClick = onVideoCallClick,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_nexa_video),
-                    contentDescription = "Video Call",
-                    tint = contentColor,
-                    modifier = Modifier.size(18.dp)
-                )
+            if (!isGroup) {
+                IconButton(
+                    onClick = onVoiceCallClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_nexa_phone_call),
+                        contentDescription = "Voice Call",
+                        tint = contentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onVideoCallClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_nexa_video),
+                        contentDescription = "Video Call",
+                        tint = contentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
 
             IconButton(

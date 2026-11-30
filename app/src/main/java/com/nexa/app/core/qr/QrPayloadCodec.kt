@@ -8,7 +8,7 @@ import java.net.URLEncoder
  * Encodes and decodes self-contained `nx://add` URIs with Ed25519 digital signatures.
  *
  * Wire Scheme:
- * nx://add?id={nx_id}&name={display_name}&pk={x25519_pubkey}&peer={ble_peer_id}&exp={epoch_sec}&sig={ed25519_sig}
+ * nx://add?v={version}&id={nx_id}&name={display_name}&ik={ed25519_pubkey}&pk={x25519_pubkey}&peer={ble_peer_id}&sig={ed25519_sig}&exp={epoch_sec}
  */
 object QrPayloadCodec {
 
@@ -21,10 +21,12 @@ object QrPayloadCodec {
         val signatureHex = signature.joinToString("") { "%02x".format(it) }
 
         val params = StringBuilder()
-        params.append("id=").append(URLEncoder.encode(payload.nxId, "UTF-8"))
-        params.append("&name=").append(URLEncoder.encode(payload.displayName, "UTF-8"))
-        params.append("&pk=").append(URLEncoder.encode(payload.publicKeyHex, "UTF-8"))
-        params.append("&peer=").append(URLEncoder.encode(payload.blePeerId, "UTF-8"))
+        params.append("v=").append(payload.version)
+        params.append("&id=").append(URLEncoder.encode(payload.nxId.trim(), "UTF-8"))
+        params.append("&name=").append(URLEncoder.encode(payload.displayName.trim(), "UTF-8"))
+        params.append("&ik=").append(URLEncoder.encode(payload.identityPubKeyHex.trim().lowercase(), "UTF-8"))
+        params.append("&pk=").append(URLEncoder.encode(payload.dhPubKeyHex.trim().lowercase(), "UTF-8"))
+        params.append("&peer=").append(URLEncoder.encode(payload.blePeerId.trim(), "UTF-8"))
         params.append("&sig=").append(URLEncoder.encode(signatureHex, "UTF-8"))
 
         payload.expiresAtEpochSec?.let {
@@ -51,20 +53,27 @@ object QrPayloadCodec {
                 }
             }.toMap()
 
-            val id = params["id"] ?: return null
-            val name = params["name"] ?: return null
-            val pk = params["pk"] ?: return null
-            val peer = params["peer"] ?: return null
-            val sig = params["sig"] ?: return null
+            val id = params["id"]?.trim() ?: return null
+            val name = params["name"]?.trim() ?: return null
+            val ik = params["ik"]?.trim()?.lowercase()
+            val pk = params["pk"]?.trim()?.lowercase()
+            val peer = params["peer"]?.trim() ?: return null
+            val sig = params["sig"]?.trim()?.lowercase() ?: return null
             val exp = params["exp"]?.toLongOrNull()
+            val v = params["v"]?.toIntOrNull() ?: if (ik != null) 1 else 0
+
+            val identityKey = ik ?: pk ?: return null
+            val dhKey = pk ?: ik ?: return null
 
             QrPeerPayload(
                 nxId = id,
                 displayName = name,
-                publicKeyHex = pk,
+                identityPubKeyHex = identityKey,
+                dhPubKeyHex = dhKey,
                 blePeerId = peer,
                 expiresAtEpochSec = exp,
-                signatureHex = sig
+                signatureHex = sig,
+                version = v
             )
         } catch (e: Exception) {
             null

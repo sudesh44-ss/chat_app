@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ type idempotencyEntry struct {
 	senderNxId    string
 	payloadSha256 string
 	expiresAt     int64
+	createdAt     int64
 }
 
 type typingRateLimiter struct {
@@ -266,7 +268,7 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 			status := packet.Presence.Status
 			if h.presenceManager != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				_ = h.presenceManager.SetPresence(ctx, sender.NxId, status, DefaultPresenceTTL)
+				_ = h.presenceManager.SetPresenceWithOfflineMode(ctx, sender.NxId, status, packet.Presence.OfflineMode, DefaultPresenceTTL)
 				cancel()
 			}
 			if packet.RecipientNxId != "" && packet.RecipientNxId != "SERVER" {
@@ -312,6 +314,14 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 				log.Printf("[Hub] Security rejection: user %s tried to edit/delete packet %s originally sent by %s",
 					sender.NxId, targetPacketId, entry.senderNxId)
 				return
+			}
+			// Enforce 15-minute edit window
+			if packet.Type == wire.PacketType_PACKET_MESSAGE_EDIT && entry.createdAt > 0 {
+				const editWindowMs = 15 * 60 * 1000
+				if time.Now().UnixMilli()-entry.createdAt > editWindowMs {
+					log.Printf("[Hub] Security rejection: edit window expired for packet %s", targetPacketId)
+					return
+				}
 			}
 		} else if h.redisClient != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -494,6 +504,7 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 			senderNxId:    packet.SenderNxId,
 			payloadSha256: payloadDigest,
 			expiresAt:     time.Now().Add(7 * 24 * time.Hour).Unix(),
+			createdAt:     time.Now().UnixMilli(),
 		})
 
 		if h.redisClient != nil {
@@ -510,6 +521,51 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 			groupId = packet.RecipientNxId
 		}
 		h.routeGroupPacket(sender, groupId, packet, rawBytes)
+		return
+	}
+
+	// Ephemeral Ghost Chat Routing: PACKET_GHOST_MSG, PACKET_GHOST_TYPING, PACKET_GHOST_RECEIPT, PACKET_GHOST_SCREENSHOT
+	// STRICT ISOLATION: NEVER saved to permanent disk or persistent Room tables.
+	if packet.Type == wire.PacketType_PACKET_GHOST_MSG ||
+		packet.Type == wire.PacketType_PACKET_GHOST_TYPING ||
+		packet.Type == wire.PacketType_PACKET_GHOST_RECEIPT ||
+		packet.Type == wire.PacketType_PACKET_GHOST_SCREENSHOT {
+
+		h.sessionsMu.RLock()
+		recipientDevices, isOnline := h.sessions[packet.RecipientNxId]
+		var targets []*ClientSession
+		if isOnline {
+			for _, s := range recipientDevices {
+				targets = append(targets, s)
+			}
+		}
+		h.sessionsMu.RUnlock()
+
+		if isOnline && len(targets) > 0 {
+			delivered := false
+			for _, s := range targets {
+				if s.SafeSend(rawBytes) {
+					delivered = true
+				}
+			}
+			if delivered {
+				log.Printf("[Hub] Relayed ephemeral Ghost packet %s (type %d) from %s to %s",
+					packet.PacketId, packet.Type, sender.NxId, packet.RecipientNxId)
+				return
+			}
+		}
+
+		// Offline handling for Ghost packets:
+		// Ghost typing dropped immediately.
+		// Messages, receipts, and screenshots buffered ephemerally in RAM only with short 5m TTL.
+		if packet.Type != wire.PacketType_PACKET_GHOST_TYPING && h.redisClient != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			h.redisClient.RPush(ctx, "ghost_pending:"+packet.RecipientNxId, rawBytes)
+			h.redisClient.Expire(ctx, "ghost_pending:"+packet.RecipientNxId, 5*time.Minute)
+			cancel()
+			log.Printf("[Hub] Ephemeral RAM-buffered ghost packet %s for offline peer %s (TTL 5m)",
+				packet.PacketId, packet.RecipientNxId)
+		}
 		return
 	}
 
@@ -593,8 +649,147 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		return
 	}
 
-	// 4. Ephemeral WebRTC Signaling (OP_SIGNALING): Zero server cost, zero disk, RAM-only routing
+	// 4. Ephemeral WebRTC Signaling (OP_SIGNALING): Zero server cost, zero disk, RAM-only routing + Offline Call Wakeup
 	if packet.Type == wire.PacketType_PACKET_SIGNALING {
+		action := ""
+		if packet.Signaling != nil {
+			action = packet.Signaling.Action
+		}
+
+		// Extract or parse callId
+		callId := packet.PacketId
+		if packet.Signaling != nil && packet.Signaling.Data != "" && strings.Contains(packet.Signaling.Data, "call_id") {
+			var dataObj struct {
+				CallId string `json:"call_id"`
+			}
+			if err := json.Unmarshal([]byte(packet.Signaling.Data), &dataObj); err == nil && dataObj.CallId != "" {
+				callId = dataObj.CallId
+			}
+		}
+
+		// Redis Call State & Glare / Busy Handling
+		if strings.HasPrefix(action, "CALL_") && h.redisClient != nil {
+			if action == "CALL_OFFER" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				calleeState, err := h.redisClient.Get(ctx, "user_in_call:"+packet.RecipientNxId).Result()
+				cancel()
+
+				if err == nil && strings.HasPrefix(calleeState, "IN_CALL") {
+					// Callee is already in a call -> send CALL_BUSY back to caller
+					busyData, _ := json.Marshal(map[string]string{
+						"call_id": callId,
+						"reason":  "busy",
+					})
+					busyPacket := &wire.NexaWirePacket{
+						PacketId:      packet.PacketId + "_busy",
+						Type:          wire.PacketType_PACKET_SIGNALING,
+						SenderNxId:    "SERVER",
+						RecipientNxId: sender.NxId,
+						Timestamp:     time.Now().UnixMilli(),
+						Signaling: &wire.SignalingPayload{
+							TransferId: packet.Signaling.TransferId,
+							Action:     "CALL_BUSY",
+							Data:       string(busyData),
+						},
+					}
+					if busyBytes, err := busyPacket.Encode(); err == nil {
+						sender.SafeSend(busyBytes)
+					}
+					log.Printf("[Hub] Rejected CALL_OFFER %s from %s to %s (Callee busy in active call)", callId, sender.NxId, packet.RecipientNxId)
+					return
+				}
+
+				if err == nil && strings.HasPrefix(calleeState, "RINGING:"+sender.NxId) {
+					// Glare detected: both users calling each other simultaneously
+					// Deterministic tie-breaker: lower NX-ID wins caller role
+					if sender.NxId > packet.RecipientNxId {
+						yieldData, _ := json.Marshal(map[string]string{
+							"call_id": callId,
+							"reason":  "glare_yield",
+						})
+						yieldPacket := &wire.NexaWirePacket{
+							PacketId:      packet.PacketId + "_glare",
+							Type:          wire.PacketType_PACKET_SIGNALING,
+							SenderNxId:    "SERVER",
+							RecipientNxId: sender.NxId,
+							Timestamp:     time.Now().UnixMilli(),
+							Signaling: &wire.SignalingPayload{
+								TransferId: packet.Signaling.TransferId,
+								Action:     "CALL_GLARE_YIELD",
+								Data:       string(yieldData),
+							},
+						}
+						if yieldBytes, err := yieldPacket.Encode(); err == nil {
+							sender.SafeSend(yieldBytes)
+						}
+						log.Printf("[Hub] Glare tie-break: %s yielded to %s for call %s", sender.NxId, packet.RecipientNxId, callId)
+						return
+					}
+					log.Printf("[Hub] Glare tie-break: %s won against %s for call %s", sender.NxId, packet.RecipientNxId, callId)
+				}
+
+				// Set RINGING state in Redis (TTL: 45s) and call lifecycle state (TTL: 60s)
+				ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+				h.redisClient.Set(ctx2, "user_in_call:"+sender.NxId, "RINGING:"+packet.RecipientNxId+":"+callId, 45*time.Second)
+				h.redisClient.Set(ctx2, "user_in_call:"+packet.RecipientNxId, "RINGING:"+sender.NxId+":"+callId, 45*time.Second)
+				h.redisClient.Set(ctx2, "call_state:"+callId, "RINGING", 60*time.Second)
+				cancel2()
+			} else if action == "CALL_ANSWER" || action == "CALL_ACCEPT" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				h.redisClient.Set(ctx, "user_in_call:"+sender.NxId, "IN_CALL:"+packet.RecipientNxId+":"+callId, 45*time.Second)
+				h.redisClient.Set(ctx, "user_in_call:"+packet.RecipientNxId, "IN_CALL:"+sender.NxId+":"+callId, 45*time.Second)
+				h.redisClient.Set(ctx, "call_state:"+callId, "CONNECTED", 60*time.Second)
+				h.redisClient.Del(ctx, "call_signal:"+packet.RecipientNxId+":"+callId, "call_signal:"+sender.NxId+":"+callId)
+				cancel()
+
+				// Sibling ring sync: broadcast CALL_HANDLED_ELSEWHERE to answering user's other devices
+				handledPacket := &wire.NexaWirePacket{
+					PacketId:      callId + "_handled",
+					Type:          wire.PacketType_PACKET_SIGNALING,
+					SenderNxId:    "SERVER",
+					RecipientNxId: sender.NxId,
+					Timestamp:     time.Now().UnixMilli(),
+					Signaling: &wire.SignalingPayload{
+						TransferId: packet.Signaling.TransferId,
+						Action:     "CALL_HANDLED_ELSEWHERE",
+						Data:       fmt.Sprintf("{\"call_id\":\"%s\"}", callId),
+					},
+				}
+				if handledBytes, err := handledPacket.Encode(); err == nil {
+					h.sessionsMu.RLock()
+					if senderDevices, ok := h.sessions[sender.NxId]; ok {
+						for devId, devSession := range senderDevices {
+							if devId != sender.DeviceId {
+								devSession.SafeSend(handledBytes)
+								log.Printf("[Hub] Sibling call handled elsewhere sent to device %s of %s", devId, sender.NxId)
+							}
+						}
+					}
+					h.sessionsMu.RUnlock()
+				}
+			} else if action == "CALL_HEARTBEAT" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				h.redisClient.Expire(ctx, "user_in_call:"+sender.NxId, 45*time.Second)
+				h.redisClient.Expire(ctx, "user_in_call:"+packet.RecipientNxId, 45*time.Second)
+				h.redisClient.Expire(ctx, "call_state:"+callId, 60*time.Second)
+				cancel()
+				return // Heartbeats are server-handled only, do not forward
+			} else if action == "CALL_DECLINE" || action == "CALL_HANGUP" || action == "CALL_TIMEOUT" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				h.redisClient.Del(ctx, "user_in_call:"+sender.NxId, "user_in_call:"+packet.RecipientNxId)
+				h.redisClient.Del(ctx, "call_signal:"+packet.RecipientNxId+":"+callId, "call_signal:"+sender.NxId+":"+callId)
+				h.redisClient.Set(ctx, "call_state:"+callId, "ENDED", 30*time.Second)
+				cancel()
+			} else if action == "CALL_CANCEL" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				h.redisClient.Del(ctx, "user_in_call:"+sender.NxId, "user_in_call:"+packet.RecipientNxId)
+				h.redisClient.Del(ctx, "call_signal:"+packet.RecipientNxId+":"+callId, "call_signal:"+sender.NxId+":"+callId)
+				h.redisClient.Set(ctx, "call_state:"+callId, "CANCELED", 30*time.Second)
+				cancel()
+			}
+		}
+
+		// Check online sessions
 		h.sessionsMu.RLock()
 		recipientDevices, isOnline := h.sessions[packet.RecipientNxId]
 		var targets []*ClientSession
@@ -606,12 +801,31 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		h.sessionsMu.RUnlock()
 
 		if isOnline && len(targets) > 0 {
+			delivered := false
 			for _, s := range targets {
-				if !s.SafeSend(rawBytes) {
+				if s.SafeSend(rawBytes) {
+					delivered = true
+				} else {
 					log.Printf("[Hub] Recipient %s signaling buffer full", packet.RecipientNxId)
 				}
 			}
-			log.Printf("[Hub] Relayed OP_SIGNALING packet %s from %s to %s", packet.PacketId, sender.NxId, packet.RecipientNxId)
+			if delivered {
+				log.Printf("[Hub] Relayed OP_SIGNALING [%s] packet %s from %s to %s", action, packet.PacketId, sender.NxId, packet.RecipientNxId)
+				return
+			}
+		}
+
+		// Recipient is offline or buffer full
+		if strings.HasPrefix(action, "CALL_") {
+			if h.redisClient != nil && (action == "CALL_OFFER" || action == "CALL_SDP" || action == "CALL_ICE") {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				h.redisClient.Set(ctx, "call_signal:"+packet.RecipientNxId+":"+callId, rawBytes, 35*time.Second)
+				cancel()
+				log.Printf("[Hub] Buffered offline call signaling %s (callId=%s, action=%s) for %s (TTL: 35s)", packet.PacketId, callId, action, packet.RecipientNxId)
+			}
+			if action == "CALL_OFFER" {
+				go h.triggerFcmWakeupWithType(packet.RecipientNxId, "CALL_WAKEUP", callId)
+			}
 		} else {
 			log.Printf("[Hub] Dropped ephemeral OP_SIGNALING packet %s (Recipient %s offline)", packet.PacketId, packet.RecipientNxId)
 		}
@@ -764,6 +978,30 @@ func (h *Hub) bufferOfflineDtn(blindTokenHex string, rawBytes []byte) {
 }
 
 func (h *Hub) flushPendingQueue(recipientId string, session *ClientSession) {
+	// 1. Flush any pending ephemeral Call Signals first (ultra low latency for incoming calls)
+	if h.redisClient != nil {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		callKeys, _ := h.redisClient.Keys(cCtx, "call_signal:"+recipientId+":*").Result()
+		for _, k := range callKeys {
+			if signalBytes, err := h.redisClient.Get(cCtx, k).Bytes(); err == nil && len(signalBytes) > 0 {
+				if session.SafeSend(signalBytes) {
+					log.Printf("[Hub] Delivered pending call signal %s immediately to freshly connected %s", k, recipientId)
+					h.redisClient.Del(cCtx, k)
+				}
+			}
+		}
+		// 1b. Flush ephemeral Ghost packets from RAM buffer
+		for {
+			rawGhost, err := h.redisClient.LPop(cCtx, "ghost_pending:"+recipientId).Bytes()
+			if err != nil || len(rawGhost) == 0 {
+				break
+			}
+			session.SafeSend(rawGhost)
+			log.Printf("[Hub] Delivered pending ephemeral Ghost packet to freshly connected %s", recipientId)
+		}
+		cCancel()
+	}
+
 	if h.buffer == nil {
 		return
 	}
@@ -821,6 +1059,18 @@ func (h *Hub) routeGroupPacket(sender *ClientSession, groupId string, packet *wi
 		if err != nil || !isMember {
 			log.Printf("[Hub] Group security rejection: %s is not an active member of group %s", sender.NxId, groupId)
 			return
+		}
+
+		// 1b. Enforce Group Permissions (PART 3): send_permission vs reply_permission
+		if packet.Type == wire.PacketType_PACKET_MESSAGE {
+			role, _ := h.groupProvider.GetMemberRole(ctx, groupId, sender.NxId)
+			if role != "ADMIN" {
+				sendPerm, replyPerm, _ := h.groupProvider.GetGroupPermissions(ctx, groupId)
+				if sendPerm == "ADMINS_ONLY" && replyPerm == "ADMINS_ONLY" {
+					log.Printf("[Hub] Group permission rejection: non-admin sender %s cannot post in admins-only group %s", sender.NxId, groupId)
+					return
+				}
+			}
 		}
 	}
 
@@ -988,6 +1238,46 @@ func (h *Hub) triggerFcmWakeup(recipientNxId string) {
 	} else {
 		log.Printf("[FCM] Wake-up ping triggered for %s (no registered FCM device tokens found)", recipientNxId)
 	}
+}
+
+func (h *Hub) triggerFcmWakeupWithType(recipientNxId string, wakeType string, callId string) {
+	if h.fcmService == nil {
+		log.Printf("[FCM] Dispatching background wake-up ping [%s] for recipient %s (Local Mode, Cost: ₹0)", wakeType, recipientNxId)
+		return
+	}
+
+	var tokens []string
+	if h.identityStore != nil {
+		if devices, err := h.identityStore.GetDevices(recipientNxId); err == nil {
+			for _, dev := range devices {
+				if dev.FcmToken != "" {
+					tokens = append(tokens, dev.FcmToken)
+				}
+			}
+		}
+	}
+
+	if len(tokens) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		h.fcmService.SendWakeUpWithTypeBatch(ctx, tokens, wakeType, callId)
+	} else {
+		log.Printf("[FCM] Wake-up ping [%s] triggered for %s (no registered FCM device tokens found)", wakeType, recipientNxId)
+	}
+}
+
+// GetCallStatus retrieves the current lifecycle state of a call ("RINGING", "CONNECTED", "ENDED", "CANCELED", "EXPIRED").
+func (h *Hub) GetCallStatus(callId string) string {
+	if h.redisClient == nil || callId == "" {
+		return "EXPIRED"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	val, err := h.redisClient.Get(ctx, "call_state:"+callId).Result()
+	if err != nil || val == "" {
+		return "EXPIRED"
+	}
+	return val
 }
 
 func min(a, b int) int {

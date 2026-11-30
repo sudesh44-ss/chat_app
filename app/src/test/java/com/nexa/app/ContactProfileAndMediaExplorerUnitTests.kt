@@ -251,14 +251,16 @@ class ContactProfileAndMediaExplorerUnitTests {
 
     @Test
     fun testPresenceAndTypingPrivacyModes() {
-        assertEquals(3, OnlinePrivacyMode.values().size)
+        assertEquals(4, OnlinePrivacyMode.values().size)
         assertEquals(2, TypingPrivacyMode.values().size)
 
         val everyone = OnlinePrivacyMode.EVERYONE
         val myContacts = OnlinePrivacyMode.MY_CONTACTS
         val nobody = OnlinePrivacyMode.NOBODY
+        val selected = OnlinePrivacyMode.SELECTED_PEOPLE
 
         assertNotEquals(everyone, nobody)
         assertNotEquals(myContacts, nobody)
+        assertNotEquals(selected, nobody)
     }
 }

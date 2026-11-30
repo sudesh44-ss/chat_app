@@ -17,32 +17,58 @@ const (
 
 // PresenceManager manages user active status in Redis with privacy reciprocity.
 type PresenceManager struct {
-	mu          sync.RWMutex
-	localStatus map[string]wire.PresenceStatus
-	localExpiry map[string]time.Time
-	redisClient *redis.Client
+	mu               sync.RWMutex
+	localStatus      map[string]wire.PresenceStatus
+	localOfflineMode map[string]int32
+	localExpiry      map[string]time.Time
+	redisClient      *redis.Client
 }
 
 func NewPresenceManager(redisClient *redis.Client) *PresenceManager {
 	return &PresenceManager{
-		localStatus: make(map[string]wire.PresenceStatus),
-		localExpiry: make(map[string]time.Time),
-		redisClient: redisClient,
+		localStatus:      make(map[string]wire.PresenceStatus),
+		localOfflineMode: make(map[string]int32),
+		localExpiry:      make(map[string]time.Time),
+		redisClient:      redisClient,
 	}
 }
 
 // SetPresence records presence status for an NX-ID with TTL.
 func (pm *PresenceManager) SetPresence(ctx context.Context, nxId string, status wire.PresenceStatus, ttl time.Duration) error {
+	return pm.SetPresenceWithOfflineMode(ctx, nxId, status, 0, ttl)
+}
+
+// SetPresenceWithOfflineMode records presence status and offline mode metadata for an NX-ID with TTL.
+func (pm *PresenceManager) SetPresenceWithOfflineMode(ctx context.Context, nxId string, status wire.PresenceStatus, offlineMode int32, ttl time.Duration) error {
 	pm.mu.Lock()
 	pm.localStatus[nxId] = status
+	pm.localOfflineMode[nxId] = offlineMode
 	pm.localExpiry[nxId] = time.Now().Add(ttl)
 	pm.mu.Unlock()
 
 	if pm.redisClient != nil {
 		key := "presence:" + nxId
-		return pm.redisClient.Set(ctx, key, int(status), ttl).Err()
+		_ = pm.redisClient.Set(ctx, key, int(status), ttl).Err()
+		keyMode := "presence_mode:" + nxId
+		return pm.redisClient.Set(ctx, keyMode, int(offlineMode), ttl).Err()
 	}
 	return nil
+}
+
+// GetOfflineMode retrieves offline status mode for an NX-ID.
+func (pm *PresenceManager) GetOfflineMode(ctx context.Context, nxId string) (int32, error) {
+	if pm.redisClient != nil {
+		keyMode := "presence_mode:" + nxId
+		val, err := pm.redisClient.Get(ctx, keyMode).Result()
+		if err == nil {
+			modeInt, _ := strconv.Atoi(val)
+			return int32(modeInt), nil
+		}
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.localOfflineMode[nxId], nil
 }
 
 // GetPresence retrieves presence status for an NX-ID.

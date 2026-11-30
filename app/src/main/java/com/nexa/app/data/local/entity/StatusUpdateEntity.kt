@@ -60,4 +60,4 @@ fun StatusItem.toEntity(): StatusUpdateEntity = StatusUpdateEntity(
 )
 
 internal fun StatusUpdateEntity.isActiveAt(now: Long): Boolean =
-    createdAt <= now && expiresAt > now
+    com.nexa.app.core.status.StatusAvailabilityResolver.isStatusActive(createdAt, expiresAt, now)

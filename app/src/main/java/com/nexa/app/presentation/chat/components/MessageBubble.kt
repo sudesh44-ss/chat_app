@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -191,6 +192,17 @@ fun MessageBubble(
                         Spacer(modifier = Modifier.width(4.dp))
                     }
 
+                    if (message.editedAt != null) {
+                        Text(
+                            text = "Edited",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+
                     Text(
                         text = formatTime(message.timestamp),
                         style = MaterialTheme.typography.labelSmall.copy(
@@ -242,28 +254,21 @@ private fun StatusIndicator(
     val modifier = if (onClick != null) Modifier.clickable { onClick() } else Modifier
     when (status) {
         MessageStatus.CREATED,
-        MessageStatus.PENDING -> {
+        MessageStatus.PENDING,
+        MessageStatus.QUEUED -> {
             Icon(
                 imageVector = Icons.Default.Schedule,
                 contentDescription = "Pending in Outbox",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = Color(0xFF94A3B8),
                 modifier = modifier.size(13.dp)
             )
         }
-        MessageStatus.QUEUED,
-        MessageStatus.SENT -> {
-            Icon(
-                imageVector = Icons.Default.Check,
-                contentDescription = "Accepted by Cloud Queue",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = modifier.size(13.dp)
-            )
-        }
+        MessageStatus.SENT,
         MessageStatus.RELAYED -> {
             Icon(
                 imageVector = Icons.Default.Check,
-                contentDescription = "Relayed via Mesh / Custody Node",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                contentDescription = "Accepted by Cloud Queue",
+                tint = Color(0xFF94A3B8),
                 modifier = modifier.size(13.dp)
             )
         }
@@ -271,15 +276,16 @@ private fun StatusIndicator(
             Icon(
                 imageVector = Icons.Default.DoneAll,
                 contentDescription = "Delivered to Device",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = Color(0xFF94A3B8),
                 modifier = modifier.size(14.dp)
             )
         }
-        MessageStatus.READ -> {
+        MessageStatus.READ,
+        MessageStatus.SEEN -> {
             Icon(
                 imageVector = Icons.Default.DoneAll,
                 contentDescription = "Read by Recipient",
-                tint = NexaBadgeMonospace, // Cyan colored tick marks for READ
+                tint = Color(0xFF38BDF8),
                 modifier = modifier.size(14.dp)
             )
         }
@@ -288,7 +294,7 @@ private fun StatusIndicator(
             Icon(
                 imageVector = Icons.Default.ErrorOutline,
                 contentDescription = if (status == MessageStatus.EXPIRED) "Message Expired" else "Failed Delivery",
-                tint = MaterialTheme.colorScheme.error,
+                tint = Color(0xFFEF4444),
                 modifier = modifier.size(13.dp)
             )
         }

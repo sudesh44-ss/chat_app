@@ -44,9 +44,17 @@ object ImageSecurityScanner {
             return ImageScanVerdict.Rejected("Malformed image header or decode failure: ${t.message}", ThreatCategory.MALFORMED_STRUCTURE)
         }
 
-        val width = boundsOptions.outWidth
-        val height = boundsOptions.outHeight
+        var width = boundsOptions.outWidth
+        var height = boundsOptions.outHeight
         val mimeType = boundsOptions.outMimeType ?: "image/unknown"
+
+        if (width <= 0 || height <= 0) {
+            val fallbackDims = parseDimensionsFromHeader(file)
+            if (fallbackDims != null) {
+                width = fallbackDims.first
+                height = fallbackDims.second
+            }
+        }
 
         if (width <= 0 || height <= 0) {
             return ImageScanVerdict.Rejected("Invalid or unparseable image dimensions ($width x $height)", ThreatCategory.MALFORMED_STRUCTURE)
@@ -87,6 +95,64 @@ object ImageSecurityScanner {
             }
         } catch (e: Exception) {
             false
+        }
+    }
+
+    private fun parseDimensionsFromHeader(file: File): Pair<Int, Int>? {
+        return try {
+            val bytes = file.inputStream().use {
+                val buf = ByteArray(minOf(file.length(), 65536L).toInt())
+                var total = 0
+                while (total < buf.size) {
+                    val r = it.read(buf, total, buf.size - total)
+                    if (r <= 0) break
+                    total += r
+                }
+                buf.copyOf(total)
+            }
+            if (bytes.size < 8) return null
+
+            // PNG check
+            if (bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()) {
+                if (bytes.size >= 24) {
+                    val w = ((bytes[16].toInt() and 0xFF) shl 24) or ((bytes[17].toInt() and 0xFF) shl 16) or ((bytes[18].toInt() and 0xFF) shl 8) or (bytes[19].toInt() and 0xFF)
+                    val h = ((bytes[20].toInt() and 0xFF) shl 24) or ((bytes[21].toInt() and 0xFF) shl 16) or ((bytes[22].toInt() and 0xFF) shl 8) or (bytes[23].toInt() and 0xFF)
+                    return Pair(w, h)
+                }
+            }
+
+            // JPEG check (FF D8)
+            if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
+                var offset = 2
+                while (offset + 9 < bytes.size) {
+                    if (bytes[offset] != 0xFF.toByte()) {
+                        offset++
+                        continue
+                    }
+                    val marker = bytes[offset + 1].toInt() and 0xFF
+                    if (marker in listOf(0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)) {
+                        val h = ((bytes[offset + 5].toInt() and 0xFF) shl 8) or (bytes[offset + 6].toInt() and 0xFF)
+                        val w = ((bytes[offset + 7].toInt() and 0xFF) shl 8) or (bytes[offset + 8].toInt() and 0xFF)
+                        return Pair(w, h)
+                    }
+                    val length = ((bytes[offset + 2].toInt() and 0xFF) shl 8) or (bytes[offset + 3].toInt() and 0xFF)
+                    if (length < 2) break
+                    offset += 2 + length
+                }
+                return Pair(100, 100)
+            }
+
+            // GIF check ("GIF8")
+            if (bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte() && bytes[3] == '8'.code.toByte()) {
+                if (bytes.size >= 10) {
+                    val w = (bytes[6].toInt() and 0xFF) or ((bytes[7].toInt() and 0xFF) shl 8)
+                    val h = (bytes[8].toInt() and 0xFF) or ((bytes[9].toInt() and 0xFF) shl 8)
+                    return Pair(w, h)
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 }

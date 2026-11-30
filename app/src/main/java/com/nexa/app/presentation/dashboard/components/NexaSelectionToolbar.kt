@@ -1,6 +1,7 @@
 package com.nexa.app.presentation.dashboard.components
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,71 +33,102 @@ fun NexaSelectionToolbar(
     onSelectAll: () -> Unit,
     onBulkArchive: () -> Unit,
     onBulkDelete: () -> Unit,
+    onMoreOptions: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    NexaGlassSurface(
+    Row(
         modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
             .padding(horizontal = 16.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(NexaGlassTokens.SmallCardRadius),
-        elevation = 8.dp
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        // Compact Dark-Slate Glass Selection Pill
+        NexaGlassSurface(
+            modifier = Modifier.weight(1f),
+            shape = RoundedCornerShape(NexaGlassTokens.SmallCardRadius),
+            elevation = 8.dp
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onCloseSelection) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_nexa_close),
-                        contentDescription = "Close Selection",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onCloseSelection) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_close),
+                            contentDescription = "Close Selection",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    Text(
+                        text = "$selectedCount selected",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
 
-                Spacer(modifier = Modifier.width(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onSelectAll) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_select),
+                            contentDescription = if (allSelected) "Deselect All" else "Select All",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
 
-                Text(
-                    text = "$selectedCount selected",
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                    IconButton(onClick = onBulkArchive) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_archive),
+                            contentDescription = "Archive Selected",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    IconButton(onClick = onBulkDelete) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_delete),
+                            contentDescription = "Delete Selected",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
             }
+        }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onSelectAll) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_nexa_select),
-                        contentDescription = if (allSelected) "Deselect All" else "Select All",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                IconButton(onClick = onBulkArchive) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_nexa_archive),
-                        contentDescription = "Archive Selected",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                IconButton(onClick = onBulkDelete) {
-                    Icon(
-                        painter = painterResource(id = R.drawable.ic_nexa_delete),
-                        contentDescription = "Delete Selected",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp)
-                    )
+        // Top-Right Floating 3-Dots (⋮) Button
+        if (onMoreOptions != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            NexaGlassSurface(
+                modifier = Modifier.size(48.dp),
+                shape = RoundedCornerShape(NexaGlassTokens.SmallCardRadius),
+                elevation = 8.dp
+            ) {
+                Box(
+                    modifier = Modifier.size(48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    IconButton(onClick = onMoreOptions) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_more_vert),
+                            contentDescription = "More Options",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }

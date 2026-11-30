@@ -27,6 +27,10 @@ const (
 	PacketType_PACKET_PRESENCE       PacketType = 16
 	PacketType_PACKET_MESSAGE_EDIT   PacketType = 17
 	PacketType_PACKET_MESSAGE_DELETE PacketType = 18
+	PacketType_PACKET_GHOST_MSG        PacketType = 20
+	PacketType_PACKET_GHOST_TYPING     PacketType = 21
+	PacketType_PACKET_GHOST_RECEIPT    PacketType = 22
+	PacketType_PACKET_GHOST_SCREENSHOT PacketType = 23
 )
 
 type PresenceStatus int32
@@ -151,9 +155,10 @@ type PeerSyncPayload struct {
 }
 
 type PresencePayload struct {
-	NxId      string         `json:"nx_id"`
-	Status    PresenceStatus `json:"status"`
-	Timestamp int64          `json:"timestamp"`
+	NxId        string         `json:"nx_id"`
+	Status      PresenceStatus `json:"status"`
+	Timestamp   int64          `json:"timestamp"`
+	OfflineMode int32          `json:"offline_mode,omitempty"`
 }
 
 type MessageEditPayload struct {
@@ -523,6 +528,10 @@ func (p *NexaWirePacket) Encode() ([]byte, error) {
 		if p.Presence.Timestamp != 0 {
 			writeTag(prBuf, 3, 0)
 			writeVarint(prBuf, uint64(p.Presence.Timestamp))
+		}
+		if p.Presence.OfflineMode != 0 {
+			writeTag(prBuf, 4, 0)
+			writeVarint(prBuf, uint64(p.Presence.OfflineMode))
 		}
 		writeTag(buf, 16, 2)
 		writeLengthDelimited(buf, prBuf.Bytes())
@@ -1465,6 +1474,12 @@ func decodePresencePayload(data []byte) (*PresencePayload, error) {
 				return nil, err
 			}
 			payload.Timestamp = int64(v)
+		case 4:
+			v, err := binary.ReadUvarint(r)
+			if err != nil {
+				return nil, err
+			}
+			payload.OfflineMode = int32(v)
 		default:
 			if err := skipField(r, wireType); err != nil {
 				return nil, err

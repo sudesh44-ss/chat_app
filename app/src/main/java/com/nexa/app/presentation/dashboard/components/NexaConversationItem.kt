@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,17 +27,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.R
+import com.nexa.app.core.ghost.GhostSessionManager
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaGlassTokens
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.domain.model.ChatConversation
 import com.nexa.app.presentation.common.avatar.NexaAvatar
+import com.nexa.app.presentation.common.avatar.PresenceAvatarBadge
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,6 +54,9 @@ fun NexaConversationItem(
     isSelected: Boolean = false,
     isPinned: Boolean = false,
     isMuted: Boolean = false,
+    isPeerOnline: Boolean = false,
+    isPeerTyping: Boolean = false,
+    peerOfflineStatusText: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onPhotoClick: ((Any) -> Unit)? = null,
@@ -58,6 +65,8 @@ fun NexaConversationItem(
     val isGroup = chat.conversationId.contains("group", ignoreCase = true) ||
         chat.participantNxId.contains("GROUP", ignoreCase = true)
     val isDemo = chat.participantNxId.startsWith("NX-DEMO") || chat.conversationId.startsWith("demo_")
+    val hasGhostUnread = GhostSessionManager.getInstance().hasUnreadGhostMessages(chat.conversationId)
+    val isUnread = chat.unreadCount > 0 || chat.hasManualUnread || hasGhostUnread
 
     NexaGlassSurface(
         modifier = modifier
@@ -116,7 +125,8 @@ fun NexaConversationItem(
                             .size(NexaGlassTokens.AvatarSize)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f))
-                            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), CircleShape),
+                            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), CircleShape)
+                            .clickable { onPhotoClick?.invoke(chat) },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -128,23 +138,23 @@ fun NexaConversationItem(
                     }
                 } else {
                     NexaAvatar(
-                        nexaAvatarUrl = null,
+                        nexaAvatarUrl = chat.avatarUrl,
                         deviceContactPhotoUri = null,
                         displayName = chat.participantName,
                         size = NexaGlassTokens.AvatarSize,
-                        onPhotoClick = onPhotoClick
+                        onPhotoClick = { onPhotoClick?.invoke(chat) }
                     )
                 }
 
-                // Online green dot indicator for active direct contacts
+                // Online green dot indicator for active direct contacts (gated by connectivity & privacy, with pulsing animation when typing)
                 if (!isGroup) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(NexaVerifiedGreen)
-                            .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                    PresenceAvatarBadge(
+                        isGreenDotVisible = isPeerOnline,
+                        isTyping = isPeerTyping,
+                        size = 12.dp,
+                        cutoutBorderWidth = 2.dp,
+                        cutoutColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.align(Alignment.BottomEnd)
                     )
                 }
             }
@@ -166,7 +176,7 @@ fun NexaConversationItem(
                         Text(
                             text = chat.participantName,
                             style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = if (isUnread) FontWeight.Bold else FontWeight.Medium,
                                 fontSize = 16.sp
                             ),
                             color = MaterialTheme.colorScheme.onSurface,
@@ -197,46 +207,13 @@ fun NexaConversationItem(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    if (isDemo && !isGroup) {
-                        // Green "Online" badge exactly as in the reference design
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(androidx.compose.ui.graphics.Color(0xFF00C853).copy(alpha = 0.12f))
-                                .border(1.dp, androidx.compose.ui.graphics.Color(0xFF00C853).copy(alpha = 0.40f), RoundedCornerShape(12.dp))
-                                .padding(horizontal = 9.dp, vertical = 2.5.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Online",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 11.sp,
-                                    color = androidx.compose.ui.graphics.Color(0xFF00E676)
-                                )
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = formatConversationTimestamp(chat.lastMessageTimestamp),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                if (isDemo) {
-                    Spacer(modifier = Modifier.height(2.dp))
-
-                    // Testing Subtitle Row: "Personal conversation · Testing" or "Group conversation · Testing"
                     Text(
-                        text = if (isGroup) "Group conversation · Testing" else "Personal conversation · Testing",
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.70f)
+                        text = formatConversationTimestamp(chat.lastMessageTimestamp),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = if (isUnread) FontWeight.Bold else FontWeight.Normal
                         ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        color = if (isUnread) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -248,34 +225,53 @@ fun NexaConversationItem(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val previewText = when {
+                        isPeerTyping -> "typing..."
+                        hasGhostUnread -> "👻 New Ghost message"
+                        chat.lastMessageText.isNotBlank() -> chat.lastMessageText
+                        !peerOfflineStatusText.isNullOrBlank() -> peerOfflineStatusText
+                        else -> "No messages yet"
+                    }
+                    val previewColor = when {
+                        isPeerTyping -> Color(0xFF34D399)
+                        hasGhostUnread -> Color(0xFF34D399)
+                        isUnread -> MaterialTheme.colorScheme.onSurface
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val previewFontWeight = when {
+                        isPeerTyping -> FontWeight.Medium
+                        isUnread -> FontWeight.SemiBold
+                        else -> FontWeight.Normal
+                    }
                     Text(
-                        text = chat.lastMessageText,
+                        text = previewText,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = 13.sp,
-                            fontWeight = if (isDemo && isGroup) FontWeight.SemiBold else FontWeight.Normal
+                            fontWeight = previewFontWeight
                         ),
-                        color = if (isDemo && isGroup) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = previewColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
 
-                    if (chat.unreadCount > 0 || chat.hasManualUnread) {
+                    if (isUnread) {
+                        val unreadCount = if (hasGhostUnread && chat.unreadCount == 0) 1 else chat.unreadCount
                         Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
-                                .size(if (chat.unreadCount > 0) 20.dp else 8.dp)
+                                .size(if (unreadCount > 0) 20.dp else 8.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary),
+                                .background(if (hasGhostUnread) Color(0xFF34D399) else MaterialTheme.colorScheme.primary),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (chat.unreadCount > 0) {
+                            if (unreadCount > 0) {
                                 Text(
-                                    text = chat.unreadCount.toString(),
+                                    text = if (hasGhostUnread && chat.unreadCount == 0) "1" else unreadCount.toString(),
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 10.sp,
-                                        color = MaterialTheme.colorScheme.onPrimary
+                                        color = if (hasGhostUnread) Color.Black else MaterialTheme.colorScheme.onPrimary
                                     )
                                 )
                             }

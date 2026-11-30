@@ -252,9 +252,8 @@ fun NexaMessageBubble(
                     ) {
                         if (message.editedAt != null) {
                             Text(
-                                text = "(edited)",
-                                fontSize = 9.sp,
-                                fontStyle = FontStyle.Italic,
+                                text = "Edited",
+                                fontSize = 10.sp,
                                 color = timeColor
                             )
                         }
@@ -304,60 +303,59 @@ fun NexaMessageBubble(
 
 /**
  * Message Delivery Tick Indicator.
- * Supports: Pending/Clock, Sent (Single Tick), Delivered (Double Tick), Read (Colored Double Tick), Failed.
+ * Supports exact 4-state indicator system:
+ * - PENDING / QUEUED / CREATED: Clock icon (13.dp, muted slate tint)
+ * - SENT / RELAYED: Single Checkmark (✓, muted white/grey)
+ * - DELIVERED: Double Checkmark (✓✓, muted white/grey)
+ * - SEEN / READ: Double Checkmark (✓✓, vibrant sky-blue #38BDF8)
+ * - FAILED / EXPIRED: Warning / error icon (never trash/bin)
  */
 @Composable
 private fun DeliveryStatusIndicator(status: MessageStatus) {
     when (status) {
         MessageStatus.CREATED,
-        MessageStatus.PENDING -> {
+        MessageStatus.PENDING,
+        MessageStatus.QUEUED -> {
             Icon(
-                painter = painterResource(id = R.drawable.ic_nexa_help),
+                painter = painterResource(id = R.drawable.ic_nexa_clock),
                 contentDescription = "Pending",
-                tint = Color.Gray,
-                modifier = Modifier.size(12.dp)
+                tint = Color(0xFF94A3B8),
+                modifier = Modifier.size(13.dp)
             )
         }
-        MessageStatus.QUEUED,
-        MessageStatus.SENT -> {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_nexa_check),
-                contentDescription = "Accepted by Cloud Queue",
-                tint = Color.Gray,
-                modifier = Modifier.size(12.dp)
-            )
-        }
+        MessageStatus.SENT,
         MessageStatus.RELAYED -> {
             Icon(
                 painter = painterResource(id = R.drawable.ic_nexa_check),
-                contentDescription = "Relayed via Custody Node",
-                tint = Color.Gray,
-                modifier = Modifier.size(12.dp)
+                contentDescription = "Sent",
+                tint = Color(0xFF94A3B8),
+                modifier = Modifier.size(13.dp)
             )
         }
         MessageStatus.DELIVERED -> {
             Icon(
                 painter = painterResource(id = R.drawable.ic_nexa_mark_read),
                 contentDescription = "Delivered",
-                tint = Color.Gray,
-                modifier = Modifier.size(13.dp)
+                tint = Color(0xFF94A3B8),
+                modifier = Modifier.size(14.dp)
             )
         }
-        MessageStatus.READ -> {
+        MessageStatus.READ,
+        MessageStatus.SEEN -> {
             Icon(
                 painter = painterResource(id = R.drawable.ic_nexa_mark_read),
                 contentDescription = "Read",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(13.dp)
+                tint = Color(0xFF38BDF8),
+                modifier = Modifier.size(14.dp)
             )
         }
         MessageStatus.FAILED,
         MessageStatus.EXPIRED -> {
             Icon(
-                painter = painterResource(id = R.drawable.ic_nexa_delete),
+                painter = painterResource(id = R.drawable.ic_nexa_error),
                 contentDescription = if (status == MessageStatus.EXPIRED) "Expired" else "Failed",
-                tint = NexaWarningOrange,
-                modifier = Modifier.size(12.dp)
+                tint = Color(0xFFEF4444),
+                modifier = Modifier.size(13.dp)
             )
         }
     }

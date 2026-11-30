@@ -54,6 +54,7 @@ fun ContactActiveStatus(
     onTogglePresenceMode: (OnlinePrivacyMode) -> Unit,
     onOfflinePresenceModeChanged: (OfflinePresenceMode) -> Unit,
     onToggleTypingMode: (TypingPrivacyMode) -> Unit,
+    onManageSelectedAudience: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = isSystemInDarkTheme()
@@ -192,6 +193,7 @@ fun ContactActiveStatus(
                             OnlinePrivacyMode.EVERYONE -> "Everyone"
                             OnlinePrivacyMode.MY_CONTACTS -> "My contacts"
                             OnlinePrivacyMode.NOBODY -> "Nobody"
+                            OnlinePrivacyMode.SELECTED_PEOPLE -> "Only selected people"
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -208,6 +210,25 @@ fun ContactActiveStatus(
                     ) { }
                 }
             }
+
+            if (onlinePrivacyMode == OnlinePrivacyMode.SELECTED_PEOPLE) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onManageSelectedAudience() }
+                        .padding(vertical = 6.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "+ Add people (${selectedOnlineStatusContacts.size} selected)",
+                        color = NexaVerifiedGreen,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             HorizontalDivider(
                 modifier = Modifier.padding(vertical = 10.dp),
                 color = dividerColor,
@@ -223,7 +244,7 @@ fun ContactActiveStatus(
                 color = primaryTextColor,
                 modifier = Modifier.padding(bottom = 4.dp)
             )
-            OfflinePresenceMode.values().forEach { mode ->
+            listOf(OfflinePresenceMode.OFFLINE, OfflinePresenceMode.LAST_SEEN_RECENTLY, OfflinePresenceMode.TAKING_A_BREAK).forEach { mode ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -241,7 +262,7 @@ fun ContactActiveStatus(
                         modifier = Modifier
                             .size(16.dp)
                             .clip(CircleShape)
-                            .background(if (offlinePresenceMode == mode) NexaVerifiedGreen else Color(0xFF737C8D))
+                            .background(if (offlinePresenceMode == mode || (mode == OfflinePresenceMode.OFFLINE && offlinePresenceMode == OfflinePresenceMode.SHOW_OFFLINE)) NexaVerifiedGreen else Color(0xFF737C8D))
                             .clickable { onOfflinePresenceModeChanged(mode) },
                         contentAlignment = Alignment.Center
                     ) { }

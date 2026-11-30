@@ -17,7 +17,9 @@ interface P2PTransferRepository {
         recipientNxId: String,
         fileUri: Uri,
         fileName: String,
-        fileSizeBytes: Long
+        fileSizeBytes: Long,
+        caption: String? = null,
+        isOriginalQuality: Boolean = false
     ): Result<Long>
 
     suspend fun acceptTransfer(transferId: Long): Result<Unit>
