@@ -9,8 +9,14 @@ import com.nexa.app.core.dtn.CustodyState
 import com.nexa.app.core.dtn.DtnConstants
 import com.nexa.app.core.dtn.DtnEnvelope
 import com.nexa.app.core.dtn.PairwiseRoutingTokenGenerator
+import com.nexa.app.core.ordering.ChatOutboxQueueManager
+import com.nexa.app.core.ordering.IncomingSequenceReorderBuffer
+import com.nexa.app.core.ordering.OrderedIncomingItem
+import com.nexa.app.data.local.entity.ReorderBufferEntity
 import com.nexa.app.core.ghost.GhostSessionManager
 import com.nexa.app.core.notification.NexaNotificationDispatcher
+import com.nexa.app.core.presence.DefaultPresenceRepository
+import com.nexa.app.core.presence.OfflineStatusMode
 import com.nexa.app.core.proto.AckStatus
 import com.nexa.app.core.proto.CustodyAckPayload
 import com.nexa.app.core.proto.CustodyStatus
@@ -18,6 +24,7 @@ import com.nexa.app.core.proto.DeliveryAckPayload
 import com.nexa.app.core.proto.EncryptedMessagePayload
 import com.nexa.app.core.proto.NexaWirePacket
 import com.nexa.app.core.proto.PacketType
+import com.nexa.app.core.proto.PresenceStatus
 import com.nexa.app.core.crypto.DoubleRatchetEngine
 import com.nexa.app.core.security.CryptoKeystoreManager
 import com.nexa.app.core.security.SecureStorage
@@ -73,11 +80,25 @@ class NexaUniversalTransportIngest(
     private val notificationDispatcher: NexaNotificationDispatcher? = null,
     private val messageDedupDao: MessageDedupDao? = null,
     private val messageTransportDao: MessageTransportDao? = null,
-    private val ackDispatcher: (suspend (NexaWirePacket, TransportMedium) -> Unit)? = null
+    private val ackDispatcher: (suspend (NexaWirePacket, TransportMedium) -> Unit)? = null,
+    private val incomingReorderBuffer: IncomingSequenceReorderBuffer? = null
 ) {
+
+    var outboxQueueManager: ChatOutboxQueueManager? = null
+
+    init {
+        incomingReorderBuffer?.registerDefaultCommitHandler(ReorderBufferEntity.TYPE_MESSAGE) { item ->
+            if (item is OrderedIncomingItem.MessageItem) {
+                commitOrderedMessage(item)
+            }
+        }
+    }
 
     private val _typingEvents = MutableSharedFlow<Pair<String, Boolean>>(replay = 1, extraBufferCapacity = 64)
     val typingEvents: SharedFlow<Pair<String, Boolean>> = _typingEvents.asSharedFlow()
+
+    private val _presenceEvents = MutableSharedFlow<Pair<String, Boolean>>(replay = 1, extraBufferCapacity = 64)
+    val presenceEvents: SharedFlow<Pair<String, Boolean>> = _presenceEvents.asSharedFlow()
 
     var peerSyncHandler: (suspend (NexaWirePacket, TransportMedium) -> Unit)? = null
 
@@ -112,25 +133,91 @@ class NexaUniversalTransportIngest(
             PacketType.PACKET_ACK -> handleAckPacket(packet, medium)
             PacketType.PACKET_CUSTODY_ACK -> handleCustodyAckPacket(packet, medium)
             PacketType.PACKET_TYPING -> handleTypingPacket(packet, medium)
+            PacketType.PACKET_PRESENCE -> handlePresencePacket(packet, medium)
             PacketType.PACKET_PING -> true
             PacketType.PACKET_MESSAGE -> handleMessagePacket(packet, medium)
             PacketType.PACKET_PEER_SYNC -> handlePeerSyncPacket(packet, medium)
             PacketType.PACKET_GHOST_MSG -> {
-                GhostSessionManager.getInstance().onReceiveGhostMessage(packet)
+                val resolvedConv = chatDao.getChatByParticipant(packet.senderNxId)
+                val resolvedContact = contactDao?.getContact(packet.senderNxId)
+                val convId = resolvedConv?.conversationId ?: "conv_${packet.senderNxId}"
+                val peerName = resolvedContact?.displayName?.takeIf { it.isNotBlank() }
+                    ?: resolvedConv?.participantName?.takeIf { it.isNotBlank() }
+                    ?: packet.senderNxId
+                GhostSessionManager.getInstance().onReceiveGhostMessage(
+                    packet = packet,
+                    resolvedConversationId = convId,
+                    resolvedPeerName = peerName
+                )
                 true
             }
             PacketType.PACKET_GHOST_TYPING -> {
                 GhostSessionManager.getInstance().onReceiveGhostTyping(packet.senderNxId)
                 true
             }
-            PacketType.PACKET_GHOST_RECEIPT -> true
+            PacketType.PACKET_GHOST_RECEIPT -> {
+                GhostSessionManager.getInstance().onReceiveGhostReceipt(packet)
+                true
+            }
             PacketType.PACKET_GHOST_SCREENSHOT -> {
+                val resolvedConv = chatDao.getChatByParticipant(packet.senderNxId)
+                val resolvedContact = contactDao?.getContact(packet.senderNxId)
+                val convId = resolvedConv?.conversationId ?: "conv_${packet.senderNxId}"
+                val peerName = resolvedContact?.displayName?.takeIf { it.isNotBlank() }
+                    ?: resolvedConv?.participantName?.takeIf { it.isNotBlank() }
+                    ?: packet.senderNxId
                 GhostSessionManager.getInstance().onReceiveGhostScreenshot(
                     senderNxId = packet.senderNxId,
-                    senderName = packet.senderNxId,
-                    conversationId = "conv_${packet.senderNxId}",
+                    senderName = peerName,
+                    conversationId = convId,
                     timestamp = packet.timestamp
                 )
+                runCatching {
+                    com.nexa.app.NexaApplication.instance.activityNotificationRepository.recordGhostScreenshotAlert(
+                        peerNxId = packet.senderNxId,
+                        peerName = peerName,
+                        isGhost = true
+                    )
+                }
+                true
+            }
+            PacketType.PACKET_NORMAL_SCREENSHOT -> {
+                val notificationsEnabled = runCatching {
+                    com.nexa.app.NexaApplication.instance.chatPrivacyPrefs.screenshotNotificationEnabled
+                }.getOrDefault(true)
+                if (!notificationsEnabled) {
+                    Log.d(TAG, "[$medium] Normal screenshot alert suppressed by user privacy toggle")
+                    return@withContext true
+                }
+                val resolvedConv = chatDao.getChatByParticipant(packet.senderNxId)
+                val resolvedContact = contactDao?.getContact(packet.senderNxId)
+                val convId = resolvedConv?.conversationId ?: "conv_${packet.senderNxId}"
+                val peerName = resolvedContact?.displayName?.takeIf { it.isNotBlank() }
+                    ?: resolvedConv?.participantName?.takeIf { it.isNotBlank() }
+                    ?: packet.senderNxId
+                val formattedTime = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+                    .format(java.util.Date(packet.timestamp))
+                val noticeText = "📸 $peerName took a screenshot · $formattedTime"
+                val sysMsg = MessageEntity(
+                    packetId = "normal_ss_${packet.packetId}",
+                    conversationId = convId,
+                    senderNxId = packet.senderNxId,
+                    recipientNxId = packet.recipientNxId,
+                    plainTextContent = noticeText,
+                    status = MessageStatus.READ.name,
+                    timestamp = packet.timestamp,
+                    isOutgoing = false,
+                    transportType = "INTERNET",
+                    messageType = "SYSTEM"
+                )
+                messageDao.insertMessageIfNotExists(sysMsg)
+                runCatching {
+                    com.nexa.app.NexaApplication.instance.activityNotificationRepository.recordGhostScreenshotAlert(
+                        peerNxId = packet.senderNxId,
+                        peerName = peerName,
+                        isGhost = false
+                    )
+                }
                 true
             }
             else -> {
@@ -250,6 +337,9 @@ class NexaUniversalTransportIngest(
         }
 
         messageDao.updateMessageStatus(targetPacketId, newStatus.name)
+        if (newStatus != com.nexa.app.domain.model.MessageStatus.PENDING) {
+            outboxQueueManager?.notifyServerAck(targetPacketId)
+        }
         Log.d(TAG, "[$medium] Updated message $targetPacketId status to $newStatus via validated Delivery ACK")
         return true
     }
@@ -311,8 +401,51 @@ class NexaUniversalTransportIngest(
 
     private fun handleTypingPacket(packet: NexaWirePacket, medium: TransportMedium): Boolean {
         packet.typing?.let { t ->
+            DefaultPresenceRepository.getInstance().updatePeerTyping(
+                peerNxId = packet.senderNxId,
+                isTyping = t.isTyping
+            )
             _typingEvents.tryEmit(Pair(t.conversationId, t.isTyping))
         }
+        return true
+    }
+
+    private fun handlePresencePacket(packet: NexaWirePacket, medium: TransportMedium): Boolean {
+        val pr = packet.presence ?: return false
+        val isOnline = pr.status == PresenceStatus.PRESENCE_ONLINE
+        val isHidden = pr.status == PresenceStatus.PRESENCE_HIDDEN
+        val offlineMode = OfflineStatusMode.fromWireValue(pr.offlineMode)
+        val repo = DefaultPresenceRepository.getInstance()
+        when {
+            isHidden -> {
+                repo.updatePeerPresence(
+                    peerNxId = packet.senderNxId,
+                    isOnline = false,
+                    offlineMode = offlineMode,
+                    showOnlineStatus = false,
+                    timestamp = pr.timestamp
+                )
+            }
+            isOnline -> {
+                repo.updatePeerPresence(
+                    peerNxId = packet.senderNxId,
+                    isOnline = true,
+                    offlineMode = offlineMode,
+                    showOnlineStatus = true,
+                    timestamp = pr.timestamp
+                )
+            }
+            else -> {
+                repo.updatePeerPresence(
+                    peerNxId = packet.senderNxId,
+                    isOnline = false,
+                    offlineMode = offlineMode,
+                    timestamp = pr.timestamp
+                )
+                repo.updatePeerTyping(packet.senderNxId, false)
+            }
+        }
+        _presenceEvents.tryEmit(Pair(packet.senderNxId, isOnline))
         return true
     }
 
@@ -450,50 +583,96 @@ class NexaUniversalTransportIngest(
             com.nexa.app.core.util.SafeMessageParser.DecryptedChatMessage(plainText = decryptedText)
         }
 
-        // --- 5. Atomic Local Persistence with Inbound Transport Metadata ---
-        val nextSeq = messageDao.getNextLocalSequence(conversationId)
-        val messageEntity = MessageEntity(
-            packetId = packet.packetId,
-            conversationId = conversationId,
+        val effectiveConversationId = if (packet.groupId.isNotBlank()) packet.groupId else conversationId
+        val displaySummaryText = when (parsedMessage.messageType) {
+            com.nexa.app.domain.model.MessageType.VOICE -> "🎤 Voice note"
+            com.nexa.app.domain.model.MessageType.AUDIO -> "🎵 Audio"
+            else -> parsedMessage.plainText
+        }
+
+        val orderedItem = OrderedIncomingItem.MessageItem(
+            conversationId = effectiveConversationId,
             senderNxId = senderNxId,
+            packetId = packet.packetId,
             recipientNxId = myNxId,
             plainTextContent = parsedMessage.plainText,
             status = messageStatus.name,
             timestamp = packet.timestamp,
-            isOutgoing = false,
             transportType = medium.toDomainTransportType().name,
             replyToMessageId = parsedMessage.replyToMessageId,
             replyToSenderNxId = parsedMessage.replyToSenderNxId,
             replyToSnippet = parsedMessage.replyToSnippet,
-            localSequence = nextSeq
+            messageType = parsedMessage.messageType.name,
+            clientSeq = parsedMessage.clientSeq,
+            prevMessageId = parsedMessage.prevMessageId,
+            displaySummaryText = displaySummaryText,
+            shouldNotifyAndAck = (decryptedBytes != null),
+            transportMediumName = medium.name,
+            isForwarded = parsedMessage.isForwarded
+        )
+
+        val reorderBuffer = incomingReorderBuffer
+        if (reorderBuffer != null && orderedItem.clientSeq > 0L) {
+            reorderBuffer.submit(orderedItem) { readyItem ->
+                if (readyItem is OrderedIncomingItem.MessageItem) {
+                    commitOrderedMessage(readyItem)
+                }
+            }
+        } else {
+            commitOrderedMessage(orderedItem)
+        }
+        return true
+    }
+
+    private suspend fun commitOrderedMessage(item: OrderedIncomingItem.MessageItem) {
+        // --- 5. Atomic Local Persistence with Inbound Transport Metadata ---
+        val nextSeq = messageDao.getNextLocalSequence(item.conversationId)
+        val messageEntity = MessageEntity(
+            packetId = item.packetId,
+            conversationId = item.conversationId,
+            senderNxId = item.senderNxId,
+            recipientNxId = item.recipientNxId,
+            plainTextContent = item.plainTextContent,
+            status = item.status,
+            timestamp = item.timestamp,
+            isOutgoing = false,
+            transportType = item.transportType,
+            replyToMessageId = item.replyToMessageId,
+            replyToSenderNxId = item.replyToSenderNxId,
+            replyToSnippet = item.replyToSnippet,
+            messageType = item.messageType,
+            localSequence = nextSeq,
+            clientSeq = item.clientSeq,
+            prevMessageId = item.prevMessageId,
+            isForwarded = item.isForwarded
         )
         messageDao.insertMessageIfNotExists(messageEntity)
 
         // Update reservation to PROCESSED
-        messageDedupDao?.updateStatus(packet.packetId, MessageDedupEntity.STATUS_PROCESSED)
+        messageDedupDao?.updateStatus(item.packetId, MessageDedupEntity.STATUS_PROCESSED)
 
         // --- 6. Upsert Chat Conversation preserving pin/archive/mute metadata ---
-        val existingChat = chatDao.getChatById(conversationId)
+        val existingChat = chatDao.getChatById(item.conversationId)
         val unread = (existingChat?.unreadCount ?: 0) + 1
         val updated = chatDao.updateLastMessage(
-            conversationId = conversationId,
-            text = parsedMessage.plainText,
-            timestamp = packet.timestamp,
-            lastMessageId = packet.packetId,
-            lastSenderNxId = senderNxId
+            conversationId = item.conversationId,
+            text = item.displaySummaryText,
+            timestamp = item.timestamp,
+            lastMessageId = item.packetId,
+            lastSenderNxId = item.senderNxId
         )
         if (updated > 0) {
-            chatDao.incrementUnread(conversationId)
+            chatDao.incrementUnread(item.conversationId)
         } else {
             chatDao.upsertChat(
                 ChatEntity(
-                    conversationId = conversationId,
-                    participantNxId = senderNxId,
-                    participantName = existingChat?.participantName ?: senderNxId,
-                    lastMessageText = parsedMessage.plainText,
-                    lastMessageTimestamp = packet.timestamp,
-                    lastMessageId = packet.packetId,
-                    lastMessageSenderNxId = senderNxId,
+                    conversationId = item.conversationId,
+                    participantNxId = item.senderNxId,
+                    participantName = existingChat?.participantName ?: item.senderNxId,
+                    lastMessageText = item.displaySummaryText,
+                    lastMessageTimestamp = item.timestamp,
+                    lastMessageId = item.packetId,
+                    lastMessageSenderNxId = item.senderNxId,
                     unreadCount = unread
                 )
             )
@@ -501,41 +680,40 @@ class NexaUniversalTransportIngest(
 
         // --- 7. Privacy-Preserving Local Notification (respects mute status) ---
         val isMuted = existingChat?.isMuted == true && (existingChat.mutedUntil == 0L || existingChat.mutedUntil > System.currentTimeMillis())
-        if (decryptedBytes != null && !isMuted) {
-            val contact = contactDao?.getContact(senderNxId)
-            val resolvedName = contact?.effectiveDisplayName ?: existingChat?.participantName ?: senderNxId
+        if (item.shouldNotifyAndAck && !isMuted) {
+            val contact = contactDao?.getContact(item.senderNxId)
+            val resolvedName = contact?.effectiveDisplayName ?: existingChat?.participantName ?: item.senderNxId
             val isGroup = existingChat?.chatType == "GROUP" ||
-                conversationId.contains("group", ignoreCase = true) ||
-                senderNxId.contains("GROUP", ignoreCase = true)
+                item.conversationId.contains("group", ignoreCase = true) ||
+                item.senderNxId.contains("GROUP", ignoreCase = true)
 
             if (isGroup) {
                 val groupTitle = existingChat?.title?.ifBlank { null } ?: existingChat?.participantName ?: "Group Chat"
                 val myProfile = userDao.getLocalProfile()
                 notificationDispatcher?.postGroupMessageNotification(
-                    groupId = conversationId,
+                    groupId = item.conversationId,
                     groupName = groupTitle,
                     senderName = resolvedName,
-                    decryptedText = parsedMessage.plainText,
-                    messageId = packet.packetId,
+                    decryptedText = item.plainTextContent,
+                    messageId = item.packetId,
                     myNxId = myProfile?.nxId,
                     myDisplayName = myProfile?.fullName
                 )
             } else {
                 notificationDispatcher?.postDirectMessageNotification(
-                    conversationId = conversationId,
-                    senderNxId = senderNxId,
+                    conversationId = item.conversationId,
+                    senderNxId = item.senderNxId,
                     senderDisplayName = resolvedName,
-                    decryptedText = parsedMessage.plainText,
-                    messageId = packet.packetId
+                    decryptedText = item.plainTextContent,
+                    messageId = item.packetId
                 )
             }
 
             // --- 8. Dispatch Authenticated Delivery ACK (ACK_DEVICE_DELIVERED) ---
-            val deliveryAck = createSignedDeliveryAck(packet.packetId, senderNxId)
+            val medium = runCatching { TransportMedium.valueOf(item.transportMediumName) }.getOrDefault(TransportMedium.INTERNET_WS)
+            val deliveryAck = createSignedDeliveryAck(item.packetId, item.senderNxId)
             ackDispatcher?.invoke(deliveryAck, medium)
         }
-
-        return true
     }
 
     private fun computePayloadSha256(payload: EncryptedMessagePayload): String {

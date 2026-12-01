@@ -70,6 +70,7 @@ type InitiateReverseVerifyRequest struct {
 	AvatarURL       string `json:"avatar_url,omitempty"`
 	Gender          string `json:"gender,omitempty"`
 	Age             int    `json:"age,omitempty"`
+	DateOfBirth     string `json:"date_of_birth,omitempty"`
 	Bio             string `json:"bio,omitempty"`
 	PublicKeyHex    string `json:"public_key_hex"`
 	DhPublicKeyHex  string `json:"dh_public_key_hex,omitempty"`
@@ -109,6 +110,7 @@ type PendingVerification struct {
 	AvatarURL          string `json:"avatar_url"`
 	Gender             string `json:"gender"`
 	Age                int    `json:"age"`
+	DateOfBirth        string `json:"date_of_birth,omitempty"`
 	Bio                string `json:"bio"`
 	PublicKeyHex       string `json:"public_key_hex"`
 	DhPublicKeyHex     string `json:"dh_public_key_hex"`
@@ -483,6 +485,18 @@ func (s *ReverseSmsService) InitiateVerification(req *InitiateReverseVerifyReque
 				usrIDPrefix = fmt.Sprintf("usr_%s", hex.EncodeToString(pubBytes[:8]))
 			}
 
+			resolvedAge := req.Age
+			resolvedYear := 0
+			cleanDOB := strings.TrimSpace(req.DateOfBirth)
+			if cleanDOB != "" {
+				if parsedAge, dobErr := computeExactAgeFromDOB(cleanDOB, time.Now()); dobErr == nil {
+					resolvedAge = parsedAge
+					resolvedYear = time.Now().Year()
+				}
+			} else if resolvedAge > 0 {
+				resolvedYear = time.Now().Year()
+			}
+
 			account := &identity.UserAccount{
 				ID:                    usrIDPrefix,
 				NxID:                  finalNxID,
@@ -497,7 +511,9 @@ func (s *ReverseSmsService) InitiateVerification(req *InitiateReverseVerifyReque
 				AvatarUrl:             req.AvatarURL,
 				Bio:                   req.Bio,
 				Gender:                req.Gender,
-				Age:                   req.Age,
+				Age:                   resolvedAge,
+				DateOfBirth:           cleanDOB,
+				LastAgeUpdatedYear:    resolvedYear,
 				CreatedAt:             now,
 				UpdatedAt:             now,
 			}
@@ -630,6 +646,7 @@ func (s *ReverseSmsService) InitiateVerification(req *InitiateReverseVerifyReque
 		AvatarURL:      req.AvatarURL,
 		Gender:         req.Gender,
 		Age:            req.Age,
+		DateOfBirth:    strings.TrimSpace(req.DateOfBirth),
 		Bio:            req.Bio,
 		PublicKeyHex:   req.PublicKeyHex,
 		DhPublicKeyHex: req.DhPublicKeyHex,
@@ -874,6 +891,18 @@ func (s *ReverseSmsService) ProcessInboundWebhook(senderNumber, body string) (*P
 			usrIDPrefix = fmt.Sprintf("usr_%s", hex.EncodeToString(pubBytes[:8]))
 		}
 
+		resolvedAge := record.Age
+		resolvedYear := 0
+		cleanDOB := strings.TrimSpace(record.DateOfBirth)
+		if cleanDOB != "" {
+			if parsedAge, dobErr := computeExactAgeFromDOB(cleanDOB, time.Now()); dobErr == nil {
+				resolvedAge = parsedAge
+				resolvedYear = time.Now().Year()
+			}
+		} else if resolvedAge > 0 {
+			resolvedYear = time.Now().Year()
+		}
+
 		account := &identity.UserAccount{
 			ID:                    usrIDPrefix,
 			NxID:                  finalNxID,
@@ -888,7 +917,9 @@ func (s *ReverseSmsService) ProcessInboundWebhook(senderNumber, body string) (*P
 			AvatarUrl:             record.AvatarURL,
 			Bio:                   record.Bio,
 			Gender:                record.Gender,
-			Age:                   record.Age,
+			Age:                   resolvedAge,
+			DateOfBirth:           cleanDOB,
+			LastAgeUpdatedYear:    resolvedYear,
 			CreatedAt:             now,
 			UpdatedAt:             now,
 		}

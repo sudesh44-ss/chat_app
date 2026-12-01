@@ -345,31 +345,38 @@ class CallManager(
         }
 
         // Persist call log in SQLCipher
-        callDao?.let { dao ->
-            val duration = session?.durationSeconds ?: 0
-            val direction = if (session?.isIncoming == true) CallDirection.INCOMING else CallDirection.OUTGOING
-            val status = when {
-                duration > 0 -> CallHistoryStatus.COMPLETED
-                session?.isIncoming == true && (reason == "missed" || reason == "expired" || reason == "timeout") -> CallHistoryStatus.MISSED
-                reason == "declined" -> CallHistoryStatus.REJECTED
-                reason == "busy" -> CallHistoryStatus.BUSY
-                else -> CallHistoryStatus.FAILED
-            }
-            scope.launch(Dispatchers.IO) {
-                try {
-                    dao.insertCall(
-                        CallHistoryEntity(
-                            callId = callId ?: "call_${System.currentTimeMillis()}",
-                            peerNxId = peerNxId ?: "unknown",
-                            isVideo = session?.isVideoCall ?: false,
-                            direction = direction,
-                            status = status,
-                            durationSeconds = duration,
-                            timestamp = System.currentTimeMillis()
+        if (session != null && peerNxId != null && callId != null) {
+            val duration = session.durationSeconds
+            callDao?.let { dao ->
+                val direction = if (session.isIncoming) CallDirection.INCOMING else CallDirection.OUTGOING
+                val status = when {
+                    duration > 0 -> CallHistoryStatus.COMPLETED
+                    session.isIncoming && (
+                        reason == "missed" ||
+                            reason == "expired" ||
+                            reason == "timeout" ||
+                            (reason == "hung_up" && session.callState == CallState.INCOMING_RINGING)
+                        ) -> CallHistoryStatus.MISSED
+                    reason == "declined" -> CallHistoryStatus.REJECTED
+                    reason == "busy" -> CallHistoryStatus.BUSY
+                    else -> CallHistoryStatus.FAILED
+                }
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        dao.insertCall(
+                            CallHistoryEntity(
+                                callId = callId,
+                                peerNxId = peerNxId,
+                                isVideo = session.isVideoCall,
+                                direction = direction,
+                                status = status,
+                                durationSeconds = duration,
+                                timestamp = System.currentTimeMillis()
+                            )
                         )
-                    )
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed logging call history: ${e.message}")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed logging call history: ${e.message}")
+                    }
                 }
             }
 

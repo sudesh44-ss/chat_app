@@ -148,6 +148,18 @@ fun NexaMessageBubble(
                 Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
+                    // Forwarded Eyebrow Tag
+                    if (message.isForwarded) {
+                        Text(
+                            text = "↪ Forwarded",
+                            fontSize = 10.sp,
+                            fontStyle = FontStyle.Italic,
+                            fontWeight = FontWeight.Medium,
+                            color = timeColor,
+                            modifier = Modifier.padding(bottom = 3.dp)
+                        )
+                    }
+
                     // Pinned Indicator Badge
                     if (message.isPinned) {
                         Row(

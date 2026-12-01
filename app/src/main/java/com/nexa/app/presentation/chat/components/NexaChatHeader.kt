@@ -188,15 +188,18 @@ fun NexaChatHeader(
                     overflow = TextOverflow.Ellipsis
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(statusColor, CircleShape)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    val showStatusDot = isGroup || isPeerOnline || !isPeerTyping
+                    if (showStatusDot) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(statusColor, CircleShape)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
                     Text(
                         text = statusText,
-                        color = if (isPeerTyping) MaterialTheme.colorScheme.primary else subtitleColor,
+                        color = if (isPeerTyping) NexaOnlineMintGreen else subtitleColor,
                         fontSize = 11.sp,
                         fontWeight = if (isPeerTyping) FontWeight.Medium else FontWeight.Normal,
                         maxLines = 1,

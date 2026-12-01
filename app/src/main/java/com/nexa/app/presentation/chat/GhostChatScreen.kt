@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.nexa.app.NexaApplication
 import com.nexa.app.core.ghost.GhostMessage
 import com.nexa.app.core.ghost.GhostSessionManager
 import com.nexa.app.core.ghost.GhostSessionState
@@ -43,6 +44,8 @@ import com.nexa.app.core.security.ScreenshotDetector
 import com.nexa.app.presentation.chat.components.ChatDateSeparator
 import com.nexa.app.presentation.chat.components.ChatDateSeparatorFormatter
 import com.nexa.app.presentation.chat.components.ChatOverflowAction
+import com.nexa.app.presentation.chat.components.ForwardRecipientPickerSheet
+import com.nexa.app.presentation.chat.components.ForwardTargetItem
 import com.nexa.app.presentation.chat.components.GhostChatHeader
 import com.nexa.app.presentation.chat.components.GhostChatInput
 import com.nexa.app.presentation.chat.components.GhostMessageBubble
@@ -50,7 +53,10 @@ import com.nexa.app.presentation.chat.components.GhostScreenshotNotice
 import com.nexa.app.presentation.chat.components.LeaveGhostChatDialog
 import com.nexa.app.presentation.chat.components.NexaChatOverflowMenu
 import com.nexa.app.presentation.chat.components.rememberCurrentLocalDateState
+import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Dedicated Ephemeral Ghost Chat Screen.
@@ -76,8 +82,28 @@ fun GhostChatScreen(
     var inputText by remember { mutableStateOf("") }
     var replyingTo by remember { mutableStateOf<GhostMessage?>(null) }
     var editingMessage by remember { mutableStateOf<GhostMessage?>(null) }
+    var messageToForward by remember { mutableStateOf<GhostMessage?>(null) }
     var showLeaveConfirmation by remember { mutableStateOf(false) }
     var isOverflowMenuOpen by remember { mutableStateOf(false) }
+
+    val nexaApp = remember(context) { context.applicationContext as? NexaApplication }
+    val allConversations by (
+        nexaApp?.chatRepository?.getConversations() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    ).collectAsState(initial = emptyList())
+    val forwardTargets = remember(allConversations) {
+        allConversations.map { conv ->
+            val isGroup = conv.isGroup || conv.conversationId.contains("group", ignoreCase = true)
+            ForwardTargetItem(
+                conversationId = conv.conversationId,
+                targetNxId = conv.participantNxId.ifBlank { conv.conversationId },
+                displayName = conv.title?.takeIf { it.isNotBlank() } ?: conv.participantName,
+                avatarUrl = conv.avatarUrl,
+                isGroup = isGroup,
+                isPinned = conv.isPinned,
+                lastMessageTimestamp = conv.lastMessageTimestamp
+            )
+        }
+    }
 
     val listState = rememberLazyListState()
     val currentLocalDate by rememberCurrentLocalDateState()
@@ -118,21 +144,45 @@ fun GhostChatScreen(
         }
     }
 
-    // Media Picker launcher
+    // Media Picker launcher: copies into ephemeral cacheDir/ghost_media/<peerNxId> so leaveChat shreds cleanly
     val mediaPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val fileName = uri.lastPathSegment ?: "ghost_media"
-            val type = if (uri.toString().contains("image", ignoreCase = true)) "IMAGE" else "DOCUMENT"
-            ghostManager.sendGhostMessage(
-                peerNxId = peerNxId,
-                text = null,
-                mediaUri = uri.toString(),
-                mediaType = type,
-                fileName = fileName,
-                fileSizeBytes = 1024L * 1024L
-            )
+            scope.launch {
+                val copied = withContext(Dispatchers.IO) {
+                    val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+                    val mediaType = when {
+                        mime.startsWith("image/") -> "IMAGE"
+                        mime.startsWith("video/") -> "VIDEO"
+                        mime.startsWith("audio/") -> "AUDIO"
+                        else -> "DOCUMENT"
+                    }
+                    val rawName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                        ?: "ghost_media"
+                    val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    val ghostDir = File(context.cacheDir, "ghost_media/$peerNxId").apply { mkdirs() }
+                    val destFile = File(ghostDir, "ghost_${System.currentTimeMillis()}_$safeName")
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            destFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                    Triple(
+                        if (destFile.exists()) destFile.absolutePath else uri.toString(),
+                        mediaType,
+                        Pair(rawName, if (destFile.exists()) destFile.length() else 0L)
+                    )
+                }
+                ghostManager.sendGhostMessage(
+                    peerNxId = peerNxId,
+                    text = null,
+                    mediaUri = copied.first,
+                    mediaType = copied.second,
+                    fileName = copied.third.first,
+                    fileSizeBytes = copied.third.second
+                )
+            }
         }
     }
 
@@ -259,8 +309,11 @@ fun GhostChatScreen(
                                     ghostManager.markMediaDownloaded(peerNxId, msg.id)
                                 }
                             },
+                            onForward = { msg ->
+                                messageToForward = msg
+                            },
                             onDelete = { msg ->
-                                ghostManager.leaveGhostChat(context, peerNxId)
+                                ghostManager.deleteGhostMessage(peerNxId, msg.id, context)
                             }
                         )
                     }
@@ -281,6 +334,38 @@ fun GhostChatScreen(
                 showLeaveConfirmation = false
                 ghostManager.leaveGhostChat(context, peerNxId)
                 onExitGhostMode()
+            }
+        )
+    }
+
+    // Object-Level Contextual Forward Sheet
+    val forwardMsg = messageToForward
+    if (forwardMsg != null) {
+        ForwardRecipientPickerSheet(
+            targets = forwardTargets,
+            onDismiss = { messageToForward = null },
+            onConfirmForward = { selectedTargets ->
+                messageToForward = null
+                val payloadText = forwardMsg.text?.takeIf { it.isNotBlank() }
+                    ?: forwardMsg.fileName?.let { "Forwarded file: $it" }
+                    ?: "Forwarded message"
+                scope.launch(Dispatchers.IO) {
+                    val repo = nexaApp?.chatRepository
+                    var sentCount = 0
+                    if (repo != null) {
+                        for (target in selectedTargets) {
+                            val res = repo.sendMessage(target.targetNxId, payloadText)
+                            if (res.isSuccess) sentCount++
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            if (sentCount > 0) "Forwarded to $sentCount chat(s)" else "Unable to forward right now",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
         )
     }

@@ -7,6 +7,7 @@ import com.nexa.app.domain.model.Message
 import com.nexa.app.domain.model.TransportType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.firstOrNull
 
 interface ChatRepository {
     fun getMessages(conversationId: String): Flow<List<Message>>
@@ -34,6 +35,16 @@ interface ChatRepository {
         replyToMessageId: String?,
         isScheduledDispatch: Boolean
     ): Result<Message> = sendMessage(recipientNxId, text, transport, destinationPhone, replyToMessageId)
+
+    suspend fun sendMessage(
+        recipientNxId: String,
+        text: String,
+        transport: TransportType,
+        destinationPhone: String?,
+        replyToMessageId: String?,
+        isScheduledDispatch: Boolean,
+        isForwarded: Boolean
+    ): Result<Message> = sendMessage(recipientNxId, text, transport, destinationPhone, replyToMessageId, isScheduledDispatch)
     suspend fun retryFailedMessage(
         packetId: String,
         transport: TransportType,
@@ -67,6 +78,12 @@ interface ChatRepository {
     suspend fun searchMessagesInConversation(conversationId: String, query: String): List<Message> = emptyList()
     suspend fun getFirstMessageOnDate(conversationId: String, startOfDay: Long, endOfDay: Long): Message? = null
     suspend fun getMessagesOnDate(conversationId: String, startOfDay: Long, endOfDay: Long): List<Message> = emptyList()
+    suspend fun loadMessagesUntilId(conversationId: String, targetPacketId: String): List<Message> {
+        val current = getMessages(conversationId).firstOrNull().orEmpty()
+        if (current.any { it.packetId == targetPacketId }) return current
+        val single = getMessageById(targetPacketId)
+        return if (single != null) listOf(single) + current else current
+    }
 
     // --- Conversation Organization ---
     suspend fun pinConversation(conversationId: String, isPinned: Boolean, pinPosition: Int = 0) {}
@@ -80,6 +97,16 @@ interface ChatRepository {
     fun getDraftFlow(conversationId: String): Flow<com.nexa.app.data.local.entity.ChatDraftEntity?> = kotlinx.coroutines.flow.emptyFlow()
     suspend fun getDraft(conversationId: String): com.nexa.app.data.local.entity.ChatDraftEntity? = null
     suspend fun saveDraft(conversationId: String, draftText: String, replyToMessageId: String? = null, attachmentDraftReference: String? = null) {}
+    suspend fun saveDraftWithReplyPreview(
+        conversationId: String,
+        draftText: String,
+        replyToMessageId: String? = null,
+        replyPreviewTitle: String? = null,
+        replyPreviewSnippet: String? = null,
+        attachmentDraftReference: String? = null
+    ) {
+        saveDraft(conversationId, draftText, replyToMessageId, attachmentDraftReference)
+    }
     suspend fun clearDraft(conversationId: String) {}
 
     // --- Message Reactions ---
@@ -104,7 +131,8 @@ interface ChatRepository {
         caption: String = "",
         replyToMessageId: String? = null,
         durationMs: Long? = null,
-        waveform: List<Float> = emptyList()
+        waveform: List<Float> = emptyList(),
+        isForwarded: Boolean = false
     ): Result<Message> = Result.failure(UnsupportedOperationException())
 
     suspend fun isUserBlocked(targetNxId: String): Boolean = false

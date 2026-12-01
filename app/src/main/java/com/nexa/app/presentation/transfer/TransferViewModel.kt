@@ -6,6 +6,8 @@ import com.nexa.app.core.security.FileSecurityManager
 import com.nexa.app.core.security.SecurityScanResult
 import com.nexa.app.core.webrtc.FileChunk
 import com.nexa.app.data.local.entity.TransferEntity
+import com.nexa.app.domain.model.MediaTransferUiState
+import com.nexa.app.domain.model.toMediaTransferUiState
 import com.nexa.app.domain.repository.P2PTransferRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -164,6 +166,15 @@ class TransferViewModel(
                 }
             }
 
+            is TransferUiEvent.RetryTransfer -> {
+                viewModelScope.launch {
+                    val result = p2pTransferRepository.retryTransfer(event.transferId)
+                    result.onFailure { error ->
+                        _uiState.update { it.copy(errorMessage = error.localizedMessage ?: "Failed to retry transfer") }
+                    }
+                }
+            }
+
             is TransferUiEvent.CancelTransfer -> {
                 viewModelScope.launch {
                     p2pTransferRepository.cancelTransfer(event.transferId)
@@ -226,10 +237,18 @@ class TransferViewModel(
             }
         }
 
+        val progressMap = transfers.associate { transfer ->
+            transfer.transferId to transfer.toMediaTransferUiState(
+                speedMBps = speeds[transfer.transferId],
+                etaSeconds = etas[transfer.transferId]
+            )
+        }
+
         _uiState.update {
             it.copy(
                 transferSpeeds = speeds,
-                transferEtas = etas
+                transferEtas = etas,
+                transferProgressStates = progressMap
             )
         }
     }

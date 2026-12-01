@@ -5,9 +5,14 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +64,9 @@ import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.core.theme.NexaWarningOrange
 import com.nexa.app.data.local.entity.TransferEntity
+import com.nexa.app.domain.model.MediaTransferUiState
+import com.nexa.app.domain.model.TransferStage
+import com.nexa.app.domain.model.toMediaTransferUiState
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import java.io.File
 import java.text.DecimalFormat
@@ -80,6 +88,7 @@ import java.util.Locale
 fun MediaTransferBubble(
     transfer: TransferEntity,
     speedMBps: Double? = null,
+    mediaTransferState: MediaTransferUiState? = null,
     onAccept: () -> Unit,
     onDecline: () -> Unit,
     onOpenOrSave: () -> Unit,
@@ -87,7 +96,9 @@ fun MediaTransferBubble(
     onResume: () -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit,
+    onRetry: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    isHighlighted: Boolean = false,
     reactions: List<String> = emptyList(),
     onReactionClick: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -97,17 +108,23 @@ fun MediaTransferBubble(
     val isIncoming = transfer.isIncoming
     val alignment = if (isIncoming) Alignment.Start else Alignment.End
 
+    val resolvedState = remember(transfer, mediaTransferState, speedMBps) {
+        mediaTransferState ?: transfer.toMediaTransferUiState(speedMBps = speedMBps)
+    }
+
     val status = transfer.status.uppercase()
     val secState = transfer.securityState.uppercase()
 
+    val isQueuedInFifo = resolvedState.stage == TransferStage.QUEUED_IN_FIFO
     val isPreparing = status == "PREPARING" || secState == "PREPARING"
-    val isScanning = status == "VERIFYING" || secState == "SCANNING" || isPreparing
-    val isRejected = status.contains("REJECTED") || status == "FAILED" || secState == "SCAN_REJECTED"
-    val isSafe = secState == "SAFE" || status == "SCAN_PASSED" || status == "COMPLETED" || secState == "RELEASED"
-    val isOffered = status == "OFFERED" || secState == "OFFERED" || secState == "WAITING_FOR_USER_ACCEPTANCE" && !transfer.isExplicitlyAccepted && status != "SCAN_PASSED"
-    val isTransferring = status == "TRANSFERRING" || status == "ACTIVE" || status == "CONNECTING"
     val isAwaitingRelease = status == "SCAN_PASSED" && secState == "WAITING_FOR_USER_ACCEPTANCE"
-    val isReleased = secState == "RELEASED" || status == "COMPLETED"
+    val isScanning = !isAwaitingRelease && (resolvedState.stage == TransferStage.SANDBOX_SCANNING || status == "VERIFYING" || secState == "SCANNING" || isPreparing)
+    val isRejected = resolvedState.stage == TransferStage.BLOCKED_THREAT || status.contains("REJECTED") || secState == "SCAN_REJECTED"
+    val isFailed = resolvedState.stage == TransferStage.FAILED || status == "FAILED" || status == "SCAN_ERROR"
+    val isSafe = secState == "SAFE" || status == "SCAN_PASSED" || status == "COMPLETED" || secState == "RELEASED"
+    val isOffered = isIncoming && (status == "OFFERED" || secState == "OFFERED" || (secState == "WAITING_FOR_USER_ACCEPTANCE" && !transfer.isExplicitlyAccepted && status != "SCAN_PASSED"))
+    val isTransferring = !isOffered && resolvedState.stage == TransferStage.TRANSFERRING && !isRejected && !isFailed
+    val isReleased = resolvedState.stage == TransferStage.VERIFIED_COMPLETE || secState == "RELEASED" || status == "COMPLETED"
 
     val isImageOrVideo = remember(transfer.fileName) {
         val ext = transfer.fileName.substringAfterLast('.', "").lowercase()
@@ -116,8 +133,8 @@ fun MediaTransferBubble(
 
     // Heavy blur lock: 24.dp during preparation/scanning/rejection, smoothly animated to 0.dp on SAFE
     val targetBlur = when {
-        isRejected -> 28.dp
-        isPreparing -> 24.dp
+        isRejected || isFailed -> 28.dp
+        isQueuedInFifo || isPreparing -> 24.dp
         isScanning || isOffered -> 24.dp
         isTransferring -> 12.dp
         isSafe || isAwaitingRelease || isReleased -> 0.dp
@@ -150,10 +167,19 @@ fun MediaTransferBubble(
         RoundedCornerShape(topStart = 18.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
     }
 
-    val progress = if (transfer.totalChunks > 0) {
-        (transfer.chunksCompleted.toFloat() / transfer.totalChunks.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-    val percent = (progress * 100).toInt()
+    val percent = resolvedState.progressPercent.coerceIn(0, 100)
+    val progress = percent / 100f
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress,
+        animationSpec = tween(durationMillis = 220),
+        label = "media_progress_anim"
+    )
+    val scanPct = (if (resolvedState.scanProgressPercent > 0) resolvedState.scanProgressPercent else percent).coerceIn(0, 100)
+    val animatedScanProgress by animateFloatAsState(
+        targetValue = scanPct / 100f,
+        animationSpec = tween(durationMillis = 220),
+        label = "sandbox_scan_progress_anim"
+    )
 
     Column(
         modifier = modifier
@@ -177,9 +203,21 @@ fun MediaTransferBubble(
                 ),
             shape = bubbleShape,
             surfaceColor = if (isDark) Color(0xDD1E1E1E) else Color(0xF2FFFFFF),
+            isSelected = isHighlighted,
             elevation = 3.dp
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
+                if (transfer.isForwarded) {
+                    Text(
+                        text = "↪ Forwarded",
+                        fontSize = 10.sp,
+                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B),
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
+
                 // 1. Thumbnail / Visual Preview Box with Blur Filter
                 Box(
                     modifier = Modifier
@@ -243,10 +281,35 @@ fun MediaTransferBubble(
 
                     // Overlay State Badge in center of visual box
                     when {
+                        isQueuedInFifo -> {
+                            Box(
+                                modifier = Modifier
+                                    .background(Color(0xB30F172A), RoundedCornerShape(20.dp))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_nexa_clock_fading),
+                                        contentDescription = "Queued",
+                                        tint = Color(0xFF94A3B8),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Waiting in queue...",
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+
                         isScanning -> {
                             Box(
                                 modifier = Modifier
-                                    .background(Color(0x99000000), RoundedCornerShape(20.dp))
+                                    .background(Color(0xB30F172A), RoundedCornerShape(20.dp))
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -254,14 +317,14 @@ fun MediaTransferBubble(
                                     Icon(
                                         painter = painterResource(R.drawable.ic_nexa_scan_search),
                                         contentDescription = "Scanning",
-                                        tint = NexaWarningOrange,
+                                        tint = Color(0xFF38BDF8),
                                         modifier = Modifier
                                             .size(18.dp)
                                             .rotate(scannerRotation)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (isPreparing) "Securing in sandbox..." else "Scanning for threats...",
+                                        text = "Sandbox Scan · $scanPct%",
                                         color = Color.White,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold
@@ -295,6 +358,22 @@ fun MediaTransferBubble(
                             }
                         }
 
+                        isFailed -> {
+                            Box(
+                                modifier = Modifier
+                                    .background(Color(0xB3B91C1C), RoundedCornerShape(20.dp))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Transfer Failed",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
                         isAwaitingRelease -> {
                             Box(
                                 modifier = Modifier
@@ -311,7 +390,7 @@ fun MediaTransferBubble(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Scan Passed • Safe",
+                                        text = "Scan Passed • 100%",
                                         color = Color.White,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
@@ -323,14 +402,15 @@ fun MediaTransferBubble(
                         isTransferring -> {
                             Box(
                                 modifier = Modifier
-                                    .background(Color(0x99000000), CircleShape)
-                                    .size(44.dp),
+                                    .background(Color(0xAA0F172A), CircleShape)
+                                    .size(46.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 CircularProgressIndicator(
-                                    progress = { progress },
-                                    modifier = Modifier.size(34.dp),
-                                    color = MaterialTheme.colorScheme.primary,
+                                    progress = { animatedProgress },
+                                    modifier = Modifier.size(36.dp),
+                                    color = Color(0xFF34D399),
+                                    trackColor = Color(0x3334D399),
                                     strokeWidth = 3.dp
                                 )
                                 Text(
@@ -398,35 +478,167 @@ fun MediaTransferBubble(
                     )
                 }
 
-                // 3. Status Bar & Speed Info (during transfer)
-                if (isTransferring) {
+                // 3. Dark-Slate Liquid-Glass Dual-Phase Progress Section
+                if (isQueuedInFifo || isScanning || isTransferring) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { progress },
+                    val glassAccentColor = when {
+                        isQueuedInFifo -> Color(0xFF94A3B8)
+                        isScanning -> Color(0xFF38BDF8)
+                        else -> Color(0xFF34D399)
+                    }
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
-                        strokeCap = StrokeCap.Round
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xD90F172A))
+                            .border(
+                                width = 0.8.dp,
+                                color = glassAccentColor.copy(alpha = 0.35f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
-                        Text(
-                            text = if (speedMBps != null && speedMBps > 0.0) "${DecimalFormat("#0.0").format(speedMBps)} MB/s" else "Streaming P2P...",
-                            fontSize = 10.sp,
-                            color = if (isDark) Color(0xFF888888) else Color(0xFF777777)
-                        )
-                        Text(
-                            text = "$percent%",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        when {
+                            isQueuedInFifo -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_nexa_clock_fading),
+                                        contentDescription = "Queued",
+                                        tint = glassAccentColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Waiting in queue...",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color(0xFFE2E8F0)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { 0f },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                    color = glassAccentColor,
+                                    trackColor = glassAccentColor.copy(alpha = 0.22f),
+                                    strokeCap = StrokeCap.Round
+                                )
+                            }
+
+                            isScanning -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_nexa_shield),
+                                            contentDescription = "Sandbox Scanning",
+                                            tint = glassAccentColor,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Scanning in Sandbox · $scanPct%",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White
+                                        )
+                                    }
+                                    Text(
+                                        text = "$scanPct%",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = glassAccentColor
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { animatedScanProgress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                    color = glassAccentColor,
+                                    trackColor = glassAccentColor.copy(alpha = 0.22f),
+                                    strokeCap = StrokeCap.Round
+                                )
+                            }
+
+                            isTransferring -> {
+                                val actionPrefix = if (isIncoming) "Receiving" else "Sending"
+                                val transferredFormatted = remember(resolvedState.transferredBytes) {
+                                    formatBytes(resolvedState.transferredBytes)
+                                }
+                                val totalFormatted = remember(resolvedState.totalBytes) {
+                                    formatBytes(resolvedState.totalBytes)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = if (isIncoming) Icons.Rounded.ArrowDownward else Icons.Rounded.ArrowUpward,
+                                            contentDescription = actionPrefix,
+                                            tint = glassAccentColor,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "$actionPrefix · $percent%",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White
+                                        )
+                                    }
+                                    if (speedMBps != null && speedMBps > 0.0) {
+                                        Text(
+                                            text = "${DecimalFormat("#0.0").format(speedMBps)} MB/s",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFFCBD5E1)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { animatedProgress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                    color = glassAccentColor,
+                                    trackColor = glassAccentColor.copy(alpha = 0.22f),
+                                    strokeCap = StrokeCap.Round
+                                )
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "$transferredFormatted / $totalFormatted",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                    Text(
+                                        text = if (status == "PENDING") "Awaiting peer" else "E2EE Active",
+                                        fontSize = 10.sp,
+                                        color = glassAccentColor.copy(alpha = 0.9f),
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -536,19 +748,37 @@ fun MediaTransferBubble(
                         }
                     }
 
-                    // Rejected threat notice
-                    isRejected -> {
+                    // Rejected threat or Failed notice with optional Retry
+                    isRejected || isFailed -> {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = transfer.threatDetails ?: "File was blocked and purged from quarantine.",
+                            text = transfer.threatDetails ?: if (isFailed) "Transfer interrupted or failed security check." else "File was blocked and purged from quarantine.",
                             fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.error,
                             lineHeight = 13.sp
                         )
+                        if (isFailed && onRetry != null) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = onRetry,
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Retry",
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
 
-                // Timestamp & Outgoing Delivery Indicator
+                // Timestamp & Outgoing 4-State Delivery Indicator (Clock -> Single -> Double -> Blue)
                 val formattedTime = remember(transfer.timestamp) {
                     SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(transfer.timestamp))
                 }
@@ -566,13 +796,20 @@ fun MediaTransferBubble(
                     )
                     if (!isIncoming) {
                         Spacer(modifier = Modifier.width(4.dp))
+                        val tickIconRes = when {
+                            isReleased || status == "COMPLETED" || status == "READ" || status == "DELIVERED" -> R.drawable.ic_nexa_mark_read
+                            status == "TRANSFERRING" || status == "CONNECTING" || status == "SENT" || status == "PENDING" -> R.drawable.ic_nexa_check
+                            else -> R.drawable.ic_nexa_clock_fading
+                        }
+                        val tickTint = when {
+                            isReleased || status == "COMPLETED" || status == "READ" -> Color(0xFF38BDF8)
+                            isFailed || isRejected -> MaterialTheme.colorScheme.error
+                            else -> if (isDark) Color(0x99FFFFFF) else Color(0x99000000)
+                        }
                         Icon(
-                            painter = painterResource(
-                                if (isSafe || isReleased || status == "COMPLETED") R.drawable.ic_nexa_mark_read
-                                else R.drawable.ic_nexa_check
-                            ),
+                            painter = painterResource(tickIconRes),
                             contentDescription = null,
-                            tint = if (isSafe || isReleased || status == "COMPLETED") NexaVerifiedGreen else (if (isDark) Color(0x99FFFFFF) else Color(0x99000000)),
+                            tint = tickTint,
                             modifier = Modifier.size(13.dp)
                         )
                     }

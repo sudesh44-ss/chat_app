@@ -402,6 +402,12 @@ fun PersonalPrivacyScreen(
             onSaveSelected = { newSelected ->
                 selectedOnlineContacts = newSelected
                 chatPrivacyPrefs.selectedOnlineStatusContacts = newSelected
+                val effectiveStatus = if (showOnlineStatus && presenceMode != OnlinePrivacyMode.NOBODY) {
+                    PresenceStatus.PRESENCE_ONLINE
+                } else {
+                    PresenceStatus.PRESENCE_HIDDEN
+                }
+                chatRepository?.sendPresenceStatus(effectiveStatus)
             },
             onDismissRequest = { showSelectedPeopleDialog = false }
         )
@@ -433,6 +439,12 @@ fun PersonalPrivacyScreen(
             onOptionSelected = { selected ->
                 offlinePresenceMode = selected
                 chatPrivacyPrefs.offlinePresenceMode = selected
+                val effectiveStatus = if (showOnlineStatus && presenceMode != OnlinePrivacyMode.NOBODY) {
+                    PresenceStatus.PRESENCE_ONLINE
+                } else {
+                    PresenceStatus.PRESENCE_HIDDEN
+                }
+                chatRepository?.sendPresenceStatus(effectiveStatus)
             },
             onDismissRequest = { showOfflineDialog = false }
         )

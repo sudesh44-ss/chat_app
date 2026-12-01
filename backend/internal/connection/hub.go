@@ -33,6 +33,12 @@ type typingRateLimiter struct {
 	windowStart time.Time
 }
 
+type ghostPendingEntry struct {
+	packetID  string
+	rawBytes  []byte
+	expiresAt time.Time
+}
+
 type Hub struct {
 	// Concurrent in-memory routing table mapping NX-ID -> DeviceID -> Active WebSocket session
 	sessionsMu sync.RWMutex
@@ -83,6 +89,10 @@ type Hub struct {
 	// Authoritative zero-knowledge idempotency tracking (RAM-cached, 7-day TTL)
 	idempotency              sync.Map
 	duplicateSuppressedCount uint64
+
+	// Ephemeral RAM-only buffer for offline Ghost packets (short TTL, purged immediately on ACK)
+	ghostPendingMu sync.Mutex
+	ghostPending   map[string][]ghostPendingEntry
 }
 
 // ConnectionValidator validates relationship and block status before routing packets.
@@ -93,11 +103,12 @@ type ConnectionValidator interface {
 
 func NewHub(buffer queue.Buffer) *Hub {
 	h := &Hub{
-		sessions:    make(map[string]map[string]*ClientSession),
-		blindTokens: make(map[string]*ClientSession),
-		buffer:      buffer,
-		instanceID:  generateID("inst"),
-		typingRate:  make(map[*ClientSession]*typingRateLimiter),
+		sessions:     make(map[string]map[string]*ClientSession),
+		blindTokens:  make(map[string]*ClientSession),
+		buffer:       buffer,
+		instanceID:   generateID("inst"),
+		typingRate:   make(map[*ClientSession]*typingRateLimiter),
+		ghostPending: make(map[string][]ghostPendingEntry),
 	}
 	if buffer != nil {
 		h.redisClient = buffer.GetClient()
@@ -125,6 +136,51 @@ func (h *Hub) SetPresenceManager(pm *PresenceManager) {
 
 func (h *Hub) SetGroupProvider(gp GroupMembershipProvider) {
 	h.groupProvider = gp
+}
+
+func (h *Hub) purgeGhostPending(recipientId string, targetPacketId string) {
+	h.ghostPendingMu.Lock()
+	defer h.ghostPendingMu.Unlock()
+	entries, ok := h.ghostPending[recipientId]
+	if !ok {
+		return
+	}
+	now := time.Now()
+	remaining := make([]ghostPendingEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.packetID != targetPacketId && now.Before(entry.expiresAt) {
+			remaining = append(remaining, entry)
+		}
+	}
+	if len(remaining) == 0 {
+		delete(h.ghostPending, recipientId)
+	} else {
+		h.ghostPending[recipientId] = remaining
+	}
+}
+
+func (h *Hub) flushGhostPending(recipientId string, session *ClientSession) {
+	h.ghostPendingMu.Lock()
+	entries := h.ghostPending[recipientId]
+	if len(entries) == 0 {
+		delete(h.ghostPending, recipientId)
+		h.ghostPendingMu.Unlock()
+		return
+	}
+	now := time.Now()
+	valid := make([]ghostPendingEntry, 0, len(entries))
+	for _, entry := range entries {
+		if now.Before(entry.expiresAt) {
+			valid = append(valid, entry)
+		}
+	}
+	delete(h.ghostPending, recipientId)
+	h.ghostPendingMu.Unlock()
+
+	for _, entry := range valid {
+		session.SafeSend(entry.rawBytes)
+		log.Printf("[Hub] Delivered in-RAM pending ephemeral Ghost packet %s to freshly connected %s", entry.packetID, recipientId)
+	}
 }
 
 func (h *Hub) Register(session *ClientSession) {
@@ -214,8 +270,14 @@ func (h *Hub) Unregister(session *ClientSession) {
 
 	if allOffline && h.presenceManager != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_ = h.presenceManager.SetPresence(ctx, session.NxId, wire.PresenceStatus_PRESENCE_OFFLINE, OfflinePresenceTTL)
+		offlineMode, _ := h.presenceManager.GetOfflineMode(ctx, session.NxId)
+		_ = h.presenceManager.SetPresenceWithOfflineMode(ctx, session.NxId, wire.PresenceStatus_PRESENCE_OFFLINE, offlineMode, OfflinePresenceTTL)
 		cancel()
+
+		// Notify active connected mutual contacts immediately so their UI clears the green dot
+		if h.connValidator != nil {
+			go h.broadcastOfflinePresence(session.NxId, offlineMode)
+		}
 	}
 
 	h.typingRateMu.Lock()
@@ -229,6 +291,54 @@ func (h *Hub) Unregister(session *ClientSession) {
 		}
 	}
 	h.blindTokensMu.Unlock()
+}
+
+func (h *Hub) broadcastOfflinePresence(nxId string, offlineMode int32) {
+	if h.connValidator == nil {
+		return
+	}
+	h.sessionsMu.RLock()
+	candidates := make(map[string][]*ClientSession, len(h.sessions))
+	for peerNxId, devices := range h.sessions {
+		if peerNxId == "" || peerNxId == nxId {
+			continue
+		}
+		list := make([]*ClientSession, 0, len(devices))
+		for _, s := range devices {
+			list = append(list, s)
+		}
+		candidates[peerNxId] = list
+	}
+	h.sessionsMu.RUnlock()
+
+	now := time.Now().UnixMilli()
+	for peerNxId, devices := range candidates {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		blocked, err := h.connValidator.IsBlocked(ctx, nxId, peerNxId)
+		connected, connErr := h.connValidator.IsConnected(ctx, nxId, peerNxId)
+		cancel()
+		if (err == nil && blocked) || connErr != nil || !connected {
+			continue
+		}
+		pkt := &wire.NexaWirePacket{
+			PacketId:      fmt.Sprintf("presence_off_%s_%d", nxId, now),
+			Type:          wire.PacketType_PACKET_PRESENCE,
+			SenderNxId:    nxId,
+			RecipientNxId: peerNxId,
+			Timestamp:     now,
+			Presence: &wire.PresencePayload{
+				NxId:        nxId,
+				Status:      wire.PresenceStatus_PRESENCE_OFFLINE,
+				Timestamp:   now,
+				OfflineMode: offlineMode,
+			},
+		}
+		if encoded, err := pkt.Encode(); err == nil {
+			for _, s := range devices {
+				s.SafeSend(encoded)
+			}
+		}
+	}
 }
 
 // RoutePacket executes the blind-postman delivery lifecycle with zero server-side disk storage.
@@ -272,9 +382,15 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 				cancel()
 			}
 			if packet.RecipientNxId != "" && packet.RecipientNxId != "SERVER" {
-				if status == wire.PresenceStatus_PRESENCE_HIDDEN {
-					log.Printf("[Hub] Presence reciprocity: dropped presence forward from hidden sender %s", sender.NxId)
-					return
+				if h.connValidator != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					blocked, err := h.connValidator.IsBlocked(ctx, sender.NxId, packet.RecipientNxId)
+					connected, connErr := h.connValidator.IsConnected(ctx, sender.NxId, packet.RecipientNxId)
+					cancel()
+					if (err == nil && blocked) || connErr != nil || !connected {
+						log.Printf("[Hub] Presence policy: dropped presence forward from %s to %s (blocked=%v, connected=%v)", sender.NxId, packet.RecipientNxId, blocked, connected)
+						return
+					}
 				}
 				h.sessionsMu.RLock()
 				recipientDevices, isOnline := h.sessions[packet.RecipientNxId]
@@ -525,11 +641,16 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 	}
 
 	// Ephemeral Ghost Chat Routing: PACKET_GHOST_MSG, PACKET_GHOST_TYPING, PACKET_GHOST_RECEIPT, PACKET_GHOST_SCREENSHOT
-	// STRICT ISOLATION: NEVER saved to permanent disk or persistent Room tables.
+	// STRICT ISOLATION: NEVER saved to permanent disk or persistent SQL/Room tables.
 	if packet.Type == wire.PacketType_PACKET_GHOST_MSG ||
 		packet.Type == wire.PacketType_PACKET_GHOST_TYPING ||
 		packet.Type == wire.PacketType_PACKET_GHOST_RECEIPT ||
 		packet.Type == wire.PacketType_PACKET_GHOST_SCREENSHOT {
+
+		// Purge acknowledged Ghost packet from RAM buffer immediately upon receipt ACK
+		if packet.Type == wire.PacketType_PACKET_GHOST_RECEIPT && packet.Ack != nil && packet.Ack.OriginalPacketId != "" {
+			h.purgeGhostPending(sender.NxId, packet.Ack.OriginalPacketId)
+		}
 
 		h.sessionsMu.RLock()
 		recipientDevices, isOnline := h.sessions[packet.RecipientNxId]
@@ -557,14 +678,52 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 
 		// Offline handling for Ghost packets:
 		// Ghost typing dropped immediately.
-		// Messages, receipts, and screenshots buffered ephemerally in RAM only with short 5m TTL.
-		if packet.Type != wire.PacketType_PACKET_GHOST_TYPING && h.redisClient != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			h.redisClient.RPush(ctx, "ghost_pending:"+packet.RecipientNxId, rawBytes)
-			h.redisClient.Expire(ctx, "ghost_pending:"+packet.RecipientNxId, 5*time.Minute)
-			cancel()
+		// Messages, receipts, and screenshots buffered ephemerally in RAM only with short 5m TTL (purged on ACK).
+		if packet.Type != wire.PacketType_PACKET_GHOST_TYPING {
+			h.ghostPendingMu.Lock()
+			existing := h.ghostPending[packet.RecipientNxId]
+			now := time.Now()
+			pruned := make([]ghostPendingEntry, 0, len(existing)+1)
+			for _, entry := range existing {
+				if now.Before(entry.expiresAt) {
+					pruned = append(pruned, entry)
+				}
+			}
+			if len(pruned) < 128 {
+				pruned = append(pruned, ghostPendingEntry{
+					packetID:  packet.PacketId,
+					rawBytes:  append([]byte(nil), rawBytes...),
+					expiresAt: now.Add(5 * time.Minute),
+				})
+			}
+			h.ghostPending[packet.RecipientNxId] = pruned
+			h.ghostPendingMu.Unlock()
+
+			if h.redisClient != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				h.redisClient.RPush(ctx, "ghost_pending:"+packet.RecipientNxId, rawBytes)
+				h.redisClient.Expire(ctx, "ghost_pending:"+packet.RecipientNxId, 5*time.Minute)
+				cancel()
+			}
 			log.Printf("[Hub] Ephemeral RAM-buffered ghost packet %s for offline peer %s (TTL 5m)",
 				packet.PacketId, packet.RecipientNxId)
+		}
+		return
+	}
+
+	// Normal Chat ephemeral screenshot notification relay (never written to server disk)
+	if packet.Type == wire.PacketType_PACKET_NORMAL_SCREENSHOT {
+		h.sessionsMu.RLock()
+		recipientDevices, isOnline := h.sessions[packet.RecipientNxId]
+		var targets []*ClientSession
+		if isOnline {
+			for _, s := range recipientDevices {
+				targets = append(targets, s)
+			}
+		}
+		h.sessionsMu.RUnlock()
+		for _, s := range targets {
+			s.SafeSend(rawBytes)
 		}
 		return
 	}
@@ -1001,6 +1160,9 @@ func (h *Hub) flushPendingQueue(recipientId string, session *ClientSession) {
 		}
 		cCancel()
 	}
+
+	// Flush in-memory RAM Ghost pending entries
+	h.flushGhostPending(recipientId, session)
 
 	if h.buffer == nil {
 		return

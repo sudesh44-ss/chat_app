@@ -22,6 +22,8 @@ type UserAccount struct {
 	Bio                   string `json:"bio,omitempty"`
 	Gender                string `json:"gender,omitempty"`
 	Age                   int    `json:"age,omitempty"`
+	DateOfBirth           string `json:"date_of_birth,omitempty"`
+	LastAgeUpdatedYear    int    `json:"last_age_updated_year,omitempty"`
 	CreatedAt             int64  `json:"created_at"`
 	UpdatedAt             int64  `json:"updated_at"`
 }

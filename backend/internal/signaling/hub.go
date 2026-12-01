@@ -95,6 +95,13 @@ func (h *SignalingHub) RouteMessage(from *SignalingSession, rawData []byte) {
 		}
 	}
 
+	if env.Action == "ghost_ack" && from.NxId != "" {
+		h.mu.Lock()
+		delete(h.bufferedOffers, from.NxId)
+		h.mu.Unlock()
+		return
+	}
+
 	if env.Action == "presence" {
 		from.OfflineMode = env.OfflineMode
 		log.Printf("[SignalingHub] Peer %s updated presence metadata: status=%s, offlineMode=%d", from.NxId, env.Status, env.OfflineMode)

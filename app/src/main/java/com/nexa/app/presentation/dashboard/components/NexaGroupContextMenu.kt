@@ -45,6 +45,7 @@ fun NexaGroupContextMenu(
     onTogglePin: () -> Unit,
     onSelectAll: () -> Unit,
     onToggleMute: () -> Unit,
+    onViewGroupStatus: (() -> Unit)? = null,
     onToggleRead: () -> Unit,
     onClearChat: () -> Unit,
     onArchive: () -> Unit,
@@ -110,7 +111,16 @@ fun NexaGroupContextMenu(
                         onClick = { onDismiss(); onToggleMute() }
                     )
 
-                    // 5. Mark as Read / Unread
+                    // 5. View Group Status
+                    if (onViewGroupStatus != null) {
+                        ContextMenuItemRow(
+                            label = "View Group Status",
+                            iconRes = R.drawable.ic_nexa_clock_fading,
+                            onClick = { onDismiss(); onViewGroupStatus() }
+                        )
+                    }
+
+                    // 6. Mark as Read / Unread
                     ContextMenuItemRow(
                         label = if (isUnread) "Mark as Read" else "Mark as Unread",
                         iconRes = R.drawable.ic_nexa_mark_read,

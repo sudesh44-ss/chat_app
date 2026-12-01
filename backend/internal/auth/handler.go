@@ -76,7 +76,34 @@ type ProfileUpdateRequest struct {
 	Bio                   string `json:"bio,omitempty"`
 	Gender                string `json:"gender,omitempty"`
 	Age                   *int   `json:"age,omitempty"`
+	DateOfBirth           string `json:"date_of_birth,omitempty"`
 	IsDiscoverableByPhone *bool  `json:"is_discoverable_by_phone,omitempty"`
+}
+
+type AgeSyncRequest struct {
+	Age                *int   `json:"age,omitempty"`
+	DateOfBirth        string `json:"date_of_birth,omitempty"`
+	LastAgeUpdatedYear *int   `json:"last_age_updated_year,omitempty"`
+}
+
+func computeExactAgeFromDOB(dobISO string, asOf time.Time) (int, error) {
+	parsed, err := time.Parse("2006-01-02", strings.TrimSpace(dobISO))
+	if err != nil {
+		return 0, fmt.Errorf("invalid date_of_birth format (expected YYYY-MM-DD)")
+	}
+	today := time.Date(asOf.Year(), asOf.Month(), asOf.Day(), 0, 0, 0, 0, time.UTC)
+	dob := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, time.UTC)
+	if dob.After(today) {
+		return 0, fmt.Errorf("date_of_birth cannot be in the future")
+	}
+	years := today.Year() - dob.Year()
+	if today.Month() < dob.Month() || (today.Month() == dob.Month() && today.Day() < dob.Day()) {
+		years--
+	}
+	if years < 13 {
+		return 0, fmt.Errorf("user must be at least 13 years old")
+	}
+	return years, nil
 }
 
 // SessionRevoker defines the contract for actively closing WebSocket sessions upon logout or device revocation.
@@ -177,6 +204,7 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/session/rotate", h.handleSessionRotate)
 	mux.HandleFunc("/api/v1/auth/session/refresh", h.handleSessionRotate)
 	mux.HandleFunc("/api/v1/profile", h.handleProfile)
+	mux.HandleFunc("/api/v1/users/profile/age", h.handleProfileAgeUpdate)
 	mux.HandleFunc("/api/v1/contacts/lookup", h.handleContactLookup)
 	mux.HandleFunc("/api/v1/auth/devices", h.handleDevices)
 	mux.HandleFunc("/api/v1/devices/", h.handleDeviceAction)
@@ -836,8 +864,20 @@ func (h *AuthHandler) handleProfile(w http.ResponseWriter, r *http.Request) {
 		if req.Gender != "" {
 			account.Gender = req.Gender
 		}
-		if req.Age != nil {
+		if req.DateOfBirth != "" {
+			computedAge, dobErr := computeExactAgeFromDOB(req.DateOfBirth, time.Now())
+			if dobErr != nil {
+				http.Error(w, dobErr.Error(), http.StatusBadRequest)
+				return
+			}
+			account.DateOfBirth = strings.TrimSpace(req.DateOfBirth)
+			account.Age = computedAge
+			account.LastAgeUpdatedYear = time.Now().Year()
+		} else if req.Age != nil {
 			account.Age = *req.Age
+			if *req.Age > 0 {
+				account.LastAgeUpdatedYear = time.Now().Year()
+			}
 		}
 		if req.IsDiscoverableByPhone != nil {
 			account.IsDiscoverableByPhone = *req.IsDiscoverableByPhone
@@ -854,6 +894,78 @@ func (h *AuthHandler) handleProfile(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (h *AuthHandler) handleProfileAgeUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch && r.Method != http.MethodPut {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	authHeader := r.Header.Get("Authorization")
+	sessionToken := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	session, ok := h.store.GetSession(sessionToken)
+	if !ok || session == nil || session.IsRevoked {
+		http.Error(w, "Unauthorized session", http.StatusUnauthorized)
+		return
+	}
+
+	account, ok := h.store.GetAccountByNxID(session.NxID)
+	if !ok || account == nil {
+		http.Error(w, "Account not found", http.StatusNotFound)
+		return
+	}
+
+	var req AgeSyncRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Malformed request body", http.StatusBadRequest)
+		return
+	}
+
+	now := time.Now()
+	cleanDOB := strings.TrimSpace(req.DateOfBirth)
+	if cleanDOB != "" {
+		computedAge, dobErr := computeExactAgeFromDOB(cleanDOB, now)
+		if dobErr != nil {
+			http.Error(w, dobErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if account.DateOfBirth == "" {
+			account.DateOfBirth = cleanDOB
+		}
+		if req.Age != nil && *req.Age > computedAge {
+			account.Age = *req.Age
+		} else {
+			account.Age = computedAge
+		}
+	} else if req.Age != nil {
+		if *req.Age < 13 {
+			http.Error(w, "age must be at least 13", http.StatusBadRequest)
+			return
+		}
+		if *req.Age >= account.Age {
+			account.Age = *req.Age
+		}
+	}
+
+	if req.LastAgeUpdatedYear != nil && *req.LastAgeUpdatedYear > 0 {
+		account.LastAgeUpdatedYear = *req.LastAgeUpdatedYear
+	} else {
+		account.LastAgeUpdatedYear = now.Year()
+	}
+
+	if err := h.store.UpdateAccount(account); err != nil {
+		http.Error(w, "Failed to sync age: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":                "SUCCESS",
+		"nx_id":                 account.NxID,
+		"age":                   account.Age,
+		"last_age_updated_year": account.LastAgeUpdatedYear,
+	})
 }
 
 // handleContactLookup handles authenticated phone-number contact discovery.
@@ -1794,6 +1906,7 @@ type FirebaseVerifyRequest struct {
 	AvatarURL       string `json:"avatar_url,omitempty"`
 	Gender          string `json:"gender,omitempty"`
 	Age             *int   `json:"age,omitempty"`
+	DateOfBirth     string `json:"date_of_birth,omitempty"`
 	Bio             string `json:"bio,omitempty"`
 	PublicKeyHex    string `json:"public_key_hex"`
 	DhPublicKeyHex  string `json:"dh_public_key_hex,omitempty"`
@@ -1864,6 +1977,7 @@ func (h *AuthHandler) handleFirebaseVerify(w http.ResponseWriter, r *http.Reques
 		req.AvatarURL,
 		req.Gender,
 		req.Age,
+		req.DateOfBirth,
 		req.Bio,
 		req.PublicKeyHex,
 		req.DhPublicKeyHex,
@@ -1899,6 +2013,7 @@ type TruecallerVerifyRequest struct {
 	AvatarURL       string `json:"avatar_url,omitempty"`
 	Gender          string `json:"gender,omitempty"`
 	Age             *int   `json:"age,omitempty"`
+	DateOfBirth     string `json:"date_of_birth,omitempty"`
 	Bio             string `json:"bio,omitempty"`
 	PublicKeyHex    string `json:"public_key_hex"`
 	DhPublicKeyHex  string `json:"dh_public_key_hex,omitempty"`
@@ -2021,6 +2136,7 @@ func (h *AuthHandler) handleTruecallerVerify(w http.ResponseWriter, r *http.Requ
 		req.AvatarURL,
 		req.Gender,
 		req.Age,
+		req.DateOfBirth,
 		req.Bio,
 		req.PublicKeyHex,
 		req.DhPublicKeyHex,
@@ -2051,6 +2167,7 @@ func (h *AuthHandler) finalizePhoneVerifiedSession(
 	avatarURL string,
 	gender string,
 	age *int,
+	dateOfBirth string,
 	bio string,
 	pubKeyHex string,
 	dhPubKeyHex string,
@@ -2169,8 +2286,18 @@ func (h *AuthHandler) finalizePhoneVerifiedSession(
 	}
 
 	ageVal := 0
-	if age != nil {
+	lastUpdatedYear := 0
+	cleanDOB := strings.TrimSpace(dateOfBirth)
+	if cleanDOB != "" {
+		if parsedAge, dobErr := computeExactAgeFromDOB(cleanDOB, time.Now()); dobErr == nil {
+			ageVal = parsedAge
+			lastUpdatedYear = time.Now().Year()
+		}
+	} else if age != nil {
 		ageVal = *age
+		if ageVal > 0 {
+			lastUpdatedYear = time.Now().Year()
+		}
 	}
 
 	cleanName := strings.TrimSpace(name)
@@ -2193,6 +2320,8 @@ func (h *AuthHandler) finalizePhoneVerifiedSession(
 		Bio:                   bio,
 		Gender:                gender,
 		Age:                   ageVal,
+		DateOfBirth:           cleanDOB,
+		LastAgeUpdatedYear:    lastUpdatedYear,
 		CreatedAt:             now,
 		UpdatedAt:             now,
 	}

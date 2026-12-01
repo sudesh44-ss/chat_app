@@ -14,5 +14,7 @@ data class ChatDraftEntity(
     val draftText: String,
     val attachmentDraftReference: String? = null,
     val replyToMessageId: String? = null,
+    val replyPreviewTitle: String? = null,
+    val replyPreviewSnippet: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
 )

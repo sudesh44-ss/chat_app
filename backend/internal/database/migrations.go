@@ -464,6 +464,14 @@ var migrations = []Migration{
 		END $$;
 		`,
 	},
+	{
+		Version: 8,
+		Name:    "008_accounts_dob_and_age_sync",
+		SQL: `
+		ALTER TABLE accounts ADD COLUMN IF NOT EXISTS date_of_birth VARCHAR(16);
+		ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_age_updated_year INT NOT NULL DEFAULT 0;
+		`,
+	},
 }
 
 // RunMigrations applies pending database migrations transactionally.

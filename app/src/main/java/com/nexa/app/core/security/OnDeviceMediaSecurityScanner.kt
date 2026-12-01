@@ -81,10 +81,31 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
     suspend fun scanFile(
         file: File,
         declaredFileName: String
+    ): UnifiedMediaScanReport = scanFileWithProgress(file, declaredFileName, onScanProgress = null)
+
+    /**
+     * Comprehensive 100% On-Device Scan of an isolated physical file with live 0% -> 100% progress updates
+     * across SHA-256 hashing, signature/MIME checks, YARA rules, and steganography/container deep inspection.
+     */
+    suspend fun scanFileWithProgress(
+        file: File,
+        declaredFileName: String,
+        onScanProgress: (suspend (percent: Int) -> Unit)? = null
     ): UnifiedMediaScanReport = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
         val sanitizedName = sanitizeFileName(declaredFileName)
         val ext = sanitizedName.substringAfterLast('.', "").lowercase()
+        var lastPercent = -1
+
+        suspend fun emitProgress(pct: Int) {
+            val clamped = pct.coerceIn(0, 100)
+            if (clamped > lastPercent) {
+                lastPercent = clamped
+                onScanProgress?.invoke(clamped)
+            }
+        }
+
+        emitProgress(0)
 
         // 1. Existence and Empty Checks
         if (!file.exists() || file.length() == 0L) {
@@ -98,6 +119,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
+        emitProgress(5)
 
         // 2. File Size Ceiling Check
         if (file.length() > MAX_FILE_SIZE_BYTES) {
@@ -112,9 +134,13 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
             )
         }
 
-        // 3. Compute Cryptographic SHA-256 Digest
+        // 3. Compute Cryptographic SHA-256 Digest (5% -> 45% granular chunk progress)
         val sha256Hex = try {
-            computeSha256(file)
+            computeSha256WithProgress(file) { digestPct ->
+                // Map digestPct (0..100) into scan range 5..45
+                val scaled = 5 + ((digestPct * 40) / 100)
+                emitProgress(scaled)
+            }
         } catch (e: Exception) {
             return@withContext UnifiedMediaScanReport(
                 status = MediaScanVerdictStatus.ERROR,
@@ -126,6 +152,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
+        emitProgress(45)
 
         // 4. Banned Extension Blacklist Check
         if (BANNED_EXTENSIONS.contains(ext)) {
@@ -152,6 +179,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
+        emitProgress(55)
 
         // 6. Magic Bytes vs Extension Spoofing Inspection
         val magicVerdict = try {
@@ -169,6 +197,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
+        emitProgress(70)
 
         when (magicVerdict) {
             is InspectionVerdict.DangerousBinary -> {
@@ -209,6 +238,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
+        emitProgress(85)
 
         // 8. Type-Specific Deep Content Inspection
         when {
@@ -305,8 +335,10 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 }
             }
         }
+        emitProgress(95)
 
         // All Gates Passed Cleanly
+        emitProgress(100)
         UnifiedMediaScanReport(
             status = MediaScanVerdictStatus.CLEAN,
             sha256Hex = sha256Hex,
@@ -318,13 +350,25 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
         )
     }
 
-    private fun computeSha256(file: File): String {
+    private suspend fun computeSha256WithProgress(
+        file: File,
+        onDigestProgress: suspend (percent: Int) -> Unit
+    ): String {
         val digest = MessageDigest.getInstance("SHA-256")
+        val total = file.length().coerceAtLeast(1L)
+        var readTotal = 0L
+        var lastReportedBucket = -1
         FileInputStream(file).use { fis ->
             val buf = ByteArray(16384)
             var r: Int
             while (fis.read(buf).also { r = it } != -1) {
                 digest.update(buf, 0, r)
+                readTotal += r
+                val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 100)
+                if (pct - lastReportedBucket >= 10 || pct == 100) {
+                    lastReportedBucket = pct
+                    onDigestProgress(pct)
+                }
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }

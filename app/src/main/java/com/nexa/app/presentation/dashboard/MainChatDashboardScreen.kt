@@ -70,8 +70,14 @@ import com.nexa.app.presentation.settings.privacy.BlockContactConfirmationDialog
 import com.nexa.app.presentation.settings.privacy.UnblockContactConfirmationDialog
 import com.nexa.app.presentation.dashboard.components.BottomNavDestination
 import com.nexa.app.presentation.dashboard.components.HomeDashboardTab
+import androidx.compose.ui.unit.DpOffset
 import com.nexa.app.presentation.dashboard.components.NexaChatContextMenu
 import com.nexa.app.presentation.dashboard.components.NexaChatGroupSwitcher
+import com.nexa.app.presentation.dashboard.components.NexaDynamicIslandOverlay
+import com.nexa.app.presentation.dashboard.components.NexaSelectionDropdownMenu
+import com.nexa.app.presentation.dashboard.components.SelectionMenuActionType
+import com.nexa.app.presentation.dashboard.components.buildSelectionMenuItems
+import com.nexa.app.presentation.dashboard.components.isGroupConversation
 import com.nexa.app.presentation.dashboard.components.NexaBulkContextMenu
 import com.nexa.app.presentation.dashboard.components.NexaConversationItem
 import com.nexa.app.presentation.dashboard.components.NexaFloatingBottomNavigation
@@ -137,18 +143,50 @@ fun MainChatDashboardScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val context = androidx.compose.ui.platform.LocalContext.current
-    val effectiveStatusRepository = statusRepository ?: remember(context) {
-        (context.applicationContext as? NexaApplication)?.statusRepository
+    val nexaAppInstance = remember(context) { context.applicationContext as? NexaApplication }
+    val effectiveStatusRepository = statusRepository ?: remember(nexaAppInstance) {
+        nexaAppInstance?.statusRepository
+    }
+    val allChatDrafts by (
+        nexaAppInstance?.database?.chatDraftDao()?.getAllDrafts()
+            ?: remember { MutableStateFlow(emptyList()) }
+    ).collectAsState(initial = emptyList())
+    val draftsByConversationId = remember(allChatDrafts) {
+        allChatDrafts
+            .filter {
+                !it.conversationId.startsWith("ghost_", ignoreCase = true) &&
+                    (it.draftText.isNotBlank() || !it.replyToMessageId.isNullOrBlank())
+            }
+            .associateBy { it.conversationId }
     }
     val statusViewModel: StatusViewModel? = effectiveStatusRepository?.let {
         viewModel(factory = StatusViewModel.Factory(it))
     }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
-    DisposableEffect(lifecycleOwner, statusViewModel) {
+    val dynamicIslandRepository = remember(nexaAppInstance) {
+        nexaAppInstance?.dynamicIslandMediaRepository
+    }
+    val dynamicIslandState by (
+        dynamicIslandRepository?.mediaState
+            ?: remember { MutableStateFlow(com.nexa.app.core.media.DynamicIslandMediaState()) }
+    ).collectAsState()
+    var isDynamicIslandVisible by remember { mutableStateOf(false) }
+    var isDynamicIslandExpanded by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = isDynamicIslandVisible) {
+        if (isDynamicIslandExpanded) {
+            isDynamicIslandExpanded = false
+        } else {
+            isDynamicIslandVisible = false
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, statusViewModel, dynamicIslandRepository) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 statusViewModel?.refreshStatusAvailability()
+                dynamicIslandRepository?.refreshSystemMedia()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -168,6 +206,19 @@ fun MainChatDashboardScreen(
     val rawConversations by chatRepository.getConversations().collectAsState(initial = emptyList())
     val connectionState by chatRepository.getConnectionState().collectAsState()
     val presenceMap by com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().observeAllPresence().collectAsState()
+    val effectiveContactRepository = contactRepository ?: remember(context) {
+        (context.applicationContext as? NexaApplication)?.contactRepository
+    }
+    val allContacts by (effectiveContactRepository?.getAllContacts() ?: remember { MutableStateFlow(emptyList()) }).collectAsState(initial = emptyList())
+    val contactNxIds = remember(allContacts) {
+        allContacts
+            .filter {
+                it.status == com.nexa.app.data.local.entity.ContactStatus.MUTUAL_FRIEND ||
+                    it.status == com.nexa.app.data.local.entity.ContactStatus.CONTACT_VERIFIED
+            }
+            .map { it.nxId }
+            .toSet()
+    }
 
     val missedCallsCount by (remember(context) {
         (context.applicationContext as? NexaApplication)?.database?.callDao()?.getUnseenMissedCallsCount()
@@ -204,11 +255,29 @@ fun MainChatDashboardScreen(
     var selectedChatIds by remember { mutableStateOf(setOf<String>()) }
 
     // Context Menu State
-    var chatForContextMenu by remember { mutableStateOf<ChatConversation?>(null) }
+    var anchoredRowMenuChatId by remember { mutableStateOf<String?>(null) }
+    var isToolbarMenuOpen by remember { mutableStateOf(false) }
     var isContextContactBlocked by remember { mutableStateOf(false) }
 
-    LaunchedEffect(chatForContextMenu?.participantNxId) {
-        val nxId = chatForContextMenu?.participantNxId ?: return@LaunchedEffect
+    // Filter conversations by active Tab (Chats vs Groups) and exclude archived
+    val tabConversations = remember(conversations, currentTab) {
+        conversations.filter { chat ->
+            val isGroup = isGroupConversation(chat)
+            !chat.isArchived && if (currentTab == HomeDashboardTab.CHATS) !isGroup else isGroup
+        }
+    }
+    val tabConversationIds = remember(tabConversations) {
+        tabConversations.map { it.conversationId }.toSet()
+    }
+    val currentSelectedChatIds = selectedChatIds.intersect(tabConversationIds)
+    val isSelectionMode = currentSelectedChatIds.isNotEmpty()
+    val selectedConversationsForMenu = remember(tabConversations, currentSelectedChatIds) {
+        tabConversations.filter { it.conversationId in currentSelectedChatIds }
+    }
+    val singleSelectedConversation = selectedConversationsForMenu.singleOrNull()
+
+    LaunchedEffect(singleSelectedConversation?.participantNxId) {
+        val nxId = singleSelectedConversation?.participantNxId ?: return@LaunchedEffect
         isContextContactBlocked = contactRepository?.getContact(nxId)?.status == com.nexa.app.data.local.entity.ContactStatus.BLOCKED
     }
 
@@ -221,7 +290,6 @@ fun MainChatDashboardScreen(
     var groupToLeave by remember { mutableStateOf<ChatConversation?>(null) }
     var showBulkDeleteDialog by remember { mutableStateOf(false) }
     var showBulkClearDialog by remember { mutableStateOf(false) }
-    var showBulkContextMenu by remember { mutableStateOf(false) }
 
     // New Conversation Dialog State
     var showNewChatDialog by remember { mutableStateOf(false) }
@@ -279,7 +347,8 @@ fun MainChatDashboardScreen(
     popoverChat?.let { chat ->
         val popoverPeerPresence = presenceMap[chat.participantNxId]
         val myNxId = activeProfile?.nxId ?: ""
-        val popoverPresenceUi = remember(popoverPeerPresence, chat.participantName, myNxId) {
+        val isViewerInContacts = contactNxIds.contains(chat.participantNxId)
+        val popoverPresenceUi = remember(popoverPeerPresence, chat.participantName, myNxId, isViewerInContacts) {
             if (popoverPeerPresence != null) {
                 com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
                     actualOnline = popoverPeerPresence.isOnline,
@@ -287,7 +356,7 @@ fun MainChatDashboardScreen(
                     showOnlineStatus = popoverPeerPresence.showOnlineStatus,
                     onlinePrivacyMode = popoverPeerPresence.onlinePrivacyMode,
                     viewerNxId = myNxId,
-                    isViewerInContacts = true,
+                    isViewerInContacts = isViewerInContacts,
                     selectedAllowedNxIds = popoverPeerPresence.allowedViewerNxIds,
                     offlineMode = popoverPeerPresence.offlineMode,
                     peerDisplayName = chat.participantName
@@ -403,36 +472,30 @@ fun MainChatDashboardScreen(
         }
     }
 
-    // Filter conversations by active Tab (Chats vs Groups) and exclude archived
-    val tabConversations = remember(conversations, currentTab) {
-        conversations.filter { chat ->
-            !chat.isArchived &&
-                if (currentTab == HomeDashboardTab.CHATS) !chat.isGroup else chat.isGroup
-        }
-    }
-    val tabConversationIds = remember(tabConversations) {
-        tabConversations.map { it.conversationId }.toSet()
-    }
-    val currentSelectedChatIds = selectedChatIds.intersect(tabConversationIds)
-    val isSelectionMode = currentSelectedChatIds.isNotEmpty()
-
     LaunchedEffect(tabConversationIds) {
         selectedChatIds = selectedChatIds.intersect(tabConversationIds)
+        anchoredRowMenuChatId = null
+        isToolbarMenuOpen = false
     }
 
     LaunchedEffect(currentSelectedChatIds) {
         if (currentSelectedChatIds.isEmpty()) {
             showBulkDeleteDialog = false
+            anchoredRowMenuChatId = null
+            isToolbarMenuOpen = false
         }
     }
 
-    BackHandler(enabled = isSelectionMode || isSearchActive || searchQuery.isNotBlank()) {
-        if (isSelectionMode) {
-            selectedChatIds = emptySet()
-        } else {
-            searchQuery = ""
-            isSearchActive = false
-            focusManager.clearFocus()
+    BackHandler(enabled = anchoredRowMenuChatId != null || isToolbarMenuOpen || isSelectionMode || isSearchActive || searchQuery.isNotBlank()) {
+        when {
+            anchoredRowMenuChatId != null -> anchoredRowMenuChatId = null
+            isToolbarMenuOpen -> isToolbarMenuOpen = false
+            isSelectionMode -> selectedChatIds = emptySet()
+            else -> {
+                searchQuery = ""
+                isSearchActive = false
+                focusManager.clearFocus()
+            }
         }
     }
 
@@ -510,9 +573,17 @@ fun MainChatDashboardScreen(
                     displayName = activeProfile?.fullName ?: "NEXA",
                     hasPendingRequests = (totalActivityUnreadCount > 0),
                     unreadActivityCount = totalActivityUnreadCount,
+                    isMediaPlaying = dynamicIslandState.isPlaying,
+                    isMediaAvailable = dynamicIslandState.sourceType != com.nexa.app.core.media.DynamicIslandSourceType.IDLE,
                     onAudioHeadphonesClick = {
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar("Audio / Radio Mesh is ready")
+                        dynamicIslandRepository?.refreshSystemMedia()
+                        if (isDynamicIslandVisible) {
+                            isDynamicIslandVisible = false
+                            isDynamicIslandExpanded = false
+                        } else {
+                            isDynamicIslandVisible = true
+                            isDynamicIslandExpanded =
+                                dynamicIslandState.sourceType == com.nexa.app.core.media.DynamicIslandSourceType.IDLE
                         }
                     },
                     onBrandClick = onOpenSettings,
@@ -650,7 +721,8 @@ fun MainChatDashboardScreen(
                         val isMuted = chat.isMuted
                         val peerPresence = presenceMap[chat.participantNxId]
                         val myNxId = activeProfile?.nxId ?: ""
-                        val presenceUi = remember(peerPresence, chat.participantName, myNxId) {
+                        val isViewerInContacts = contactNxIds.contains(chat.participantNxId)
+                        val presenceUi = remember(peerPresence, chat.participantName, myNxId, isViewerInContacts) {
                             if (peerPresence != null) {
                                 com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
                                     actualOnline = peerPresence.isOnline,
@@ -658,7 +730,7 @@ fun MainChatDashboardScreen(
                                     showOnlineStatus = peerPresence.showOnlineStatus,
                                     onlinePrivacyMode = peerPresence.onlinePrivacyMode,
                                     viewerNxId = myNxId,
-                                    isViewerInContacts = true,
+                                    isViewerInContacts = isViewerInContacts,
                                     selectedAllowedNxIds = peerPresence.allowedViewerNxIds,
                                     offlineMode = peerPresence.offlineMode,
                                     peerDisplayName = chat.participantName
@@ -666,6 +738,12 @@ fun MainChatDashboardScreen(
                             } else {
                                 com.nexa.app.core.presence.PeerPresenceUiState.OFFLINE
                             }
+                        }
+
+                        val activeDraft = draftsByConversationId[chat.conversationId]
+                        val draftPreviewText = activeDraft?.let { draft ->
+                            draft.draftText.takeIf { it.isNotBlank() }
+                                ?: if (!draft.replyToMessageId.isNullOrBlank()) "Replying to message" else null
                         }
 
                         NexaConversationItem(
@@ -677,6 +755,7 @@ fun MainChatDashboardScreen(
                             isPeerOnline = presenceUi.isGreenDotVisible,
                             isPeerTyping = presenceUi.isTyping,
                             peerOfflineStatusText = presenceUi.statusText,
+                            draftText = draftPreviewText,
                             onClick = {
                                 if (isSelectionMode) {
                                     selectedChatIds = if (isSelected) {
@@ -756,6 +835,29 @@ fun MainChatDashboardScreen(
                     isPlusMenuOpen = false
                     showCreateGroupDialog = true
                 }
+            )
+
+            // Liquid-Glass Dynamic Island Media Overlay
+            NexaDynamicIslandOverlay(
+                visible = isDynamicIslandVisible,
+                expanded = isDynamicIslandExpanded,
+                mediaState = dynamicIslandState,
+                onToggleExpanded = { isDynamicIslandExpanded = !isDynamicIslandExpanded },
+                onDismiss = {
+                    isDynamicIslandVisible = false
+                    isDynamicIslandExpanded = false
+                },
+                onTogglePlayPause = { dynamicIslandRepository?.togglePlayPause() },
+                onSkipPrevious = { dynamicIslandRepository?.skipToPrevious() },
+                onSkipNext = { dynamicIslandRepository?.skipToNext() },
+                onSeekBackward5Seconds = { dynamicIslandRepository?.seekBackward5Seconds() },
+                onCycleVoiceSpeed = { dynamicIslandRepository?.cycleVoiceSpeed() },
+                onSeekTo = { positionMs -> dynamicIslandRepository?.seekTo(positionMs) },
+                onOpenChat = { chatId, participantNxId, peerName ->
+                    onOpenChat(chatId, participantNxId, peerName)
+                },
+                onOpenSourceApp = { dynamicIslandRepository?.openSourceApp(context) },
+                onEnableSystemSync = { dynamicIslandRepository?.openNotificationAccessSettings(context) }
             )
         }
     }

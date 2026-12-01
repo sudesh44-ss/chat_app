@@ -39,8 +39,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -379,9 +381,31 @@ fun NexaMessageComposer(
                             .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        var textFieldValueState by remember {
+                            mutableStateOf(
+                                TextFieldValue(
+                                    text = text,
+                                    selection = TextRange(text.length)
+                                )
+                            )
+                        }
+                        LaunchedEffect(text) {
+                            if (textFieldValueState.text != text) {
+                                textFieldValueState = TextFieldValue(
+                                    text = text,
+                                    selection = TextRange(text.length)
+                                )
+                            }
+                        }
+
                         BasicTextField(
-                            value = text,
-                            onValueChange = onTextChanged,
+                            value = textFieldValueState,
+                            onValueChange = { newValue ->
+                                textFieldValueState = newValue
+                                if (newValue.text != text) {
+                                    onTextChanged(newValue.text)
+                                }
+                            },
                             textStyle = TextStyle(
                                 color = contentColor,
                                 fontSize = (15f * scale).sp

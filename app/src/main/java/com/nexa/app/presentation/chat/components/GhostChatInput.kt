@@ -1,5 +1,6 @@
 package com.nexa.app.presentation.chat.components
 
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,10 +30,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -230,30 +234,43 @@ fun GhostChatInput(
                     )
                 }
 
-                BasicTextField(
-                    value = text,
-                    onValueChange = onTextChanged,
-                    textStyle = TextStyle(
-                        color = textColor,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Normal
-                    ),
-                    cursorBrush = SolidColor(accentColor),
-                    // Mandatory Incognito / No Personalized Learning
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Sentences,
-                        autoCorrect = false,
-                        keyboardType = KeyboardType.Text,
-                        imeAction = ImeAction.Send
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            if (text.isNotBlank()) onSendClicked()
+                @OptIn(ExperimentalComposeUiApi::class)
+                InterceptPlatformTextInput(
+                    interceptor = { request, nextHandler ->
+                        val incognitoRequest = PlatformTextInputMethodRequest { outAttributes ->
+                            val ic = request.createInputConnection(outAttributes)
+                            outAttributes.imeOptions =
+                                outAttributes.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                            ic
                         }
-                    ),
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                        nextHandler.startInputMethod(incognitoRequest)
+                    }
+                ) {
+                    BasicTextField(
+                        value = text,
+                        onValueChange = onTextChanged,
+                        textStyle = TextStyle(
+                            color = textColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Normal
+                        ),
+                        cursorBrush = SolidColor(accentColor),
+                        // Mandatory Incognito / No Personalized Learning + autocorrect disabled
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Sentences,
+                            autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Text,
+                            imeAction = ImeAction.Send
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (text.isNotBlank()) onSendClicked()
+                            }
+                        ),
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(8.dp))

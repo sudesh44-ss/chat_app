@@ -26,6 +26,7 @@ import com.nexa.app.data.local.dao.PeerSyncCursorDao
 import com.nexa.app.data.local.dao.QuarantineDao
 import com.nexa.app.data.local.dao.RatchetDao
 import com.nexa.app.data.local.dao.ScheduledMessageDao
+import com.nexa.app.data.local.dao.SequenceOrderingDao
 import com.nexa.app.data.local.dao.SmsInboundPartDao
 import com.nexa.app.data.local.dao.SmsKeyMaterialDao
 import com.nexa.app.data.local.dao.SmsPacketDao
@@ -41,6 +42,7 @@ import com.nexa.app.data.local.entity.ChatDraftEntity
 import com.nexa.app.data.local.entity.ChatEntity
 import com.nexa.app.data.local.entity.ChatMemberEntity
 import com.nexa.app.data.local.entity.ContactEntity
+import com.nexa.app.data.local.entity.ConversationSequenceEntity
 import com.nexa.app.data.local.entity.DeviceSyncEntity
 import com.nexa.app.data.local.entity.DtnEnvelopeEntity
 import com.nexa.app.data.local.entity.FileMetadataEntity
@@ -54,6 +56,7 @@ import com.nexa.app.data.local.entity.MessageTransportEntity
 import com.nexa.app.data.local.entity.PeerSyncCursorEntity
 import com.nexa.app.data.local.entity.QuarantineEntity
 import com.nexa.app.data.local.entity.RatchetStateEntity
+import com.nexa.app.data.local.entity.ReorderBufferEntity
 import com.nexa.app.data.local.entity.ScheduledMessageEntity
 import com.nexa.app.data.local.entity.SkippedKeyEntity
 import com.nexa.app.data.local.entity.SmsInboundPartEntity
@@ -98,9 +101,11 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
         SmsInboundPartEntity::class,
         CallHistoryEntity::class,
         MessageStatusEntity::class,
-        ActivityNotificationEntity::class
+        ActivityNotificationEntity::class,
+        ConversationSequenceEntity::class,
+        ReorderBufferEntity::class
     ],
-    version = 35,
+    version = 40,
     exportSchema = false
 )
 abstract class NexaDatabase : RoomDatabase() {
@@ -134,6 +139,7 @@ abstract class NexaDatabase : RoomDatabase() {
     abstract fun smsInboundPartDao(): SmsInboundPartDao
     abstract fun callDao(): CallDao
     abstract fun activityNotificationDao(): ActivityNotificationDao
+    abstract fun sequenceOrderingDao(): SequenceOrderingDao
 
     /**
      * Exposes the underlying SupportSQLiteDatabase handle for zero-lock snapshots (VACUUM INTO).
@@ -860,6 +866,70 @@ abstract class NexaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_35_36 = object : Migration(35, 36) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "messages", "clientSeq", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfNotExists(db, "messages", "prevMessageId", "TEXT")
+                addColumnIfNotExists(db, "file_transfers", "clientSeq", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfNotExists(db, "file_transfers", "prevMessageId", "TEXT")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `chat_sequence_state` (
+                        `conversationId` TEXT NOT NULL,
+                        `peerNxId` TEXT NOT NULL,
+                        `lastSeq` INTEGER NOT NULL DEFAULT 0,
+                        `lastMessageId` TEXT,
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`conversationId`, `peerNxId`)
+                    )
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `reorder_buffer` (
+                        `conversationId` TEXT NOT NULL,
+                        `senderNxId` TEXT NOT NULL,
+                        `clientSeq` INTEGER NOT NULL,
+                        `packetId` TEXT NOT NULL,
+                        `prevMessageId` TEXT,
+                        `itemType` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `receivedAt` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`conversationId`, `senderNxId`, `clientSeq`)
+                    )
+                """.trimIndent())
+            }
+        }
+
+        val MIGRATION_36_37 = object : Migration(36, 37) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "file_transfers", "transferStage", "TEXT NOT NULL DEFAULT 'SANDBOX_SCANNING'")
+                addColumnIfNotExists(db, "file_transfers", "progressPercent", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfNotExists(db, "file_transfers", "scanProgressPercent", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfNotExists(db, "file_transfers", "transferredBytes", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfNotExists(db, "messages", "mediaStage", "TEXT")
+                addColumnIfNotExists(db, "messages", "mediaProgressPercent", "INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_37_38 = object : Migration(37, 38) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "messages", "isForwarded", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfNotExists(db, "file_transfers", "isForwarded", "INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_38_39 = object : Migration(38, 39) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "chat_drafts", "replyPreviewTitle", "TEXT")
+                addColumnIfNotExists(db, "chat_drafts", "replyPreviewSnippet", "TEXT")
+            }
+        }
+
+        val MIGRATION_39_40 = object : Migration(39, 40) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "user_profile", "date_of_birth", "TEXT")
+                addColumnIfNotExists(db, "user_profile", "last_age_updated_year", "INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         private fun addColumnIfNotExists(db: SupportSQLiteDatabase, table: String, column: String, typeAndConstraints: String) {
             var exists = false
             try {
@@ -987,7 +1057,12 @@ abstract class NexaDatabase : RoomDatabase() {
                     MIGRATION_31_32,
                     MIGRATION_32_33,
                     MIGRATION_33_34,
-                    MIGRATION_34_35
+                    MIGRATION_34_35,
+                    MIGRATION_35_36,
+                    MIGRATION_36_37,
+                    MIGRATION_37_38,
+                    MIGRATION_38_39,
+                    MIGRATION_39_40
                 )
                 .build()
         }

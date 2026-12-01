@@ -13,14 +13,14 @@ interface MessageDao {
     @Query("""
         SELECT * FROM messages 
         WHERE conversationId = :conversationId AND isDeleted = 0 
-        ORDER BY timestamp ASC, localSequence ASC, rowid ASC
+        ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq ASC, timestamp ASC, localSequence ASC, rowid ASC
     """)
     fun getMessagesFlow(conversationId: String): Flow<List<MessageEntity>>
 
     @Query("""
         SELECT * FROM messages 
         WHERE conversationId = :conversationId AND isDeleted = 0 
-        ORDER BY timestamp DESC, localSequence DESC, rowid DESC 
+        ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq DESC, timestamp DESC, localSequence DESC, rowid DESC 
         LIMIT :limit OFFSET :offset
     """)
     suspend fun getMessagesPaged(conversationId: String, limit: Int, offset: Int): List<MessageEntity>
@@ -52,7 +52,7 @@ interface MessageDao {
     @Query("UPDATE messages SET isStarred = :isStarred WHERE packetId = :packetId")
     suspend fun updateStarredStatus(packetId: String, isStarred: Boolean): Int
 
-    @Query("SELECT * FROM messages WHERE status = 'PENDING' AND isOutgoing = 1 ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE status = 'PENDING' AND isOutgoing = 1 ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq ASC, timestamp ASC, localSequence ASC")
     suspend fun getPendingOutgoingMessages(): List<MessageEntity>
 
     @Query("UPDATE messages SET status = 'READ' WHERE conversationId = :conversationId AND isOutgoing = 0 AND status != 'READ'")
@@ -61,7 +61,7 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE packetId = :packetId LIMIT 1")
     suspend fun getMessageByPacketId(packetId: String): MessageEntity?
 
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND isDeleted = 0 ORDER BY timestamp DESC, localSequence DESC LIMIT 1")
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND isDeleted = 0 ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq DESC, timestamp DESC, localSequence DESC, rowid DESC LIMIT 1")
     suspend fun getLatestMessage(conversationId: String): MessageEntity?
 
     @Query("""
@@ -125,7 +125,7 @@ interface MessageDao {
         WHERE conversationId = :conversationId 
           AND isDeleted = 0
           AND plainTextContent LIKE '%' || :query || '%' 
-        ORDER BY timestamp DESC, localSequence DESC
+        ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq DESC, timestamp DESC, localSequence DESC
     """)
     suspend fun searchMessagesInConversation(conversationId: String, query: String): List<MessageEntity>
 
@@ -135,7 +135,7 @@ interface MessageDao {
           AND isDeleted = 0
           AND timestamp >= :startOfDay 
           AND timestamp < :endOfDay 
-        ORDER BY timestamp ASC, localSequence ASC 
+        ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq ASC, timestamp ASC, localSequence ASC 
         LIMIT 1
     """)
     suspend fun getFirstMessageOnDate(conversationId: String, startOfDay: Long, endOfDay: Long): MessageEntity?
@@ -146,7 +146,7 @@ interface MessageDao {
           AND isDeleted = 0
           AND timestamp >= :startOfDay 
           AND timestamp < :endOfDay 
-        ORDER BY timestamp ASC, localSequence ASC
+        ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq ASC, timestamp ASC, localSequence ASC
     """)
     suspend fun getMessagesOnDate(conversationId: String, startOfDay: Long, endOfDay: Long): List<MessageEntity>
 

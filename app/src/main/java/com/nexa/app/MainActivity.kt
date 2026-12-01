@@ -16,6 +16,9 @@ import com.nexa.app.core.theme.NexaTheme
 import com.nexa.app.presentation.navigation.AuthNavGraph
 import com.nexa.app.presentation.security.AppLockGate
 import com.truecaller.android.sdk.oAuth.TcSdk
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
 
@@ -54,6 +57,14 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val app = application as? NexaApplication ?: return
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { app.birthdayAgeSyncManager.verifyAndSyncAgeIfBirthday() }
         }
     }
 

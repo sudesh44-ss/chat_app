@@ -14,7 +14,11 @@ sealed class SignalingMessage(val action: String) {
         val senderNxId: String,
         val recipientNxId: String,
         val senderScanStatus: String? = null,
-        val caption: String? = null
+        val caption: String? = null,
+        val clientSeq: Long = 0L,
+        val prevMessageId: String? = null,
+        val conversationId: String? = null,
+        val isForwarded: Boolean = false
     ) : SignalingMessage(ACTION_OFFER) {
         override fun toJson(): JSONObject = JSONObject().apply {
             put("action", action)
@@ -26,6 +30,10 @@ sealed class SignalingMessage(val action: String) {
             put("recipient_nx_id", recipientNxId)
             senderScanStatus?.let { put("sender_scan_status", it) }
             caption?.let { put("caption", it) }
+            if (clientSeq > 0L) put("client_seq", clientSeq)
+            prevMessageId?.let { put("prev_message_id", it) }
+            conversationId?.let { put("conversation_id", it) }
+            if (isForwarded) put("is_forwarded", true)
         }
     }
 
@@ -126,7 +134,11 @@ sealed class SignalingMessage(val action: String) {
                         senderNxId = json.getString("sender_nx_id"),
                         recipientNxId = json.getString("recipient_nx_id"),
                         senderScanStatus = json.optString("sender_scan_status").takeIf { it.isNotBlank() },
-                        caption = json.optString("caption").takeIf { it.isNotBlank() }
+                        caption = json.optString("caption").takeIf { it.isNotBlank() },
+                        clientSeq = json.optLong("client_seq", 0L).coerceAtLeast(0L),
+                        prevMessageId = json.optString("prev_message_id").takeIf { it.isNotBlank() },
+                        conversationId = json.optString("conversation_id").takeIf { it.isNotBlank() },
+                        isForwarded = json.optBoolean("is_forwarded", false)
                     )
                     ACTION_ACCEPT -> AcceptTransfer(
                         transferId = json.getLong("transfer_id"),

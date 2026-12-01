@@ -103,6 +103,16 @@ fun CallsScreen(
     val missedCount by viewModel.unreadMissedCallsCount.collectAsState()
     val contactsList by viewModel.allContacts.collectAsState()
     val activeProfile by (viewModel.authRepository?.getActiveProfile() ?: kotlinx.coroutines.flow.flowOf(null)).collectAsState(initial = null)
+    val myNxId = activeProfile?.nxId ?: ""
+    val contactNxIds = remember(contactsList) {
+        contactsList
+            .filter {
+                it.status == com.nexa.app.data.local.entity.ContactStatus.MUTUAL_FRIEND ||
+                    it.status == com.nexa.app.data.local.entity.ContactStatus.CONTACT_VERIFIED
+            }
+            .map { it.nxId }
+            .toSet()
+    }
 
     var showClearConfirmation by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
@@ -376,17 +386,33 @@ fun CallsScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(calls, key = { it.callId }) { call ->
                         val peerPresence = presenceMap[call.peerNxId]
-                        val isPeerOnline = peerPresence?.let { it.isOnline && it.showOnlineStatus } ?: false
-                        val isPeerTyping = peerPresence?.isTyping ?: false
+                        val isViewerInContacts = contactNxIds.contains(call.peerNxId)
+                        val presenceUi = remember(peerPresence, call.displayName, myNxId, isViewerInContacts) {
+                            if (peerPresence != null) {
+                                PresencePolicyEvaluator.evaluatePeerPresence(
+                                    actualOnline = peerPresence.isOnline,
+                                    isTyping = peerPresence.isTyping,
+                                    showOnlineStatus = peerPresence.showOnlineStatus,
+                                    onlinePrivacyMode = peerPresence.onlinePrivacyMode,
+                                    viewerNxId = myNxId,
+                                    isViewerInContacts = isViewerInContacts,
+                                    selectedAllowedNxIds = peerPresence.allowedViewerNxIds,
+                                    offlineMode = peerPresence.offlineMode,
+                                    peerDisplayName = call.displayName
+                                )
+                            } else {
+                                PeerPresenceUiState.OFFLINE
+                            }
+                        }
 
                         CallRowItem(
                             call = call,
-                            isPeerOnline = isPeerOnline,
-                            isPeerTyping = isPeerTyping,
+                            isPeerOnline = presenceUi.isGreenDotVisible,
+                            isPeerTyping = presenceUi.isTyping,
                             onAvatarClick = { popoverCallItem = call },
                             onRowClick = { initiateCall(call.peerNxId, call.isVideo) },
                             onRowLongClick = {
@@ -449,15 +475,16 @@ fun CallsScreen(
     // --- QUICK CONTACT AVATAR POPOVER ---
     popoverCallItem?.let { item ->
         val popoverPeerPresence = presenceMap[item.peerNxId]
-        val popoverPresenceUi = remember(popoverPeerPresence, item) {
+        val isViewerInContacts = contactNxIds.contains(item.peerNxId)
+        val popoverPresenceUi = remember(popoverPeerPresence, item, myNxId, isViewerInContacts) {
             if (popoverPeerPresence != null) {
                 com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
                     actualOnline = popoverPeerPresence.isOnline,
                     isTyping = popoverPeerPresence.isTyping,
                     showOnlineStatus = popoverPeerPresence.showOnlineStatus,
                     onlinePrivacyMode = popoverPeerPresence.onlinePrivacyMode,
-                    viewerNxId = "",
-                    isViewerInContacts = true,
+                    viewerNxId = myNxId,
+                    isViewerInContacts = isViewerInContacts,
                     selectedAllowedNxIds = popoverPeerPresence.allowedViewerNxIds,
                     offlineMode = popoverPeerPresence.offlineMode,
                     peerDisplayName = item.displayName
@@ -569,6 +596,8 @@ fun CallsScreen(
         NewCallDialog(
             contacts = contactsList,
             presenceMap = presenceMap,
+            myNxId = myNxId,
+            contactNxIds = contactNxIds,
             onDismiss = { showNewCallDialog = false },
             onStartCall = { targetNxId, isVideo ->
                 showNewCallDialog = false
@@ -590,137 +619,181 @@ private fun CallRowItem(
     onCallbackClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
+    NexaGlassSurface(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(20.dp))
             .combinedClickable(
                 onClick = onRowClick,
                 onLongClick = onRowLongClick
-            )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
+            ),
+        shape = RoundedCornerShape(20.dp),
+        surfaceColor = Color(0xFF16191E),
+        borderColor = if (call.status == CallHistoryStatus.MISSED) {
+            Color(0xFFEF4444).copy(alpha = 0.25f)
+        } else {
+            Color.White.copy(alpha = 0.08f)
+        },
+        elevation = 3.dp
     ) {
-        // Peer Avatar with tap to open QuickContactAvatarPopover + Live Presence Indicator
-        Box(
+        Row(
             modifier = Modifier
-                .size(46.dp)
-                .clickable(onClick = onAvatarClick)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            NexaAvatar(
-                nexaAvatarUrl = call.avatarUrl,
-                deviceContactPhotoUri = call.deviceContactPhotoUri,
-                displayName = call.displayName,
-                size = 46.dp
-            )
-            PresenceAvatarBadge(
-                isGreenDotVisible = isPeerOnline,
-                isTyping = isPeerTyping,
-                size = 12.dp,
-                cutoutBorderWidth = 2.dp,
-                cutoutColor = Color(0xFF16191E),
-                modifier = Modifier.align(Alignment.BottomEnd)
-            )
-        }
-
-        Spacer(modifier = Modifier.width(14.dp))
-
-        // Center Details: Name + Status/Direction Arrow + Timestamp
-        Column(
-            modifier = Modifier.weight(1f)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically
+            // Peer Avatar with tap to open QuickContactAvatarPopover + Live Presence Indicator
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clickable(onClick = onAvatarClick)
             ) {
-                Text(
-                    text = call.displayName,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 15.sp
-                    ),
-                    color = if (call.status == CallHistoryStatus.MISSED) {
-                        Color(0xFFEF4444)
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                NexaAvatar(
+                    nexaAvatarUrl = call.avatarUrl,
+                    deviceContactPhotoUri = call.deviceContactPhotoUri,
+                    displayName = call.displayName,
+                    size = 46.dp
                 )
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Subtle E2EE Pill
-                Text(
-                    text = "🔒",
-                    fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                PresenceAvatarBadge(
+                    isGreenDotVisible = isPeerOnline,
+                    isTyping = isPeerTyping,
+                    size = 12.dp,
+                    cutoutBorderWidth = 2.dp,
+                    cutoutColor = Color(0xFF16191E),
+                    modifier = Modifier.align(Alignment.BottomEnd)
                 )
             }
 
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.width(14.dp))
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically
+            // Center Details: Name + E2EE Badge + Direction/Status Badge + Duration + Timestamp
+            Column(
+                modifier = Modifier.weight(1f)
             ) {
-                // Call Direction & Status Icon
-                val (directionIconRes, directionTint) = when {
-                    call.status == CallHistoryStatus.MISSED -> Pair(R.drawable.ic_nexa_phone_missed, Color(0xFFEF4444))
-                    call.direction == CallDirection.INCOMING -> Pair(R.drawable.ic_nexa_call_incoming, Color(0xFF34D399))
-                    else -> Pair(R.drawable.ic_nexa_call_outgoing, Color(0xFF38BDF8))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = call.displayName,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp
+                        ),
+                        color = if (call.status == CallHistoryStatus.MISSED) {
+                            Color(0xFFEF4444)
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    // Subtle E2EE Pill
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "🔒 E2EE",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                        )
+                    }
                 }
 
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Call Direction & Status Icon + Badge
+                    val (directionIconRes, directionTint, directionLabel) = when {
+                        call.status == CallHistoryStatus.MISSED -> Triple(
+                            R.drawable.ic_nexa_phone_missed,
+                            Color(0xFFEF4444),
+                            "Missed"
+                        )
+                        call.direction == CallDirection.INCOMING -> Triple(
+                            R.drawable.ic_nexa_call_incoming,
+                            Color(0xFF34D399),
+                            "Incoming"
+                        )
+                        else -> Triple(
+                            R.drawable.ic_nexa_call_outgoing,
+                            Color(0xFF38BDF8),
+                            "Outgoing"
+                        )
+                    }
+
+                    Icon(
+                        painter = painterResource(id = directionIconRes),
+                        contentDescription = directionLabel,
+                        tint = directionTint,
+                        modifier = Modifier.size(13.dp)
+                    )
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    Text(
+                        text = directionLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = directionTint
+                    )
+
+                    if (call.status != CallHistoryStatus.MISSED) {
+                        Text(
+                            text = " · ${call.durationText}",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Text(
+                        text = " · ${call.formattedTimestamp}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            // Right side: One-tap direct 1-to-1 callback button
+            IconButton(
+                onClick = onCallbackClick,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF20252D))
+                    .border(1.dp, Color.White.copy(alpha = 0.10f), CircleShape)
+            ) {
                 Icon(
-                    painter = painterResource(id = directionIconRes),
-                    contentDescription = null,
-                    tint = directionTint,
-                    modifier = Modifier.size(13.dp)
-                )
-
-                Spacer(modifier = Modifier.width(5.dp))
-
-                Text(
-                    text = call.durationText,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                    painter = painterResource(
+                        id = if (call.isVideo) R.drawable.ic_nexa_video else R.drawable.ic_nexa_phone_call
                     ),
-                    color = if (call.status == CallHistoryStatus.MISSED) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
-                )
-
-                Text(
-                    text = " • ",
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                )
-
-                Text(
-                    text = call.formattedTimestamp,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                    contentDescription = if (call.isVideo) "Video Call Back" else "Voice Call Back",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
-        }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        // Right side: One-tap callback button
-        IconButton(
-            onClick = onCallbackClick,
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF16191E))
-                .border(1.dp, Color.White.copy(alpha = 0.08f), CircleShape)
-        ) {
-            Icon(
-                painter = painterResource(
-                    id = if (call.isVideo) R.drawable.ic_nexa_video else R.drawable.ic_nexa_phone_call
-                ),
-                contentDescription = if (call.isVideo) "Video Call Back" else "Voice Call Back",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp)
-            )
         }
     }
 }
@@ -763,6 +836,8 @@ private fun ContextMenuItem(
 private fun NewCallDialog(
     contacts: List<ContactEntity>,
     presenceMap: Map<String, com.nexa.app.core.presence.PeerPresenceRecord>,
+    myNxId: String,
+    contactNxIds: Set<String>,
     onDismiss: () -> Unit,
     onStartCall: (peerNxId: String, isVideo: Boolean) -> Unit
 ) {
@@ -936,8 +1011,26 @@ private fun NewCallDialog(
                     } else {
                         items(filteredContacts, key = { it.nxId }) { contact ->
                             val peerPresence = presenceMap[contact.nxId]
-                            val isOnline = peerPresence?.let { it.isOnline && it.showOnlineStatus } ?: false
-                            val isTyping = peerPresence?.isTyping ?: false
+                            val isViewerInContacts = contactNxIds.contains(contact.nxId)
+                            val presenceUi = remember(peerPresence, contact.effectiveDisplayName, myNxId, isViewerInContacts) {
+                                if (peerPresence != null) {
+                                    PresencePolicyEvaluator.evaluatePeerPresence(
+                                        actualOnline = peerPresence.isOnline,
+                                        isTyping = peerPresence.isTyping,
+                                        showOnlineStatus = peerPresence.showOnlineStatus,
+                                        onlinePrivacyMode = peerPresence.onlinePrivacyMode,
+                                        viewerNxId = myNxId,
+                                        isViewerInContacts = isViewerInContacts,
+                                        selectedAllowedNxIds = peerPresence.allowedViewerNxIds,
+                                        offlineMode = peerPresence.offlineMode,
+                                        peerDisplayName = contact.effectiveDisplayName
+                                    )
+                                } else {
+                                    PeerPresenceUiState.OFFLINE
+                                }
+                            }
+                            val isOnline = presenceUi.isGreenDotVisible
+                            val isTyping = presenceUi.isTyping
 
                             Row(
                                 modifier = Modifier
@@ -975,9 +1068,9 @@ private fun NewCallDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = if (isOnline) "Online" else "Offline",
+                                        text = presenceUi.statusText,
                                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                        color = if (isOnline) Color(0xFF34D399) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                        color = if (isOnline || isTyping) Color(0xFF34D399) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                                     )
                                 }
 

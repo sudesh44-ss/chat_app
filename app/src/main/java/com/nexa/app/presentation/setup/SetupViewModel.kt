@@ -2,6 +2,8 @@ package com.nexa.app.presentation.setup
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.nexa.app.core.identity.BirthdayAgeCalculator
+import com.nexa.app.core.identity.DobValidationResult
 import com.nexa.app.data.remote.dto.InitiateReverseVerifyResponseDto
 import com.nexa.app.domain.repository.AuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,10 +11,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.ZoneId
 
 data class ProfileSetupUiState(
     val name: String = "",
     val phone: String = "",
+    val dateOfBirth: LocalDate? = null,
     val age: String = "",
     val gender: String = "",
     val bio: String = "",
@@ -27,10 +32,25 @@ data class ProfileSetupUiState(
     val isAutoVerified: Boolean = false,
     val allocatedNxId: String? = null
 ) {
+    val dateOfBirthIso: String?
+        get() = dateOfBirth?.let { BirthdayAgeCalculator.formatDobIso(it) }
+
+    val dobValidation: DobValidationResult?
+        get() = dateOfBirth?.let {
+            BirthdayAgeCalculator.validateDateOfBirth(it, LocalDate.now(ZoneId.systemDefault()))
+        }
+
+    val dobErrorMessage: String?
+        get() = when (val res = dobValidation) {
+            is DobValidationResult.FutureDate -> "Date of birth cannot be in the future"
+            is DobValidationResult.UnderMinimumAge -> "You must be at least ${res.minimumAge} years old"
+            is DobValidationResult.InvalidFormat -> "Please select a valid date of birth"
+            else -> null
+        }
+
     val isPhoneValid: Boolean
         get() {
             val digits = phone.replace(Regex("[^0-9]"), "")
-            // Enforce domestic Indian format if +91 or 10-digit without prefix, or international >= 10
             return if (phone.startsWith("+91") || (!phone.startsWith("+") && digits.length == 10)) {
                 val domesticDigits = if (digits.startsWith("91") && digits.length == 12) digits.drop(2) else digits
                 domesticDigits.length == 10 && domesticDigits.first() in '6'..'9'
@@ -39,20 +59,23 @@ data class ProfileSetupUiState(
             }
         }
 
+    val isDateOfBirthValid: Boolean
+        get() = dobValidation == null || dobValidation is DobValidationResult.Valid
+
     val isAgeValid: Boolean
-        get() = age.isBlank() || (age.toIntOrNull() ?: 0) >= 13
+        get() = isDateOfBirthValid && (age.isBlank() || (age.toIntOrNull() ?: 0) >= BirthdayAgeCalculator.MIN_ELIGIBLE_AGE)
 
     val isBioValid: Boolean
         get() = bio.length <= 140
 
     val isFormValid: Boolean
-        get() = name.isNotBlank() && isPhoneValid && isAgeValid && isBioValid
+        get() = name.isNotBlank() && isPhoneValid && isDateOfBirthValid && isBioValid
 }
 
 sealed interface ProfileSetupUiEvent {
     data class OnNameChanged(val name: String) : ProfileSetupUiEvent
     data class OnPhoneChanged(val phone: String) : ProfileSetupUiEvent
-    data class OnAgeChanged(val age: String) : ProfileSetupUiEvent
+    data class OnDateOfBirthSelected(val date: LocalDate?) : ProfileSetupUiEvent
     data class OnGenderChanged(val gender: String) : ProfileSetupUiEvent
     data class OnBioChanged(val bio: String) : ProfileSetupUiEvent
     data class OnAvatarChanged(val avatarPathOrUrl: String?) : ProfileSetupUiEvent
@@ -83,9 +106,25 @@ class SetupViewModel(
                 val cleaned = event.phone.take(15)
                 _uiState.update { it.copy(phone = cleaned) }
             }
-            is ProfileSetupUiEvent.OnAgeChanged -> {
-                val digitsOnly = event.age.filter { it.isDigit() }.take(3)
-                _uiState.update { it.copy(age = digitsOnly) }
+            is ProfileSetupUiEvent.OnDateOfBirthSelected -> {
+                val selected = event.date
+                val validation = selected?.let { BirthdayAgeCalculator.validateDateOfBirth(it) }
+                val computedAge = when (validation) {
+                    is DobValidationResult.Valid -> validation.exactAgeYears.toString()
+                    else -> ""
+                }
+                val validIso = if (validation is DobValidationResult.Valid && selected != null) {
+                    BirthdayAgeCalculator.formatDobIso(selected)
+                } else {
+                    null
+                }
+                authRepository.setPendingOnboardingDob(validIso)
+                _uiState.update {
+                    it.copy(
+                        dateOfBirth = selected,
+                        age = computedAge
+                    )
+                }
             }
             is ProfileSetupUiEvent.OnGenderChanged -> _uiState.update { it.copy(gender = event.gender) }
             is ProfileSetupUiEvent.OnBioChanged -> _uiState.update { it.copy(bio = event.bio.take(140)) }
@@ -111,6 +150,8 @@ class SetupViewModel(
     private fun triggerReverseVerification() {
         val state = _uiState.value
         if (!state.isFormValid) return
+        val dobIso = state.dateOfBirthIso.takeIf { state.dobValidation is DobValidationResult.Valid }
+        authRepository.setPendingOnboardingDob(dobIso)
 
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }

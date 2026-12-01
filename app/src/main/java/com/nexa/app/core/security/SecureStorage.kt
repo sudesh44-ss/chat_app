@@ -72,6 +72,28 @@ class SecureStorage internal constructor(
         return requirePrefs().getString(KEY_ACTIVE_NX_ID, null)
     }
 
+    fun savePendingOnboardingDob(dobIso: String?) {
+        val editor = requirePrefs().edit()
+        if (dobIso.isNullOrBlank()) editor.remove(KEY_PENDING_ONBOARDING_DOB)
+        else editor.putString(KEY_PENDING_ONBOARDING_DOB, dobIso.trim())
+        editor.apply()
+    }
+
+    fun getPendingOnboardingDob(): String? {
+        return requirePrefs().getString(KEY_PENDING_ONBOARDING_DOB, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun savePendingAgeSyncJson(json: String?) {
+        val editor = requirePrefs().edit()
+        if (json.isNullOrBlank()) editor.remove(KEY_PENDING_AGE_SYNC)
+        else editor.putString(KEY_PENDING_AGE_SYNC, json)
+        editor.apply()
+    }
+
+    fun getPendingAgeSyncJson(): String? {
+        return requirePrefs().getString(KEY_PENDING_AGE_SYNC, null)?.takeIf { it.isNotBlank() }
+    }
+
     fun getOrCreateDatabasePassphrase(): ByteArray {
         val existingHex = requirePrefs().getString(KEY_DB_PASSPHRASE, null)
         if (!existingHex.isNullOrBlank()) {
@@ -474,6 +496,8 @@ class SecureStorage internal constructor(
         private const val KEY_CUSTOM_BACKUP_PASSWORD = "key_custom_backup_password"
         private const val KEY_BACKUP_PASSWORD_SALT = "key_backup_password_salt"
         private const val KEY_BACKUP_PASSWORD_HASH = "key_backup_password_hash"
+        private const val KEY_PENDING_ONBOARDING_DOB = "key_pending_onboarding_dob"
+        private const val KEY_PENDING_AGE_SYNC = "key_pending_age_sync"
 
         /**
          * Keys that belong to a single authenticated session and are safe to drop

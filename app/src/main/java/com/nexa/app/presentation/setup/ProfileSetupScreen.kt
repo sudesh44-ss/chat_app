@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Person
@@ -34,6 +35,9 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -41,27 +45,34 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexa.app.core.identity.BirthdayAgeCalculator
 import com.nexa.app.core.media.ProfilePhotoOptimizer
 import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.presentation.common.avatar.NexaAvatar
@@ -338,22 +349,141 @@ fun ProfileSetupScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Age & Gender (Optional)
+            // Exact Date of Birth Selector (Dark-Slate Liquid Glass) & Live Computed Age Pill + Gender
+            var showDobPicker by remember { mutableStateOf(false) }
+            val todayMillis = remember {
+                BirthdayAgeCalculator.localDateToUtcMillis(java.time.LocalDate.now())
+            }
+            val initialDobMillis = remember(uiState.dateOfBirth) {
+                val target = uiState.dateOfBirth ?: java.time.LocalDate.now().minusYears(20)
+                BirthdayAgeCalculator.localDateToUtcMillis(target)
+            }
+            if (showDobPicker) {
+                val datePickerState = rememberDatePickerState(
+                    initialSelectedDateMillis = initialDobMillis,
+                    selectableDates = object : SelectableDates {
+                        override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                            return utcTimeMillis <= todayMillis
+                        }
+
+                        override fun isSelectableYear(year: Int): Boolean {
+                            return year <= java.time.LocalDate.now().year
+                        }
+                    }
+                )
+                DatePickerDialog(
+                    onDismissRequest = { showDobPicker = false },
+                    colors = DatePickerDefaults.colors(containerColor = Color(0xFF0F172A)),
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                val selectedMillis = datePickerState.selectedDateMillis
+                                if (selectedMillis != null) {
+                                    viewModel.onEvent(
+                                        ProfileSetupUiEvent.OnDateOfBirthSelected(
+                                            BirthdayAgeCalculator.utcMillisToLocalDate(selectedMillis)
+                                        )
+                                    )
+                                }
+                                showDobPicker = false
+                            }
+                        ) {
+                            Text("Confirm", color = Color(0xFF34D399), fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDobPicker = false }) {
+                            Text("Cancel", color = Color(0xFF94A3B8))
+                        }
+                    }
+                ) {
+                    DatePicker(
+                        state = datePickerState,
+                        colors = DatePickerDefaults.colors(
+                            containerColor = Color(0xFF0F172A),
+                            titleContentColor = Color.White,
+                            headlineContentColor = Color(0xFF34D399),
+                            weekdayContentColor = Color(0xFF94A3B8),
+                            dayContentColor = Color(0xFFE2E8F0),
+                            selectedDayContainerColor = Color(0xFF34D399),
+                            selectedDayContentColor = Color(0xFF042F2E),
+                            todayDateBorderColor = Color(0xFF34D399),
+                            todayContentColor = Color(0xFF34D399),
+                            yearContentColor = Color(0xFFE2E8F0),
+                            selectedYearContainerColor = Color(0xFF34D399),
+                            selectedYearContentColor = Color(0xFF042F2E)
+                        )
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top
             ) {
-                OutlinedTextField(
-                    value = uiState.age,
-                    onValueChange = { viewModel.onEvent(ProfileSetupUiEvent.OnAgeChanged(it)) },
-                    label = { Text("Age (13+)") },
-                    placeholder = { Text("24") },
-                    isError = !uiState.isAgeValid,
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1.15f)) {
+                    val dobText = uiState.dateOfBirth?.let {
+                        BirthdayAgeCalculator.formatDobDisplay(it)
+                    } ?: "Select Date of Birth"
+                    val dobBorderColor = when {
+                        uiState.dobErrorMessage != null -> MaterialTheme.colorScheme.error
+                        uiState.dateOfBirth != null -> Color(0x6634D399)
+                        else -> Color(0x33FFFFFF)
+                    }
+                    Surface(
+                        color = Color(0xEB0F172A),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, dobBorderColor, RoundedCornerShape(12.dp))
+                            .clickable { showDobPicker = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CalendarMonth,
+                                contentDescription = "Date of Birth",
+                                tint = Color(0xFF34D399),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = dobText,
+                                fontSize = 13.sp,
+                                color = if (uiState.dateOfBirth != null) Color.White else Color(0xFF94A3B8),
+                                fontWeight = if (uiState.dateOfBirth != null) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    if (uiState.dobErrorMessage != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = uiState.dobErrorMessage.orEmpty(),
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 11.5.sp
+                        )
+                    } else if (uiState.age.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Surface(
+                            color = Color(0x1F34D399),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.border(0.8.dp, Color(0x4D34D399), RoundedCornerShape(999.dp))
+                        ) {
+                            Text(
+                                text = "Age: ${uiState.age} years",
+                                color = Color(0xFF34D399),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
 
                 OutlinedTextField(
                     value = uiState.gender,
@@ -362,7 +492,7 @@ fun ProfileSetupScreen(
                     placeholder = { Text("Male / Female") },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1.3f)
+                    modifier = Modifier.weight(1f)
                 )
             }
 

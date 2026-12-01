@@ -368,7 +368,7 @@ class FindInChatUnitTests {
         viewModel.onEvent(ChatUiEvent.SelectDate(epochMillis))
         advanceUntilIdle()
 
-        assertEquals("No messages found on this date.", viewModel.uiState.value.errorMessage)
+        assertEquals("No messages in this chat yet.", viewModel.uiState.value.errorMessage)
         assertFalse(viewModel.uiState.value.showDatePickerDialog)
     }
 

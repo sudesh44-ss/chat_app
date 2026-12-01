@@ -58,6 +58,35 @@ class AuthRepositoryImpl(
         }
     }
 
+    override fun setPendingOnboardingDob(dobIso: String?) {
+        runCatching { secureStorage.savePendingOnboardingDob(dobIso) }
+    }
+
+    override fun getPendingOnboardingDob(): String? {
+        return runCatching { secureStorage.getPendingOnboardingDob() }.getOrNull()
+    }
+
+    override suspend fun syncAgeUpdate(
+        nxId: String,
+        age: Int,
+        dateOfBirth: String?,
+        updatedYear: Int
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val token = secureStorage.getAuthToken()
+                ?: return@withContext Result.failure(IllegalStateException("No active authentication token"))
+            apiService.updateProfileAge(
+                sessionToken = token,
+                age = age,
+                dateOfBirth = dateOfBirth,
+                updatedYear = updatedYear
+            ).getOrThrow()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     override suspend fun updateDisplayName(name: String): Result<Boolean> = withContext(Dispatchers.IO) {
         try {
             val nxId = getActiveNxId() ?: return@withContext Result.failure(IllegalStateException("No active account"))
@@ -469,6 +498,11 @@ class AuthRepositoryImpl(
             val deviceId = secureStorage.getOrCreateDeviceId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
+            val pendingDob = getPendingOnboardingDob()
+            val resolvedAge = pendingDob?.let {
+                com.nexa.app.core.identity.BirthdayAgeCalculator.calculateExactAgeFromIso(it)
+            } ?: age
+
             val req = InitiateReverseVerifyRequestDto(
                 googleUid = googleUid,
                 googleAuthToken = googleAuthToken,
@@ -477,7 +511,8 @@ class AuthRepositoryImpl(
                 name = name,
                 avatarUrl = avatarUrl,
                 gender = gender,
-                age = age,
+                age = resolvedAge,
+                dateOfBirth = pendingDob,
                 bio = bio,
                 publicKeyHex = keys.publicKeyHex,
                 deviceId = deviceId,
@@ -515,21 +550,36 @@ class AuthRepositoryImpl(
                 secureStorage.saveAvatarUrl(avatarUrl)
             }
 
+            val existingLocal = runCatching { userDao.getProfileByNxId(nxId) ?: userDao.getLocalProfile() }.getOrNull()
+            val resolvedDob = getPendingOnboardingDob() ?: existingLocal?.dateOfBirth
+            val today = java.time.LocalDate.now(java.time.ZoneId.systemDefault())
+            val resolvedAge = resolvedDob?.let {
+                com.nexa.app.core.identity.BirthdayAgeCalculator.calculateExactAgeFromIso(it, asOfDate = today)
+            } ?: age ?: existingLocal?.age
+            val resolvedYear = if (resolvedAge != null && resolvedAge > 0) {
+                today.year
+            } else {
+                existingLocal?.lastAgeUpdatedYear ?: 0
+            }
+
             val userEntity = UserEntity(
                 nxId = nxId,
                 fullName = name,
                 phoneNumber = phone,
                 email = email,
                 avatarUrl = avatarUrl,
-                age = age,
+                age = resolvedAge,
                 gender = gender,
                 bio = bio,
                 publicKeyHex = keys.publicKeyHex,
                 isVerified = true,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                dateOfBirth = resolvedDob,
+                lastAgeUpdatedYear = resolvedYear
             )
             userDao.deleteDemoProfile()
             userDao.saveUserProfile(userEntity)
+            setPendingOnboardingDob(null)
 
             Result.success(userEntity.toDomain(avatarUrl))
         } catch (e: Exception) {
@@ -557,6 +607,11 @@ class AuthRepositoryImpl(
             val deviceId = secureStorage.getOrCreateDeviceId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
+            val pendingDob = getPendingOnboardingDob()
+            val resolvedAge = pendingDob?.let {
+                com.nexa.app.core.identity.BirthdayAgeCalculator.calculateExactAgeFromIso(it)
+            } ?: age
+
             val req = com.nexa.app.data.remote.dto.FirebaseVerifyRequestDto(
                 firebaseIdToken = idToken,
                 googleAuthToken = googleAuthToken,
@@ -564,7 +619,8 @@ class AuthRepositoryImpl(
                 name = name,
                 avatarUrl = avatarUrl,
                 gender = gender,
-                age = age,
+                age = resolvedAge,
+                dateOfBirth = pendingDob,
                 bio = bio,
                 publicKeyHex = keys.publicKeyHex,
                 dhPublicKeyHex = null,
@@ -615,6 +671,11 @@ class AuthRepositoryImpl(
             val deviceId = secureStorage.getOrCreateDeviceId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
+            val pendingDob = getPendingOnboardingDob()
+            val resolvedAge = pendingDob?.let {
+                com.nexa.app.core.identity.BirthdayAgeCalculator.calculateExactAgeFromIso(it)
+            } ?: age
+
             val req = com.nexa.app.data.remote.dto.TruecallerVerifyRequestDto(
                 payload = payload,
                 signature = signature,
@@ -627,7 +688,8 @@ class AuthRepositoryImpl(
                 name = name,
                 avatarUrl = avatarUrl,
                 gender = gender,
-                age = age,
+                age = resolvedAge,
+                dateOfBirth = pendingDob,
                 bio = bio,
                 publicKeyHex = keys.publicKeyHex,
                 dhPublicKeyHex = null,
@@ -669,18 +731,36 @@ class AuthRepositoryImpl(
             }
 
             val keys = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+            val existingLocal = runCatching { userDao.getProfileByNxId(remoteDto.nxId) ?: userDao.getLocalProfile() }.getOrNull()
+            val resolvedDob = remoteDto.dateOfBirth ?: existingLocal?.dateOfBirth
+            val today = java.time.LocalDate.now(java.time.ZoneId.systemDefault())
+            val dobComputedAge = resolvedDob?.let {
+                com.nexa.app.core.identity.BirthdayAgeCalculator.calculateExactAgeFromIso(it, asOfDate = today)
+            }
+            val resolvedAge = maxOf(
+                dobComputedAge ?: 0,
+                remoteDto.age ?: 0,
+                existingLocal?.age ?: 0
+            ).takeIf { it > 0 }
+            val resolvedYear = maxOf(
+                remoteDto.lastAgeUpdatedYear,
+                existingLocal?.lastAgeUpdatedYear ?: 0,
+                if (dobComputedAge != null) today.year else 0
+            )
             val userEntity = UserEntity(
                 nxId = remoteDto.nxId,
                 fullName = remoteDto.profileName ?: "NEXA User",
                 phoneNumber = remoteDto.phoneNumber ?: "",
                 email = remoteDto.email,
                 avatarUrl = remoteDto.avatarUrl,
-                age = remoteDto.age,
+                age = resolvedAge,
                 gender = remoteDto.gender,
                 bio = remoteDto.bio,
                 publicKeyHex = remoteDto.publicKeyHex ?: keys.publicKeyHex,
                 isVerified = remoteDto.phoneVerified,
-                createdAt = if (remoteDto.createdAt > 0) remoteDto.createdAt else System.currentTimeMillis()
+                createdAt = if (remoteDto.createdAt > 0) remoteDto.createdAt else System.currentTimeMillis(),
+                dateOfBirth = resolvedDob,
+                lastAgeUpdatedYear = resolvedYear
             )
             userDao.deleteDemoProfile()
             userDao.saveUserProfile(userEntity)
@@ -770,6 +850,11 @@ class AuthRepositoryImpl(
     ): Result<UserProfile> = withContext(Dispatchers.IO) {
         try {
             val identityKeys = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+            val pendingDob = getPendingOnboardingDob()
+            val today = java.time.LocalDate.now(java.time.ZoneId.systemDefault())
+            val resolvedAge = pendingDob?.let {
+                com.nexa.app.core.identity.BirthdayAgeCalculator.calculateExactAgeFromIso(it, asOfDate = today)
+            } ?: age
 
             val response = apiService.verifyOtpAndRegister(
                 VerifyOtpRequest(
@@ -777,7 +862,8 @@ class AuthRepositoryImpl(
                     otpCode = otp,
                     publicKeyHex = identityKeys.publicKeyHex,
                     profileName = name,
-                    age = age,
+                    age = resolvedAge,
+                    dateOfBirth = pendingDob,
                     gender = gender,
                     bio = bio
                 )
@@ -791,15 +877,18 @@ class AuthRepositoryImpl(
                 nxId = response.nxId,
                 fullName = name,
                 phoneNumber = phone,
-                age = age,
+                age = resolvedAge,
                 gender = gender,
                 bio = bio,
                 publicKeyHex = identityKeys.publicKeyHex,
                 isVerified = true,
-                createdAt = response.registeredTimestamp
+                createdAt = response.registeredTimestamp,
+                dateOfBirth = pendingDob,
+                lastAgeUpdatedYear = if (resolvedAge != null && resolvedAge > 0) today.year else 0
             )
             userDao.deleteDemoProfile()
             userDao.saveUserProfile(userEntity)
+            setPendingOnboardingDob(null)
 
             secureStorage.saveAuthToken(response.sessionAuthToken)
             secureStorage.saveActiveNxId(response.nxId)
@@ -825,6 +914,10 @@ class AuthRepositoryImpl(
 
     override suspend fun clearSession() = withContext(Dispatchers.IO) {
         userDao.clearProfile()
+        runCatching {
+            secureStorage.savePendingOnboardingDob(null)
+            secureStorage.savePendingAgeSyncJson(null)
+        }
         // Credentials only: the DB passphrase, device id and identity keys must survive
         // logout so local encrypted chat history remains readable.
         secureStorage.clearSessionCredentials()

@@ -29,7 +29,7 @@ data class EncryptedEnvelope(
         return buffer.array()
     }
 
-    fun toProtobufPayload(): EncryptedMessagePayload {
+    fun toProtobufPayload(clientSeq: Long = 0L): EncryptedMessagePayload {
         val header = DoubleRatchetHeader(
             ratchetPublicKey = ephemeralPublicKey,
             previousChainLength = previousChainLength,
@@ -39,7 +39,7 @@ data class EncryptedEnvelope(
             ephemeralPublicKey = x3dhEphemeralPublicKey
         )
         return EncryptedMessagePayload(
-            conversationSeq = messageIndex.toLong(),
+            conversationSeq = if (clientSeq > 0L) clientSeq else messageIndex.toLong(),
             ciphertext = ciphertext,
             nonce = ephemeralPublicKey, // 32-byte legacy shim
             authTag = authTag,

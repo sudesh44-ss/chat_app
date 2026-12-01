@@ -25,7 +25,16 @@ data class VoicePlaybackState(
     val isPlaying: Boolean = false,
     val currentPositionMs: Long = 0L,
     val totalDurationMs: Long = 0L,
-    val speed: Float = 1.0f
+    val speed: Float = 1.0f,
+    val isCompleted: Boolean = false,
+    val chatId: String? = null,
+    val participantNxId: String? = null,
+    val peerName: String? = null,
+    val peerAvatarUrl: String? = null,
+    val isGroup: Boolean = false,
+    val isGhostChat: Boolean = false,
+    val isAudioFile: Boolean = false,
+    val trackTitle: String? = null
 )
 
 class VoiceNotePlayerManager private constructor(private val context: Context) {
@@ -53,10 +62,33 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
     private val _playbackState = MutableStateFlow(VoicePlaybackState())
     val playbackState: StateFlow<VoicePlaybackState> = _playbackState.asStateFlow()
 
-    fun playOrPause(mediaId: String, pathOrUri: String, fallbackDurationMs: Long = 0L) {
+    fun playOrPause(
+        mediaId: String,
+        pathOrUri: String,
+        fallbackDurationMs: Long = 0L,
+        chatId: String? = null,
+        participantNxId: String? = null,
+        peerName: String? = null,
+        peerAvatarUrl: String? = null,
+        isGroup: Boolean = false,
+        isGhostChat: Boolean = false,
+        isAudioFile: Boolean = false,
+        trackTitle: String? = null
+    ) {
         val current = _playbackState.value
+        val maskedGhost = isGhostChat || chatId?.startsWith("ghost_", ignoreCase = true) == true
 
         if (current.activeMediaId == mediaId && mediaPlayer != null) {
+            _playbackState.value = current.copy(
+                chatId = if (maskedGhost) null else (chatId ?: current.chatId),
+                participantNxId = if (maskedGhost) null else (participantNxId ?: current.participantNxId),
+                peerName = if (maskedGhost) null else (peerName ?: current.peerName),
+                peerAvatarUrl = if (maskedGhost) null else (peerAvatarUrl ?: current.peerAvatarUrl),
+                isGroup = isGroup || current.isGroup,
+                isGhostChat = maskedGhost || current.isGhostChat,
+                isAudioFile = isAudioFile || current.isAudioFile,
+                trackTitle = if (maskedGhost) null else (trackTitle ?: current.trackTitle)
+            )
             if (current.isPlaying) {
                 pause()
             } else {
@@ -66,10 +98,34 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
         }
 
         // Switching to a different voice note or starting fresh
-        startNewPlayback(mediaId, pathOrUri, fallbackDurationMs)
+        startNewPlayback(
+            mediaId = mediaId,
+            pathOrUri = pathOrUri,
+            fallbackDurationMs = fallbackDurationMs,
+            chatId = chatId,
+            participantNxId = participantNxId,
+            peerName = peerName,
+            peerAvatarUrl = peerAvatarUrl,
+            isGroup = isGroup,
+            isGhostChat = maskedGhost,
+            isAudioFile = isAudioFile,
+            trackTitle = trackTitle
+        )
     }
 
-    private fun startNewPlayback(mediaId: String, pathOrUri: String, fallbackDurationMs: Long) {
+    private fun startNewPlayback(
+        mediaId: String,
+        pathOrUri: String,
+        fallbackDurationMs: Long,
+        chatId: String?,
+        participantNxId: String?,
+        peerName: String?,
+        peerAvatarUrl: String?,
+        isGroup: Boolean,
+        isGhostChat: Boolean,
+        isAudioFile: Boolean,
+        trackTitle: String?
+    ) {
         stopInternal()
 
         try {
@@ -112,13 +168,23 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
                 isPlaying = true,
                 currentPositionMs = player.currentPosition.toLong(),
                 totalDurationMs = detectedDuration,
-                speed = speed
+                speed = speed,
+                isCompleted = false,
+                chatId = if (isGhostChat) null else chatId,
+                participantNxId = if (isGhostChat) null else participantNxId,
+                peerName = if (isGhostChat) null else peerName,
+                peerAvatarUrl = if (isGhostChat) null else peerAvatarUrl,
+                isGroup = isGroup,
+                isGhostChat = isGhostChat,
+                isAudioFile = isAudioFile,
+                trackTitle = if (isGhostChat) null else trackTitle
             )
 
             player.setOnCompletionListener {
                 _playbackState.value = _playbackState.value.copy(
                     isPlaying = false,
-                    currentPositionMs = 0L
+                    currentPositionMs = 0L,
+                    isCompleted = true
                 )
                 progressJob?.cancel()
                 abandonAudioFocus()
@@ -152,7 +218,10 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
                 requestAudioFocus()
                 applySpeed(player, _playbackState.value.speed)
                 player.start()
-                _playbackState.value = _playbackState.value.copy(isPlaying = true)
+                _playbackState.value = _playbackState.value.copy(
+                    isPlaying = true,
+                    isCompleted = false
+                )
                 startProgressPolling()
             }
         } catch (e: Exception) {
@@ -171,7 +240,10 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
             } else {
                 player.seekTo(clamped.toInt())
             }
-            _playbackState.value = current.copy(currentPositionMs = clamped)
+            _playbackState.value = current.copy(
+                currentPositionMs = clamped,
+                isCompleted = false
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Error seeking player to $positionMs", e)
         }

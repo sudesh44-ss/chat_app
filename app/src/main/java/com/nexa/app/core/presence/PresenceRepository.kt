@@ -166,5 +166,11 @@ class DefaultPresenceRepository private constructor() : PresenceRepository {
                 instance ?: DefaultPresenceRepository().also { instance = it }
             }
         }
+
+        fun resetForTests() {
+            synchronized(this) {
+                instance = null
+            }
+        }
     }
 }

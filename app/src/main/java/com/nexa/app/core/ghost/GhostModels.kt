@@ -20,6 +20,8 @@ data class GhostMessage(
     val fileName: String? = null,
     val fileSizeBytes: Long = 0L,
     val timestamp: Long = System.currentTimeMillis(),
+    val clientSeq: Long = 0L,
+    val prevMessageId: String? = null,
     val isOutgoing: Boolean,
     val status: MessageStatus = MessageStatus.SENT,
     val isMediaDownloaded: Boolean = false, // Auto-download OFF by default in Ghost Chat

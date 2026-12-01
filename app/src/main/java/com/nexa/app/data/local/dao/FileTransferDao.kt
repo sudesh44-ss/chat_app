@@ -19,6 +19,34 @@ interface FileTransferDao {
     @Query("UPDATE file_transfers SET status = :status WHERE transferId = :transferId")
     suspend fun updateStatus(transferId: Long, status: String): Int
 
+    @Query("""
+        UPDATE file_transfers
+        SET transferStage = :stage, progressPercent = :progressPercent,
+            transferredBytes = :transferredBytes, status = :status
+        WHERE transferId = :transferId
+    """)
+    suspend fun updateStageProgress(
+        transferId: Long,
+        stage: String,
+        progressPercent: Int,
+        transferredBytes: Long,
+        status: String
+    ): Int
+
+    @Query("""
+        UPDATE file_transfers
+        SET transferStage = :stage, scanProgressPercent = :scanProgressPercent, progressPercent = :scanProgressPercent
+        WHERE transferId = :transferId
+    """)
+    suspend fun updateScanProgress(
+        transferId: Long,
+        stage: String,
+        scanProgressPercent: Int
+    ): Int
+
+    @Query("UPDATE file_transfers SET transferStage = :stage WHERE transferId = :transferId")
+    suspend fun updateTransferStage(transferId: Long, stage: String): Int
+
     @Query("UPDATE file_transfers SET localUri = :localUri, status = :status WHERE transferId = :transferId")
     suspend fun updateLocalUriAndStatus(transferId: Long, localUri: String, status: String): Int
 
@@ -43,6 +71,7 @@ interface FileTransferDao {
     @Query("""
         UPDATE file_transfers
         SET localUri = :localUri, status = 'COMPLETED', securityState = 'RELEASED',
+            transferStage = 'VERIFIED_COMPLETE', progressPercent = 100, transferredBytes = fileSizeBytes,
             isExplicitlyAccepted = 1, quarantinePath = NULL
         WHERE transferId = :transferId AND isIncoming = 1
           AND ((status = 'SCAN_PASSED' AND scanResult = 'SAFE')
@@ -62,10 +91,10 @@ interface FileTransferDao {
     @Query("SELECT * FROM file_transfers WHERE transferId = :transferId LIMIT 1")
     fun observeTransfer(transferId: Long): Flow<TransferEntity?>
 
-    @Query("SELECT * FROM file_transfers WHERE conversationId = :conversationId ORDER BY timestamp DESC")
+    @Query("SELECT * FROM file_transfers WHERE conversationId = :conversationId ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq DESC, timestamp DESC")
     fun observeTransfersForConversation(conversationId: String): Flow<List<TransferEntity>>
 
-    @Query("SELECT * FROM file_transfers WHERE conversationId = :conversationId ORDER BY timestamp DESC")
+    @Query("SELECT * FROM file_transfers WHERE conversationId = :conversationId ORDER BY CASE WHEN clientSeq > 0 THEN 0 ELSE 1 END ASC, clientSeq DESC, timestamp DESC")
     suspend fun getTransfersForConversation(conversationId: String): List<TransferEntity>
 
     @Query("DELETE FROM file_transfers WHERE transferId = :transferId")

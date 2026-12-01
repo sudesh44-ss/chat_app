@@ -26,7 +26,8 @@ enum class PacketType(val value: Int) {
     PACKET_GHOST_MSG(20),
     PACKET_GHOST_TYPING(21),
     PACKET_GHOST_RECEIPT(22),
-    PACKET_GHOST_SCREENSHOT(23);
+    PACKET_GHOST_SCREENSHOT(23),
+    PACKET_NORMAL_SCREENSHOT(24);
 
     companion object {
         fun fromValue(v: Int): PacketType = entries.find { it.value == v } ?: PACKET_UNKNOWN

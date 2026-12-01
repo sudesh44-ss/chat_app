@@ -19,6 +19,7 @@ import com.nexa.app.data.local.preferences.TransportRouteMode
 import com.nexa.app.data.local.preferences.TypingPrivacyMode
 import com.nexa.app.domain.manager.ScheduledMessageManager
 import com.nexa.app.domain.model.Message
+import com.nexa.app.domain.model.MessageStatus
 import com.nexa.app.domain.model.MessageType
 import com.nexa.app.domain.model.ScheduledMessage
 import com.nexa.app.core.sms.SmsComposerRequest
@@ -33,7 +34,9 @@ import com.nexa.app.domain.model.TransportType
 import com.nexa.app.domain.repository.ChatRepository
 import com.nexa.app.domain.repository.ContactRepository
 import com.nexa.app.domain.repository.MediaProcessingRepository
+import com.nexa.app.domain.repository.P2PTransferRepository
 import com.nexa.app.domain.repository.VideoSendMode
+import com.nexa.app.presentation.chat.components.ForwardTargetItem
 import com.nexa.app.presentation.chat.components.PinDuration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,8 +47,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -60,6 +65,12 @@ data class TranscodeState(
     val progressPercent: Int = 0,
     val currentUri: Uri? = null
 )
+
+sealed interface ForwardPayload {
+    data class TextMessage(val message: Message) : ForwardPayload
+    data class MediaTransfer(val transfer: com.nexa.app.data.local.entity.TransferEntity) : ForwardPayload
+    data class MultiSelection(val messages: List<Message>) : ForwardPayload
+}
 
 data class VideoReadyForTransfer(
     val conversationId: String,
@@ -102,6 +113,8 @@ data class ChatUiState(
     // Pinned messages state
     val pinnedMessages: List<Message> = emptyList(),
     val currentPinnedIndex: Int = 0,
+    val activePinCursorIndex: Int = 0,
+    val showAllPinsSheet: Boolean = false,
     val highlightedMessageId: String? = null,
     val showPinDurationDialog: Boolean = false,
     val candidateMessageToPin: Message? = null,
@@ -109,6 +122,8 @@ data class ChatUiState(
     val selectedMessageForAction: Message? = null,
     // Reply to message state
     val replyingToMessage: Message? = null,
+    val restoredReplyTitle: String? = null,
+    val restoredReplySnippet: String? = null,
     // Scheduled messages state
     val scheduledMessages: List<ScheduledMessage> = emptyList(),
     val showScheduleDialog: Boolean = false,
@@ -120,6 +135,7 @@ data class ChatUiState(
     val isSearching: Boolean = false,
     val searchMatchIndex: Int = 0,
     val showDatePickerDialog: Boolean = false,
+    val dateJumpNotice: String? = null,
     // Encrypted SMS fallback (Module 3)
     val smsFallback: SmsFallbackUiState = SmsFallbackUiState(),
     val smsFallbackState: SmsFallbackState? = null,
@@ -134,7 +150,12 @@ data class ChatUiState(
     val replyPermission: String = com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE,
     val isSendLockedForNonAdmin: Boolean = false,
     val isReplyLockedForNonAdmin: Boolean = false,
-    val groupMemberCount: Int = 0
+    val groupMemberCount: Int = 0,
+    // Unified Forward Picker state
+    val showForwardPicker: Boolean = false,
+    val pendingForwardPayload: ForwardPayload? = null,
+    val forwardTargets: List<ForwardTargetItem> = emptyList(),
+    val selectedForwardTargetIds: Set<String> = emptySet()
 )
 
 sealed interface ChatUiEvent {
@@ -177,12 +198,15 @@ sealed interface ChatUiEvent {
     data class RequestUnpinMessage(val message: Message) : ChatUiEvent
     data object DismissPinDurationDialog : ChatUiEvent
     data object OnPinnedBannerClicked : ChatUiEvent
+    data class JumpToPinnedMessage(val packetId: String) : ChatUiEvent
+    data class SetAllPinsSheetVisible(val visible: Boolean) : ChatUiEvent
     data object DismissPinLimitSnackbar : ChatUiEvent
     data class SetSelectedMessageForAction(val message: Message?) : ChatUiEvent
 
-    // Reply-to-message events
+    // Reply-to-message & Draft events
     data class SetReplyingMessage(val message: Message?) : ChatUiEvent
     data object CancelReply : ChatUiEvent
+    data object FlushDraft : ChatUiEvent
     data class HighlightMessage(val packetId: String) : ChatUiEvent
 
     // Scheduled message events
@@ -200,6 +224,7 @@ sealed interface ChatUiEvent {
     data class SelectSearchResult(val message: Message) : ChatUiEvent
     data class SetDatePickerVisible(val visible: Boolean) : ChatUiEvent
     data class SelectDate(val epochDayMillis: Long) : ChatUiEvent
+    data object DismissDateJumpNotice : ChatUiEvent
 
     // GIF, Meme & Media messaging events
     data class SendGifMeme(val content: String, val messageType: MessageType = MessageType.GIF) : ChatUiEvent
@@ -233,6 +258,12 @@ sealed interface ChatUiEvent {
         val durationMs: Long,
         val waveform: List<Float> = emptyList()
     ) : ChatUiEvent
+
+    // Unified Forward Picker events
+    data class OpenForwardPicker(val payload: ForwardPayload) : ChatUiEvent
+    data class UpdateForwardSelection(val selectedConversationIds: Set<String>) : ChatUiEvent
+    data object DismissForwardPicker : ChatUiEvent
+    data class ConfirmForward(val selectedTargets: List<ForwardTargetItem>) : ChatUiEvent
 }
 
 class ChatViewModel(
@@ -246,12 +277,17 @@ class ChatViewModel(
     private val chatDao: com.nexa.app.data.local.dao.ChatDao? = null,
     private val chatMemberDao: com.nexa.app.data.local.dao.ChatMemberDao? = null,
     private val userDao: com.nexa.app.data.local.dao.UserDao? = null,
-    private val messageStatusDao: com.nexa.app.data.local.dao.MessageStatusDao? = null
+    private val messageStatusDao: com.nexa.app.data.local.dao.MessageStatusDao? = null,
+    private val p2pTransferRepository: P2PTransferRepository? = null,
+    private val pendingForwardStateStore: com.nexa.app.core.forwarding.PendingForwardStateStore? = null,
+    private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
     companion object {
         private const val TAG = "ChatViewModel"
     }
+
+    private val draftWriteMutex = kotlinx.coroutines.sync.Mutex()
 
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -265,6 +301,9 @@ class ChatViewModel(
     private val _smsComposerRequests = MutableSharedFlow<SmsComposerRequest>(extraBufferCapacity = 4)
     val smsComposerRequests: SharedFlow<SmsComposerRequest> = _smsComposerRequests.asSharedFlow()
 
+    private val _forwardConfirmationFlow = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val forwardConfirmationFlow: SharedFlow<String> = _forwardConfirmationFlow.asSharedFlow()
+
     private var messagesJob: Job? = null
     private var connectionJob: Job? = null
     private var transportHandoffJob: Job? = null
@@ -276,6 +315,8 @@ class ChatViewModel(
     private var scheduledMessagesJob: Job? = null
     private var searchJob: Job? = null
     private var draftSaveJob: Job? = null
+    private var dateJumpNoticeJob: Job? = null
+    private var highlightJob: Job? = null
     private var blockStatusJob: Job? = null
     private var isCurrentlyTypingSent = false
     private var lastTypingSentMs: Long = 0L
@@ -422,35 +463,40 @@ class ChatViewModel(
                 it.copy(selectedMessageForAction = event.message)
             }
             is ChatUiEvent.OnPinnedBannerClicked -> {
-                val pinned = _uiState.value.pinnedMessages
-                if (pinned.isNotEmpty()) {
-                    val curr = _uiState.value.currentPinnedIndex.coerceIn(0, pinned.lastIndex)
-                    val targetMsg = pinned[curr]
-                    val nextIndex = (curr + 1) % pinned.size
-                    _uiState.update {
-                        it.copy(
-                            highlightedMessageId = targetMsg.packetId,
-                            currentPinnedIndex = nextIndex
-                        )
-                    }
-                    viewModelScope.launch {
-                        kotlinx.coroutines.delay(1200)
-                        _uiState.update { current ->
-                            if (current.highlightedMessageId == targetMsg.packetId) {
-                                current.copy(highlightedMessageId = null)
-                            } else current
-                        }
-                    }
-                }
+                handlePinnedJump()
+            }
+            is ChatUiEvent.JumpToPinnedMessage -> {
+                handlePinnedJump(explicitPacketId = event.packetId)
+            }
+            is ChatUiEvent.SetAllPinsSheetVisible -> {
+                _uiState.update { it.copy(showAllPinsSheet = event.visible) }
             }
             is ChatUiEvent.SetReplyingMessage -> {
                 if (_uiState.value.isReplyLockedForNonAdmin && event.message != null) {
                     _uiState.update { it.copy(errorMessage = "Only group admins can reply to messages in this group.") }
                 } else {
-                    _uiState.update { it.copy(replyingToMessage = event.message) }
+                    val preview = event.message?.let { resolveReplyPreview(it) }
+                    _uiState.update {
+                        it.copy(
+                            replyingToMessage = event.message,
+                            restoredReplyTitle = preview?.first,
+                            restoredReplySnippet = preview?.second
+                        )
+                    }
+                    flushDraftNow()
                 }
             }
-            is ChatUiEvent.CancelReply -> _uiState.update { it.copy(replyingToMessage = null) }
+            is ChatUiEvent.CancelReply -> {
+                _uiState.update {
+                    it.copy(
+                        replyingToMessage = null,
+                        restoredReplyTitle = null,
+                        restoredReplySnippet = null
+                    )
+                }
+                flushDraftNow()
+            }
+            is ChatUiEvent.FlushDraft -> flushDraftNow()
             is ChatUiEvent.HighlightMessage -> highlightMessage(event.packetId)
 
             // Scheduled message events
@@ -515,6 +561,10 @@ class ChatViewModel(
             }
             is ChatUiEvent.SetDatePickerVisible -> _uiState.update { it.copy(showDatePickerDialog = event.visible) }
             is ChatUiEvent.SelectDate -> handleDateSelected(event.epochDayMillis)
+            is ChatUiEvent.DismissDateJumpNotice -> {
+                dateJumpNoticeJob?.cancel()
+                _uiState.update { it.copy(dateJumpNotice = null) }
+            }
 
             // GIF, Meme & Reactions
             is ChatUiEvent.SendGifMeme -> sendGifMeme(event.content, event.messageType)
@@ -548,13 +598,35 @@ class ChatViewModel(
             is ChatUiEvent.UnblockContact -> unblockCurrentContact()
             is ChatUiEvent.SetBlockDialogVisible -> _uiState.update { it.copy(showBlockContactDialog = event.visible) }
             is ChatUiEvent.SetUnblockDialogVisible -> _uiState.update { it.copy(showUnblockContactDialog = event.visible) }
+
+            // Unified Forward Picker events
+            is ChatUiEvent.OpenForwardPicker -> openForwardPicker(event.payload)
+            is ChatUiEvent.UpdateForwardSelection -> updateForwardSelection(event.selectedConversationIds)
+            is ChatUiEvent.DismissForwardPicker -> dismissForwardPicker()
+            is ChatUiEvent.ConfirmForward -> {
+                val payload = _uiState.value.pendingForwardPayload
+                pendingForwardStateStore?.clearPendingForward()
+                _uiState.update {
+                    it.copy(
+                        showForwardPicker = false,
+                        pendingForwardPayload = null,
+                        selectedForwardTargetIds = emptySet()
+                    )
+                }
+                if (payload != null && event.selectedTargets.isNotEmpty()) {
+                    viewModelScope.launch {
+                        forwardItemsToTargets(event.selectedTargets, payload)
+                    }
+                }
+            }
         }
     }
 
     private fun highlightMessage(packetId: String) {
+        highlightJob?.cancel()
         _uiState.update { it.copy(highlightedMessageId = packetId) }
-        viewModelScope.launch {
-            kotlinx.coroutines.delay(1500)
+        highlightJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(1200)
             _uiState.update { current ->
                 if (current.highlightedMessageId == packetId) {
                     current.copy(highlightedMessageId = null)
@@ -596,20 +668,63 @@ class ChatViewModel(
         val convId = _uiState.value.conversationId
         if (convId.isBlank()) return
         val zoneId = java.time.ZoneId.systemDefault()
-        val instant = java.time.Instant.ofEpochMilli(epochDayMillis)
-        val localDate = instant.atZone(zoneId).toLocalDate()
-        val startOfDay = localDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
-        val endOfDay = localDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
 
         _uiState.update { it.copy(showDatePickerDialog = false) }
         viewModelScope.launch {
-            val firstMessage = chatRepository.getFirstMessageOnDate(convId, startOfDay, endOfDay)
-            if (firstMessage != null) {
-                _uiState.update { it.copy(isSearchActive = false) }
-                _navigateToMessageFlow.emit(firstMessage.packetId)
-                highlightMessage(firstMessage.packetId)
-            } else {
-                _uiState.update { it.copy(errorMessage = "No messages found on this date.") }
+            val messages = _uiState.value.messages.ifEmpty {
+                runCatching { chatRepository.getMessages(convId).firstOrNull().orEmpty() }
+                    .getOrDefault(emptyList())
+            }
+            val transfers = runCatching {
+                p2pTransferRepository?.observeTransfersForConversation(convId)?.firstOrNull().orEmpty()
+            }.getOrDefault(emptyList())
+
+            when (
+                val resolution = ChatDateSearchResolver.resolveNearestDateTargetFromEpochMillis(
+                    epochMillis = epochDayMillis,
+                    messages = messages,
+                    transfers = transfers,
+                    zoneId = zoneId
+                )
+            ) {
+                is DateSearchResolution.EmptyChat -> {
+                    dateJumpNoticeJob?.cancel()
+                    _uiState.update {
+                        it.copy(
+                            dateJumpNotice = null,
+                            errorMessage = "No messages in this chat yet."
+                        )
+                    }
+                }
+                is DateSearchResolution.Matched -> {
+                    val notice = if (resolution.isExactMatch) {
+                        null
+                    } else {
+                        ChatDateSearchResolver.formatJumpPillMessage(
+                            selectedDate = resolution.selectedDate,
+                            matchedDate = resolution.matchedDate
+                        )
+                    }
+                    dateJumpNoticeJob?.cancel()
+                    _uiState.update {
+                        it.copy(
+                            isSearchActive = false,
+                            dateJumpNotice = notice
+                        )
+                    }
+                    if (notice != null) {
+                        dateJumpNoticeJob = viewModelScope.launch {
+                            kotlinx.coroutines.delay(3500)
+                            _uiState.update { current ->
+                                if (current.dateJumpNotice == notice) {
+                                    current.copy(dateJumpNotice = null)
+                                } else current
+                            }
+                        }
+                    }
+                    _navigateToMessageFlow.emit(resolution.targetId)
+                    highlightMessage(resolution.targetId)
+                }
             }
         }
     }
@@ -707,20 +822,51 @@ class ChatViewModel(
 
         viewModelScope.launch {
             try {
-                val draft = chatRepository.getDraft(event.conversationId)
-                if (draft != null && draft.draftText.isNotBlank()) {
-                    _uiState.update { it.copy(inputText = draft.draftText) }
+                if (!isGhostConversation(event.conversationId)) {
+                    val draft = chatRepository.getDraft(event.conversationId)
+                    if (draft != null && (draft.draftText.isNotBlank() || !draft.replyToMessageId.isNullOrBlank())) {
+                        val restoredReply = buildRestoredReplyMessage(
+                            conversationId = event.conversationId,
+                            participantNxId = event.participantNxId,
+                            draft = draft
+                        )
+                        _uiState.update { state ->
+                            state.copy(
+                                inputText = if (draft.draftText.isNotBlank()) draft.draftText else state.inputText,
+                                replyingToMessage = restoredReply ?: state.replyingToMessage,
+                                restoredReplyTitle = draft.replyPreviewTitle ?: state.restoredReplyTitle,
+                                restoredReplySnippet = draft.replyPreviewSnippet ?: state.restoredReplySnippet
+                            )
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to restore draft: ${e.message}")
             }
         }
 
+        viewModelScope.launch {
+            restorePendingForwardIfPresent(event.conversationId, _uiState.value.messages)
+        }
+
         messagesJob?.cancel()
         messagesJob = viewModelScope.launch {
             try {
                 chatRepository.getMessages(event.conversationId).collect { list ->
-                    _uiState.update { it.copy(messages = list) }
+                    _uiState.update { current ->
+                        val pendingReplyId = current.replyingToMessage?.packetId
+                        val resolvedReply = if (!pendingReplyId.isNullOrBlank()) {
+                            list.firstOrNull { it.packetId == pendingReplyId } ?: current.replyingToMessage
+                        } else {
+                            current.replyingToMessage
+                        }
+                        current.copy(messages = list, replyingToMessage = resolvedReply)
+                    }
+                    if (!_uiState.value.showForwardPicker &&
+                        pendingForwardStateStore?.getPendingForward(event.conversationId) != null
+                    ) {
+                        restorePendingForwardIfPresent(event.conversationId, list)
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error collecting messages for ${event.conversationId}", e)
@@ -785,15 +931,174 @@ class ChatViewModel(
             try {
                 chatRepository.clearExpiredPins(conversationId)
                 chatRepository.getPinnedMessages(conversationId).collect { pinned ->
+                    val now = System.currentTimeMillis()
+                    val validPins = pruneInvalidPins(pinned, now)
                     _uiState.update { current ->
-                        val newIndex = if (pinned.isNotEmpty()) current.currentPinnedIndex.coerceIn(0, pinned.lastIndex) else 0
-                        current.copy(pinnedMessages = pinned, currentPinnedIndex = newIndex)
+                        val newIndex = if (validPins.isNotEmpty()) current.activePinCursorIndex.coerceIn(0, validPins.lastIndex) else 0
+                        current.copy(
+                            pinnedMessages = validPins,
+                            currentPinnedIndex = newIndex,
+                            activePinCursorIndex = newIndex
+                        )
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error observing pinned messages for $conversationId", e)
             }
         }
+    }
+
+    private fun isPinValidAt(message: Message, nowMillis: Long): Boolean {
+        if (message.isDeleted) return false
+        val expiresAt = message.pinnedExpiresAt
+        if (expiresAt != null && expiresAt <= nowMillis) return false
+        return true
+    }
+
+    private fun pruneInvalidPins(pins: List<Message>, nowMillis: Long): List<Message> {
+        return pins.filter { isPinValidAt(it, nowMillis) }.take(4)
+    }
+
+    private fun handlePinnedJump(explicitPacketId: String? = null) {
+        val convId = _uiState.value.conversationId
+        val peerId = _uiState.value.participantNxId
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val initialPins = _uiState.value.pinnedMessages
+            if (initialPins.isEmpty()) return@launch
+
+            val staleIds = initialPins.filter { !isPinValidAt(it, now) }.map { it.packetId }.toMutableSet()
+            var remainingValid = pruneInvalidPins(initialPins, now)
+
+            if (staleIds.isNotEmpty() && convId.isNotBlank()) {
+                runCatching { chatRepository.clearExpiredPins(convId) }
+                for (staleId in staleIds) {
+                    runCatching { chatRepository.unpinMessage(staleId, convId, peerId) }
+                }
+            }
+
+            if (remainingValid.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        pinnedMessages = emptyList(),
+                        currentPinnedIndex = 0,
+                        activePinCursorIndex = 0,
+                        showAllPinsSheet = false
+                    )
+                }
+                return@launch
+            }
+
+            var cursor = if (explicitPacketId != null) {
+                remainingValid.indexOfFirst { it.packetId == explicitPacketId }.takeIf { it >= 0 }
+                    ?: _uiState.value.activePinCursorIndex.coerceIn(0, remainingValid.lastIndex)
+            } else {
+                _uiState.value.activePinCursorIndex.coerceIn(0, remainingValid.lastIndex)
+            }
+
+            while (remainingValid.isNotEmpty()) {
+                val safeCursor = cursor.coerceIn(0, remainingValid.lastIndex)
+                val targetPin = remainingValid[safeCursor]
+
+                // Ensure older history (e.g., 7+ days ago) is paged into memory before scrolling
+                var loadedMessages = _uiState.value.messages
+                val inMemory = loadedMessages.firstOrNull { it.packetId == targetPin.packetId }
+                val targetFromHistory = if (inMemory != null) {
+                    inMemory
+                } else {
+                    val expanded = if (convId.isNotBlank()) {
+                        withContext(ioDispatcher) {
+                            runCatching { chatRepository.loadMessagesUntilId(convId, targetPin.packetId) }
+                                .getOrDefault(emptyList())
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    if (expanded.isNotEmpty()) {
+                        loadedMessages = (expanded + loadedMessages)
+                            .distinctBy { it.packetId }
+                            .filter { !it.isDeleted }
+                            .sortedWith(
+                                compareBy<Message>(
+                                    { if (it.clientSeq > 0L) 0 else 1 },
+                                    { it.clientSeq },
+                                    { it.timestamp },
+                                    { it.localSequence }
+                                )
+                            )
+                        _uiState.update { it.copy(messages = loadedMessages) }
+                    }
+                    expanded.firstOrNull { it.packetId == targetPin.packetId }
+                        ?: loadedMessages.firstOrNull { it.packetId == targetPin.packetId }
+                        ?: runCatching {
+                            withContext(ioDispatcher) { chatRepository.getMessageById(targetPin.packetId) }
+                        }.getOrNull()
+                }
+
+                // Prune if target message was deleted or removed from history
+                val currentNow = System.currentTimeMillis()
+                val isTargetDeletedOrMissing = targetFromHistory == null || !isPinValidAt(targetFromHistory, currentNow)
+                if (isTargetDeletedOrMissing) {
+                    if (convId.isNotBlank()) {
+                        runCatching { chatRepository.unpinMessage(targetPin.packetId, convId, peerId) }
+                    }
+                    remainingValid = remainingValid.filterNot { it.packetId == targetPin.packetId }
+                    if (remainingValid.isEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                pinnedMessages = emptyList(),
+                                currentPinnedIndex = 0,
+                                activePinCursorIndex = 0,
+                                showAllPinsSheet = false
+                            )
+                        }
+                        return@launch
+                    }
+                    cursor = safeCursor % remainingValid.size
+                    continue
+                }
+
+                val nextIndex = (safeCursor + 1) % remainingValid.size
+                _uiState.update {
+                    it.copy(
+                        pinnedMessages = remainingValid,
+                        currentPinnedIndex = nextIndex,
+                        activePinCursorIndex = nextIndex,
+                        showAllPinsSheet = false
+                    )
+                }
+                highlightMessage(targetPin.packetId)
+                _navigateToMessageFlow.emit(targetPin.packetId)
+                return@launch
+            }
+        }
+    }
+
+    private fun evaluateChatPresenceUiState(
+        record: com.nexa.app.core.presence.PeerPresenceRecord,
+        isTyping: Boolean,
+        current: ChatUiState,
+        myNxId: String,
+        isContact: Boolean
+    ): com.nexa.app.core.presence.PeerPresenceUiState {
+        val viewerReciprocityAllows = (chatPrivacyPrefs?.showOnlineStatus ?: true) &&
+            (chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE) != OnlinePrivacyMode.NOBODY
+        val canPeerAllow = com.nexa.app.core.presence.PresencePolicyEvaluator.canViewerSeeOnlineStatus(
+            showOnlineStatus = record.showOnlineStatus,
+            mode = record.onlinePrivacyMode,
+            viewerNxId = myNxId,
+            isViewerInContacts = isContact,
+            selectedAllowedNxIds = record.allowedViewerNxIds
+        )
+        return com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
+            isPeerOnline = record.isOnline,
+            isPeerTyping = isTyping,
+            canViewOnline = canPeerAllow && viewerReciprocityAllows,
+            offlineMode = record.offlineMode,
+            peerDisplayName = current.participantName.ifBlank { current.participantNxId },
+            isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
+            isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
+        )
     }
 
     private fun observeTyping(conversationId: String) {
@@ -806,24 +1111,15 @@ class ChatViewModel(
                     if (targetNxId.isNotBlank()) {
                         com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerTyping(targetNxId, isTyping)
                     }
-                    val myNxId = withContext(Dispatchers.IO) { userDao?.getLocalProfile()?.nxId }.orEmpty()
-                    val isContact = withContext(Dispatchers.IO) { contactRepository?.getContact(targetNxId) != null }
+                    val myNxId = if (userDao != null) withContext(Dispatchers.IO) { userDao.getLocalProfile()?.nxId }.orEmpty() else ""
+                    val isContact = if (contactRepository != null && targetNxId.isNotBlank()) {
+                        withContext(Dispatchers.IO) { contactRepository.getContact(targetNxId) != null }
+                    } else {
+                        false
+                    }
                     _uiState.update { current ->
-                        val effectiveName = current.participantName.ifBlank { targetNxId }
                         val record = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().getPeerPresence(targetNxId)
-                        val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
-                            actualOnline = record.isOnline,
-                            isTyping = isTyping,
-                            showOnlineStatus = record.showOnlineStatus,
-                            onlinePrivacyMode = record.onlinePrivacyMode,
-                            viewerNxId = myNxId,
-                            isViewerInContacts = isContact,
-                            selectedAllowedNxIds = record.allowedViewerNxIds,
-                            offlineMode = record.offlineMode,
-                            peerDisplayName = effectiveName,
-                            isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
-                            isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
-                        )
+                        val presenceUi = evaluateChatPresenceUiState(record, isTyping, current, myNxId, isContact)
                         current.copy(
                             isPeerTyping = isTyping,
                             isPeerOnline = presenceUi.isGreenDotVisible,
@@ -837,21 +1133,8 @@ class ChatViewModel(
                                 com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerTyping(targetNxId, false)
                             }
                             _uiState.update { current ->
-                                val effectiveName = current.participantName.ifBlank { targetNxId }
                                 val record = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().getPeerPresence(targetNxId)
-                                val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
-                                    actualOnline = record.isOnline,
-                                    isTyping = false,
-                                    showOnlineStatus = record.showOnlineStatus,
-                                    onlinePrivacyMode = record.onlinePrivacyMode,
-                                    viewerNxId = myNxId,
-                                    isViewerInContacts = isContact,
-                                    selectedAllowedNxIds = record.allowedViewerNxIds,
-                                    offlineMode = record.offlineMode,
-                                    peerDisplayName = effectiveName,
-                                    isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
-                                    isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
-                                )
+                                val presenceUi = evaluateChatPresenceUiState(record, false, current, myNxId, isContact)
                                 current.copy(
                                     isPeerTyping = false,
                                     isPeerOnline = presenceUi.isGreenDotVisible,
@@ -871,38 +1154,45 @@ class ChatViewModel(
         presenceJob?.cancel()
         if (participantNxId.isBlank()) return
         presenceJob = viewModelScope.launch {
+            val myNxId = if (userDao != null) withContext(Dispatchers.IO) { userDao.getLocalProfile()?.nxId }.orEmpty() else ""
+            val isContact = if (contactRepository != null) {
+                withContext(Dispatchers.IO) { contactRepository.getContact(participantNxId) != null }
+            } else {
+                false
+            }
             launch {
                 chatRepository.getPresenceEvents().collect { (nxId, isOnline) ->
                     if (nxId == participantNxId) {
-                        com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerPresence(
-                            peerNxId = nxId,
-                            isOnline = isOnline
-                        )
+                        val repo = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
+                        val existing = repo.getPeerPresence(nxId)
+                        if (existing.isOnline != isOnline) {
+                            repo.updatePeerPresence(
+                                peerNxId = nxId,
+                                isOnline = isOnline,
+                                offlineMode = existing.offlineMode,
+                                showOnlineStatus = existing.showOnlineStatus,
+                                onlinePrivacyMode = existing.onlinePrivacyMode,
+                                allowedViewerNxIds = existing.allowedViewerNxIds
+                            )
+                        }
+                        val updatedRecord = repo.getPeerPresence(nxId).copy(isOnline = isOnline)
+                        _uiState.update { current ->
+                            val presenceUi = evaluateChatPresenceUiState(updatedRecord, current.isPeerTyping || updatedRecord.isTyping, current, myNxId, isContact)
+                            current.copy(
+                                isPeerOnline = presenceUi.isGreenDotVisible,
+                                isPeerTyping = presenceUi.isTyping,
+                                peerPresenceUiState = presenceUi
+                            )
+                        }
                     }
                 }
             }
             launch {
-                val myNxId = withContext(Dispatchers.IO) { userDao?.getLocalProfile()?.nxId }.orEmpty()
-                val isContact = withContext(Dispatchers.IO) { contactRepository?.getContact(participantNxId) != null }
                 com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
                     .observePeerPresence(participantNxId)
                     .collect { record ->
                         _uiState.update { current ->
-                            val effectiveName = current.participantName.ifBlank { participantNxId }
-                            val isTypingNow = current.isPeerTyping || record.isTyping
-                            val presenceUi = com.nexa.app.core.presence.PresencePolicyEvaluator.evaluatePeerPresence(
-                                actualOnline = record.isOnline,
-                                isTyping = isTypingNow,
-                                showOnlineStatus = record.showOnlineStatus,
-                                onlinePrivacyMode = record.onlinePrivacyMode,
-                                viewerNxId = myNxId,
-                                isViewerInContacts = isContact,
-                                selectedAllowedNxIds = record.allowedViewerNxIds,
-                                offlineMode = record.offlineMode,
-                                peerDisplayName = effectiveName,
-                                isNearbyMesh = current.selectedRouteMode == TransportRouteMode.MESH,
-                                isEncryptedSms = current.selectedRouteMode == TransportRouteMode.SMS
-                            )
+                            val presenceUi = evaluateChatPresenceUiState(record, record.isTyping, current, myNxId, isContact)
                             current.copy(
                                 isPeerOnline = presenceUi.isGreenDotVisible,
                                 isPeerTyping = presenceUi.isTyping,
@@ -977,8 +1267,6 @@ class ChatViewModel(
         connectionJob = viewModelScope.launch {
             chatRepository.getConnectionState().collect { state ->
                 val isConnected = state is ConnectionState.Connected
-                val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
-                val showOnlineStatus = chatPrivacyPrefs?.showOnlineStatus ?: true
 
                 if (isConnected) {
                     // Instant Internet Binding: Cancel any pending fallback downgrade timer immediately
@@ -991,11 +1279,9 @@ class ChatViewModel(
                         } else {
                             current.selectedTransport
                         }
-                        val canView = showOnlineStatus && presenceMode != OnlinePrivacyMode.NOBODY
                         current.copy(
                             connectionState = state,
-                            selectedTransport = updatedTransport,
-                            isPeerOnline = if (canView) current.isPeerOnline else false
+                            selectedTransport = updatedTransport
                         )
                     }
                 } else {
@@ -1015,9 +1301,19 @@ class ChatViewModel(
                                 } else {
                                     current.selectedTransport
                                 }
+                                val offlineUi = com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
+                                    isPeerOnline = false,
+                                    isPeerTyping = false,
+                                    canViewOnline = false,
+                                    peerDisplayName = current.participantName.ifBlank { current.participantNxId },
+                                    isNearbyMesh = updatedTransport == TransportType.DTN_MESH,
+                                    isEncryptedSms = updatedTransport == TransportType.DATA_SMS
+                                )
                                 current.copy(
                                     selectedTransport = updatedTransport,
-                                    isPeerOnline = false
+                                    isPeerOnline = false,
+                                    isPeerTyping = false,
+                                    peerPresenceUiState = offlineUi
                                 )
                             }
                         }
@@ -1031,12 +1327,24 @@ class ChatViewModel(
         val boundedText = SafeMessageParser.sanitizeInputText(text)
         _uiState.update { it.copy(inputText = boundedText) }
 
-        val convId = _uiState.value.conversationId
-        if (convId.isNotBlank()) {
+        val stateSnapshot = _uiState.value
+        val convId = stateSnapshot.conversationId
+        if (convId.isNotBlank() && !isGhostConversation(convId)) {
             draftSaveJob?.cancel()
             draftSaveJob = viewModelScope.launch {
-                kotlinx.coroutines.delay(500)
-                chatRepository.saveDraft(convId, boundedText)
+                kotlinx.coroutines.delay(250)
+                draftWriteMutex.withLock {
+                    val latest = _uiState.value
+                    if (latest.conversationId == convId) {
+                        persistDraftSnapshot(
+                            conversationId = convId,
+                            draftText = latest.inputText,
+                            replyMessage = latest.replyingToMessage,
+                            replyTitle = latest.restoredReplyTitle,
+                            replySnippet = latest.restoredReplySnippet
+                        )
+                    }
+                }
             }
         }
 
@@ -1381,7 +1689,15 @@ class ChatViewModel(
         }
 
         val replyTarget = state.replyingToMessage
-        _uiState.update { it.copy(inputText = "", replyingToMessage = null, selectedTransport = effectiveTransport) }
+        _uiState.update {
+            it.copy(
+                inputText = "",
+                replyingToMessage = null,
+                restoredReplyTitle = null,
+                restoredReplySnippet = null,
+                selectedTransport = effectiveTransport
+            )
+        }
         NexaTelemetryEngine.recordMessageSent(effectiveTransport)
 
         val convId = state.conversationId
@@ -1588,7 +1904,14 @@ class ChatViewModel(
         }
         if (state.participantNxId.isBlank()) return
         val replyTarget = state.replyingToMessage
-        _uiState.update { it.copy(replyingToMessage = null) }
+        _uiState.update {
+            it.copy(
+                replyingToMessage = null,
+                restoredReplyTitle = null,
+                restoredReplySnippet = null
+            )
+        }
+        flushDraftNow()
         viewModelScope.launch {
             chatRepository.sendMediaMessage(
                 recipientNxId = state.participantNxId,
@@ -1608,7 +1931,14 @@ class ChatViewModel(
         }
         if (state.participantNxId.isBlank()) return
         val replyTarget = state.replyingToMessage
-        _uiState.update { it.copy(replyingToMessage = null) }
+        _uiState.update {
+            it.copy(
+                replyingToMessage = null,
+                restoredReplyTitle = null,
+                restoredReplySnippet = null
+            )
+        }
+        flushDraftNow()
         viewModelScope.launch {
             chatRepository.sendMediaMessage(
                 recipientNxId = state.participantNxId,
@@ -1650,5 +1980,468 @@ class ChatViewModel(
         viewModelScope.launch {
             chatRepository.starMessage(message.packetId, !message.isStarred)
         }
+    }
+
+    /**
+     * Loads all active unblocked 1-to-1 personal chats and groups from the user's Chat List,
+     * resolves 3-tier display names, live presence green-dot state, group member counts, and
+     * Admins-Only group posting locks, then opens the Forward recipient picker sheet.
+     */
+    fun openForwardPicker(payload: ForwardPayload) {
+        val convId = _uiState.value.conversationId
+        if (convId.isNotBlank() && !isGhostConversation(convId)) {
+            val messageIds = when (payload) {
+                is ForwardPayload.TextMessage -> listOf(payload.message.packetId)
+                is ForwardPayload.MultiSelection -> payload.messages.map { it.packetId }
+                is ForwardPayload.MediaTransfer -> emptyList()
+            }
+            val transferIds = when (payload) {
+                is ForwardPayload.MediaTransfer -> listOf(payload.transfer.transferId)
+                else -> emptyList()
+            }
+            pendingForwardStateStore?.savePendingForward(
+                sourceChatId = convId,
+                forwardedMessageIds = messageIds,
+                forwardedTransferIds = transferIds,
+                selectedTargetChatIds = emptyList(),
+                isGhostChat = false
+            )
+        }
+        viewModelScope.launch {
+            val loadedTargets = loadForwardTargets()
+            _uiState.update {
+                it.copy(
+                    forwardTargets = loadedTargets,
+                    pendingForwardPayload = payload,
+                    selectedForwardTargetIds = emptySet(),
+                    showForwardPicker = true
+                )
+            }
+        }
+    }
+
+    private fun updateForwardSelection(selectedIds: Set<String>) {
+        _uiState.update { it.copy(selectedForwardTargetIds = selectedIds) }
+        val convId = _uiState.value.conversationId
+        if (convId.isNotBlank() && !isGhostConversation(convId)) {
+            pendingForwardStateStore?.updateSelectedTargets(
+                sourceChatId = convId,
+                selectedTargetChatIds = selectedIds.toList(),
+                isGhostChat = false
+            )
+        }
+    }
+
+    private fun dismissForwardPicker() {
+        pendingForwardStateStore?.clearPendingForward()
+        _uiState.update {
+            it.copy(
+                showForwardPicker = false,
+                pendingForwardPayload = null,
+                selectedForwardTargetIds = emptySet()
+            )
+        }
+    }
+
+    private suspend fun restorePendingForwardIfPresent(
+        conversationId: String,
+        loadedMessages: List<Message>
+    ) {
+        val store = pendingForwardStateStore ?: return
+        if (conversationId.isBlank() || isGhostConversation(conversationId)) return
+        val pending = store.getPendingForward(conversationId) ?: return
+
+        val restoredPayload: ForwardPayload? = when {
+            pending.forwardedTransferIds.isNotEmpty() -> {
+                val transferId = pending.forwardedTransferIds.first()
+                val transfer = runCatching {
+                    p2pTransferRepository?.observeTransfer(transferId)?.firstOrNull()
+                }.getOrNull()
+                transfer?.let { ForwardPayload.MediaTransfer(it) }
+            }
+            pending.forwardedMessageIds.isNotEmpty() -> {
+                val msgsById = loadedMessages.associateBy { it.packetId }
+                val matched = pending.forwardedMessageIds.mapNotNull { msgsById[it] }
+                when {
+                    matched.size > 1 -> ForwardPayload.MultiSelection(matched)
+                    matched.size == 1 -> ForwardPayload.TextMessage(matched.first())
+                    else -> null
+                }
+            }
+            else -> null
+        }
+
+        if (restoredPayload == null) return
+        val loadedTargets = loadForwardTargets()
+        val validTargetIds = loadedTargets.map { it.conversationId }.toSet()
+        val restoredSelection = pending.selectedTargetChatIds.filter { it in validTargetIds }.toSet()
+        _uiState.update {
+            it.copy(
+                forwardTargets = loadedTargets,
+                pendingForwardPayload = restoredPayload,
+                selectedForwardTargetIds = restoredSelection,
+                showForwardPicker = true
+            )
+        }
+    }
+
+    private fun isGhostConversation(conversationId: String): Boolean {
+        return conversationId.startsWith("ghost_", ignoreCase = true)
+    }
+
+    private fun resolveReplyPreview(message: Message): Pair<String, String> {
+        val title = if (message.isOutgoing) {
+            "You"
+        } else {
+            _uiState.value.participantName.ifBlank { message.senderNxId }
+        }
+        val snippet = when (message.messageType) {
+            MessageType.IMAGE -> "Photo"
+            MessageType.VIDEO -> "Video"
+            MessageType.VOICE, MessageType.AUDIO -> "Voice message"
+            MessageType.GIF -> "GIF"
+            MessageType.MEME -> "Meme"
+            MessageType.DOCUMENT, MessageType.FILE -> message.plainTextContent.ifBlank { "Document" }
+            else -> message.plainTextContent.ifBlank { message.replyToSnippet.orEmpty() }
+        }
+        return title to snippet
+    }
+
+    private fun buildRestoredReplyMessage(
+        conversationId: String,
+        participantNxId: String,
+        draft: com.nexa.app.data.local.entity.ChatDraftEntity
+    ): Message? {
+        val replyId = draft.replyToMessageId?.takeIf { it.isNotBlank() } ?: return null
+        val existing = _uiState.value.messages.firstOrNull { it.packetId == replyId }
+        if (existing != null) return existing
+        val isOutgoing = draft.replyPreviewTitle.equals("You", ignoreCase = true)
+        return Message(
+            packetId = replyId,
+            conversationId = conversationId,
+            senderNxId = if (isOutgoing) "me" else participantNxId,
+            recipientNxId = if (isOutgoing) participantNxId else "me",
+            plainTextContent = draft.replyPreviewSnippet.orEmpty(),
+            status = MessageStatus.SENT,
+            timestamp = draft.updatedAt,
+            isOutgoing = isOutgoing,
+            replyToSnippet = draft.replyPreviewSnippet
+        )
+    }
+
+    fun flushDraftNow(fromOnCleared: Boolean = false) {
+        val state = _uiState.value
+        val convId = state.conversationId
+        if (convId.isBlank() || isGhostConversation(convId)) return
+        draftSaveJob?.cancel()
+        if (fromOnCleared) {
+            val draftText = state.inputText
+            val replyMsg = state.replyingToMessage
+            val replyTitle = state.restoredReplyTitle
+            val replySnippet = state.restoredReplySnippet
+            kotlinx.coroutines.CoroutineScope(ioDispatcher + kotlinx.coroutines.SupervisorJob()).launch {
+                draftWriteMutex.withLock {
+                    persistDraftSnapshot(
+                        conversationId = convId,
+                        draftText = draftText,
+                        replyMessage = replyMsg,
+                        replyTitle = replyTitle,
+                        replySnippet = replySnippet
+                    )
+                }
+            }
+        } else {
+            viewModelScope.launch {
+                draftWriteMutex.withLock {
+                    val latest = _uiState.value
+                    if (latest.conversationId == convId) {
+                        persistDraftSnapshot(
+                            conversationId = convId,
+                            draftText = latest.inputText,
+                            replyMessage = latest.replyingToMessage,
+                            replyTitle = latest.restoredReplyTitle,
+                            replySnippet = latest.restoredReplySnippet
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun persistDraftSnapshot(
+        conversationId: String,
+        draftText: String,
+        replyMessage: Message?,
+        replyTitle: String?,
+        replySnippet: String?
+    ) {
+        if (conversationId.isBlank() || isGhostConversation(conversationId)) return
+        val replyId = replyMessage?.packetId?.takeIf { it.isNotBlank() }
+        if (draftText.isBlank() && replyId == null) {
+            chatRepository.clearDraft(conversationId)
+            return
+        }
+        val resolvedPreview = replyMessage?.let { resolveReplyPreview(it) }
+        val finalTitle = replyTitle?.takeIf { it.isNotBlank() } ?: resolvedPreview?.first
+        val finalSnippet = replySnippet?.takeIf { it.isNotBlank() } ?: resolvedPreview?.second
+        chatRepository.saveDraftWithReplyPreview(
+            conversationId = conversationId,
+            draftText = draftText,
+            replyToMessageId = replyId,
+            replyPreviewTitle = finalTitle,
+            replyPreviewSnippet = finalSnippet
+        )
+    }
+
+    override fun onCleared() {
+        flushDraftNow(fromOnCleared = true)
+        super.onCleared()
+    }
+
+    suspend fun loadForwardTargets(): List<ForwardTargetItem> = withContext(ioDispatcher) {
+        val conversations = runCatching {
+            chatRepository.getConversations().firstOrNull().orEmpty()
+        }.getOrDefault(emptyList())
+
+        val myProfile = runCatching { userDao?.getLocalProfile() }.getOrNull()
+        val myNxId = myProfile?.nxId.orEmpty()
+        val presenceRepo = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
+        val viewerReciprocityAllows = (chatPrivacyPrefs?.showOnlineStatus ?: true) &&
+            (chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE) != OnlinePrivacyMode.NOBODY
+
+        val sorted = conversations
+            .filter { !it.isArchived }
+            .sortedWith(
+                compareByDescending<com.nexa.app.domain.model.ChatConversation> { it.isPinned }
+                    .thenBy { it.pinPosition }
+                    .thenByDescending { it.lastMessageTimestamp }
+                    .thenBy { it.conversationId }
+            )
+
+        val result = ArrayList<ForwardTargetItem>(sorted.size)
+        for (conv in sorted) {
+            if (!conv.isGroup) {
+                val isBlocked = runCatching {
+                    contactRepository?.isUserBlocked(conv.participantNxId)
+                        ?: chatRepository.isUserBlocked(conv.participantNxId)
+                }.getOrDefault(false)
+                if (isBlocked) continue
+
+                val contact = runCatching { contactRepository?.getContact(conv.participantNxId) }.getOrNull()
+                val resolvedName = contact?.effectiveDisplayName?.takeIf { it.isNotBlank() }
+                    ?: conv.participantName.takeIf { it.isNotBlank() }
+                    ?: conv.participantNxId
+                val avatarUrl = contact?.effectiveAvatarUrl ?: conv.avatarUrl
+
+                val record = presenceRepo.getPeerPresence(conv.participantNxId)
+                val canPeerAllow = com.nexa.app.core.presence.PresencePolicyEvaluator.canViewerSeeOnlineStatus(
+                    showOnlineStatus = record.showOnlineStatus,
+                    mode = record.onlinePrivacyMode,
+                    viewerNxId = myNxId,
+                    isViewerInContacts = (contact != null),
+                    selectedAllowedNxIds = record.allowedViewerNxIds
+                )
+                val displayPresence = com.nexa.app.core.presence.PresencePolicyEvaluator.resolvePresenceDisplay(
+                    isPeerOnline = record.isOnline,
+                    isPeerTyping = record.isTyping,
+                    canViewOnline = canPeerAllow && viewerReciprocityAllows,
+                    offlineMode = record.offlineMode,
+                    peerDisplayName = resolvedName
+                )
+
+                result.add(
+                    ForwardTargetItem(
+                        conversationId = conv.conversationId,
+                        targetNxId = conv.participantNxId,
+                        displayName = resolvedName,
+                        avatarUrl = avatarUrl,
+                        isGroup = false,
+                        memberCount = 0,
+                        isPinned = conv.isPinned,
+                        lastMessageTimestamp = conv.lastMessageTimestamp,
+                        isOnline = displayPresence.isGreenDotVisible,
+                        isOnlineGreenDotVisible = displayPresence.isGreenDotVisible,
+                        isTyping = displayPresence.isTyping,
+                        isPostingRestricted = false
+                    )
+                )
+            } else {
+                val chatRow = runCatching {
+                    chatDao?.getChatById(conv.conversationId) ?: chatDao?.getChatByParticipant(conv.participantNxId)
+                }.getOrNull()
+                val sendPerm = chatRow?.sendPermission ?: com.nexa.app.core.group.GroupConfig.PERMISSION_EVERYONE
+                val myMember = if (myNxId.isNotBlank()) {
+                    runCatching { chatMemberDao?.getMember(conv.conversationId, myNxId) }.getOrNull()
+                } else {
+                    null
+                }
+                val isAdmin = myMember?.role == com.nexa.app.core.group.GroupConfig.ROLE_ADMIN
+                val activeMembers = runCatching { chatMemberDao?.getActiveMembers(conv.conversationId).orEmpty() }.getOrDefault(emptyList())
+                val memberCount = if (activeMembers.isNotEmpty()) activeMembers.size else 4
+                val isRestricted = sendPerm == com.nexa.app.core.group.GroupConfig.PERMISSION_ADMINS_ONLY && !isAdmin
+                val groupTitle = conv.title?.takeIf { it.isNotBlank() }
+                    ?: chatRow?.title?.takeIf { it.isNotBlank() }
+                    ?: conv.participantName.takeIf { it.isNotBlank() }
+                    ?: "Group Chat"
+
+                result.add(
+                    ForwardTargetItem(
+                        conversationId = conv.conversationId,
+                        targetNxId = conv.participantNxId.ifBlank { conv.conversationId },
+                        displayName = groupTitle,
+                        avatarUrl = conv.avatarUrl ?: chatRow?.avatarUrl,
+                        isGroup = true,
+                        memberCount = memberCount,
+                        isPinned = conv.isPinned,
+                        lastMessageTimestamp = conv.lastMessageTimestamp,
+                        isOnline = false,
+                        isOnlineGreenDotVisible = false,
+                        isTyping = false,
+                        isPostingRestricted = isRestricted,
+                        restrictionLabel = if (isRestricted) "Only admins can send messages" else null
+                    )
+                )
+            }
+        }
+        result
+    }
+
+    /**
+     * Forwards the given [payload] to every permitted target in [targets], preserving E2EE,
+     * `isForwarded = true`, per-chat monotonic `clientSeq`, FIFO ordering, and Group Admins-Only locks.
+     *
+     * Returns the count of chats/groups successfully dispatched to.
+     */
+    suspend fun forwardItemsToTargets(
+        targets: List<ForwardTargetItem>,
+        payload: ForwardPayload
+    ): Int = withContext(ioDispatcher) {
+        val allowedTargets = targets.filter { !it.isPostingRestricted }
+        if (allowedTargets.isEmpty()) return@withContext 0
+
+        var successCount = 0
+        val effectiveTransport = _uiState.value.selectedTransport
+
+        for (target in allowedTargets) {
+            // Double-check live group admin permission lock before dispatching
+            if (target.isGroup && chatDao != null) {
+                val chatRow = runCatching { chatDao.getChatById(target.conversationId) }.getOrNull()
+                if (chatRow?.sendPermission == com.nexa.app.core.group.GroupConfig.PERMISSION_ADMINS_ONLY) {
+                    val myNxId = runCatching { userDao?.getLocalProfile()?.nxId }.getOrNull().orEmpty()
+                    val role = if (myNxId.isNotBlank()) {
+                        runCatching { chatMemberDao?.getMember(target.conversationId, myNxId)?.role }.getOrNull()
+                    } else null
+                    if (role != com.nexa.app.core.group.GroupConfig.ROLE_ADMIN) {
+                        Log.w(TAG, "Skipped forwarding to Admins-Only group ${target.conversationId}")
+                        continue
+                    }
+                }
+            }
+
+            val forwardedToThisTarget = when (payload) {
+                is ForwardPayload.TextMessage -> forwardSingleMessageToTarget(payload.message, target, effectiveTransport)
+                is ForwardPayload.MultiSelection -> {
+                    var allOk = payload.messages.isNotEmpty()
+                    for (msg in payload.messages) {
+                        if (!forwardSingleMessageToTarget(msg, target, effectiveTransport)) {
+                            allOk = false
+                        }
+                    }
+                    allOk
+                }
+                is ForwardPayload.MediaTransfer -> forwardTransferToTarget(payload.transfer, target)
+            }
+            if (forwardedToThisTarget) {
+                successCount++
+            }
+        }
+
+        if (successCount > 0) {
+            val confirmation = if (successCount == 1 && allowedTargets.size == 1) {
+                "Forwarded to ${allowedTargets.first().displayName}"
+            } else {
+                "Forwarded to $successCount chats"
+            }
+            _forwardConfirmationFlow.tryEmit(confirmation)
+        }
+        successCount
+    }
+
+    private suspend fun forwardSingleMessageToTarget(
+        msg: Message,
+        target: ForwardTargetItem,
+        transport: TransportType
+    ): Boolean {
+        return when (msg.messageType) {
+            MessageType.VOICE, MessageType.AUDIO -> {
+                val meta = com.nexa.app.core.audio.VoiceNoteMetadata.fromMessage(msg)
+                if (meta.filePath.isBlank()) return false
+                chatRepository.sendMediaMessage(
+                    recipientNxId = target.targetNxId,
+                    localPath = meta.filePath,
+                    messageType = msg.messageType,
+                    caption = "",
+                    replyToMessageId = null,
+                    durationMs = meta.durationMs,
+                    waveform = meta.waveform,
+                    isForwarded = true
+                ).isSuccess
+            }
+            MessageType.GIF, MessageType.MEME, MessageType.IMAGE, MessageType.VIDEO -> {
+                val content = msg.plainTextContent.trim()
+                if (content.startsWith("/") || content.startsWith("content://") || content.startsWith("file://")) {
+                    chatRepository.sendMediaMessage(
+                        recipientNxId = target.targetNxId,
+                        localPath = content,
+                        messageType = msg.messageType,
+                        caption = "",
+                        replyToMessageId = null,
+                        isForwarded = true
+                    ).isSuccess
+                } else {
+                    chatRepository.sendMessage(
+                        recipientNxId = target.targetNxId,
+                        text = msg.plainTextContent,
+                        transport = transport,
+                        destinationPhone = null,
+                        replyToMessageId = null,
+                        isScheduledDispatch = false,
+                        isForwarded = true
+                    ).isSuccess
+                }
+            }
+            else -> {
+                chatRepository.sendMessage(
+                    recipientNxId = target.targetNxId,
+                    text = msg.plainTextContent,
+                    transport = transport,
+                    destinationPhone = null,
+                    replyToMessageId = null,
+                    isScheduledDispatch = false,
+                    isForwarded = true
+                ).isSuccess
+            }
+        }
+    }
+
+    private suspend fun forwardTransferToTarget(
+        transfer: com.nexa.app.data.local.entity.TransferEntity,
+        target: ForwardTargetItem
+    ): Boolean {
+        val repo = p2pTransferRepository ?: return false
+        val pathOrUri = transfer.localUri.ifBlank { transfer.quarantinePath.orEmpty() }
+        if (pathOrUri.isBlank()) return false
+        val normalized = if (pathOrUri.startsWith("/")) "file://$pathOrUri" else pathOrUri
+        val parsedUri = runCatching { Uri.parse(normalized) }.getOrNull() ?: return false
+        return repo.initiateTransfer(
+            conversationId = target.conversationId,
+            recipientNxId = target.targetNxId,
+            fileUri = parsedUri,
+            fileName = transfer.fileName,
+            fileSizeBytes = transfer.fileSizeBytes,
+            caption = transfer.caption,
+            isOriginalQuality = true,
+            isForwarded = true
+        ).isSuccess
     }
 }

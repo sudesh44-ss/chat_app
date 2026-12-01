@@ -5,6 +5,7 @@ import com.nexa.app.core.security.SecurityScanResult
 import com.nexa.app.data.local.entity.TransferEntity
 import com.nexa.app.data.remote.signaling.SignalingMessage
 import com.nexa.app.core.security.ReleaseAuthorization
+import com.nexa.app.domain.model.MediaTransferUiState
 
 data class PendingFilePreview(
     val conversationId: String,
@@ -18,6 +19,7 @@ data class PendingFilePreview(
 
 data class TransferUiState(
     val conversationTransfers: List<TransferEntity> = emptyList(),
+    val transferProgressStates: Map<Long, MediaTransferUiState> = emptyMap(),
     val incomingOffer: SignalingMessage.OfferTransfer? = null,
     val transferSpeeds: Map<Long, Double> = emptyMap(), // transferId -> MB/s
     val transferEtas: Map<Long, Long> = emptyMap(),      // transferId -> ETA in seconds
@@ -55,6 +57,7 @@ sealed interface TransferUiEvent {
     ) : TransferUiEvent
     data class PauseTransfer(val transferId: Long) : TransferUiEvent
     data class ResumeTransfer(val transferId: Long) : TransferUiEvent
+    data class RetryTransfer(val transferId: Long) : TransferUiEvent
     data class CancelTransfer(val transferId: Long) : TransferUiEvent
     data class ShredQuarantine(val transferId: Long) : TransferUiEvent
     data object ClearIncomingOffer : TransferUiEvent

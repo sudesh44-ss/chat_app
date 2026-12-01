@@ -21,12 +21,14 @@ import com.nexa.app.core.security.SecureStorage
 import com.nexa.app.data.local.dao.ChatDao
 import com.nexa.app.data.local.dao.ChatDraftDao
 import com.nexa.app.data.local.dao.ContactDao
+import com.nexa.app.data.local.dao.getAllContactsList
 import com.nexa.app.data.local.dao.MessageAttachmentDao
 import com.nexa.app.data.local.dao.MessageDao
 import com.nexa.app.data.local.dao.MessageReactionDao
 import com.nexa.app.data.local.dao.UserDao
 import com.nexa.app.data.local.entity.ChatDraftEntity
 import com.nexa.app.data.local.entity.ChatEntity
+import com.nexa.app.data.local.entity.ContactStatus
 import com.nexa.app.data.local.entity.MessageAttachmentEntity
 import com.nexa.app.data.local.entity.MessageEntity
 import com.nexa.app.data.local.entity.MessageReactionEntity
@@ -46,7 +48,9 @@ import com.nexa.app.domain.repository.DtnRepository
 import kotlinx.coroutines.CoroutineScope
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +58,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -62,6 +67,10 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import com.nexa.app.core.transport.NexaUniversalTransportIngest
 import com.nexa.app.core.transport.TransportMedium
+import com.nexa.app.core.ordering.ChatOutboxQueueManager
+import com.nexa.app.core.ordering.IncomingSequenceReorderBuffer
+import com.nexa.app.core.ordering.OrderedIncomingItem
+import com.nexa.app.data.local.entity.ReorderBufferEntity
 
 class ChatRepositoryImpl(
     private val messageDao: MessageDao,
@@ -80,7 +89,9 @@ class ChatRepositoryImpl(
     private val chatDraftDao: ChatDraftDao? = null,
     private val messageReactionDao: MessageReactionDao? = null,
     private val messageAttachmentDao: MessageAttachmentDao? = null,
-    private val conversationPreferences: ConversationPreferences? = null
+    private val conversationPreferences: ConversationPreferences? = null,
+    private val outboxQueueManager: ChatOutboxQueueManager = ChatOutboxQueueManager(),
+    private val incomingReorderBuffer: IncomingSequenceReorderBuffer? = null
 ) : ChatRepository {
 
     var universalTransportIngest: NexaUniversalTransportIngest? = null
@@ -93,8 +104,14 @@ class ChatRepositoryImpl(
     private val _typingFlow = MutableSharedFlow<Pair<String, Boolean>>(extraBufferCapacity = 32)
     private val _presenceFlow = MutableSharedFlow<Pair<String, Boolean>>(extraBufferCapacity = 32)
     private val pendingWirePackets = ConcurrentHashMap<String, NexaWirePacket>()
+    private val typingExpiryJobs = ConcurrentHashMap<String, Job>()
 
     init {
+        incomingReorderBuffer?.registerDefaultCommitHandler(ReorderBufferEntity.TYPE_MESSAGE) { item ->
+            if (item is OrderedIncomingItem.MessageItem && universalTransportIngest == null) {
+                commitOrderedIncomingMessage(item)
+            }
+        }
         observeIncomingPackets()
         observeConnectionState()
     }
@@ -107,6 +124,23 @@ class ChatRepositoryImpl(
                 emit(emptyList())
             }
             .flowOn(Dispatchers.IO)
+    }
+
+    override suspend fun loadMessagesUntilId(
+        conversationId: String,
+        targetPacketId: String
+    ): List<Message> = withContext(Dispatchers.IO) {
+        val allLoaded = messageDao.getMessagesFlow(conversationId).firstOrNull().orEmpty()
+            .map { it.toDomain() }
+        if (allLoaded.any { it.packetId == targetPacketId }) {
+            return@withContext allLoaded
+        }
+        val target = messageDao.getMessageByPacketId(targetPacketId)?.toDomain()
+        if (target != null && !target.isDeleted) {
+            (listOf(target) + allLoaded).distinctBy { it.packetId }
+        } else {
+            allLoaded
+        }
     }
 
     override fun getConversations(): Flow<List<ChatConversation>> {
@@ -141,6 +175,24 @@ class ChatRepositoryImpl(
         destinationPhone: String?,
         replyToMessageId: String?,
         isScheduledDispatch: Boolean
+    ): Result<Message> = sendMessage(
+        recipientNxId = recipientNxId,
+        text = text,
+        transport = transport,
+        destinationPhone = destinationPhone,
+        replyToMessageId = replyToMessageId,
+        isScheduledDispatch = isScheduledDispatch,
+        isForwarded = false
+    )
+
+    override suspend fun sendMessage(
+        recipientNxId: String,
+        text: String,
+        transport: TransportType,
+        destinationPhone: String?,
+        replyToMessageId: String?,
+        isScheduledDispatch: Boolean,
+        isForwarded: Boolean
     ): Result<Message> = withContext(Dispatchers.IO) {
         try {
             val myNxId = getMyNxId()
@@ -158,18 +210,12 @@ class ChatRepositoryImpl(
                 }
             }
 
-            val payloadToEncrypt = com.nexa.app.core.util.SafeMessageParser.formatOutgoingPayload(
-                text = text,
-                replyToMessageId = replyToMessageId,
-                replyToSenderNxId = replyToSender,
-                replyToSnippet = replyToSnippet
-            )
-
             // Intercept Demo Conversations for safe local-only development testing
             if (recipientNxId.startsWith("NX-DEMO")) {
                 val existingChat = chatDao.getChatByParticipant(recipientNxId)
                 val targetConvId = existingChat?.conversationId ?: deriveConversationId(myNxId, recipientNxId)
                 val targetName = existingChat?.participantName ?: recipientNxId
+                val allocated = outboxQueueManager.allocateSequenceOnly(targetConvId, packetId)
                 val nextSeq = messageDao.getNextLocalSequence(targetConvId)
                 val demoMsg = MessageEntity(
                     packetId = packetId,
@@ -184,7 +230,10 @@ class ChatRepositoryImpl(
                     replyToMessageId = replyToMessageId,
                     replyToSenderNxId = replyToSender,
                     replyToSnippet = replyToSnippet,
-                    localSequence = nextSeq
+                    localSequence = nextSeq,
+                    clientSeq = allocated.clientSeq,
+                    prevMessageId = allocated.prevMessageId,
+                    isForwarded = isForwarded
                 )
                 messageDao.insertMessage(demoMsg)
                 chatDraftDao?.deleteDraft(targetConvId)
@@ -220,7 +269,11 @@ class ChatRepositoryImpl(
                 return@withContext Result.success(demoMsg.toDomain())
             }
 
-            val conversationId = deriveConversationId(myNxId, recipientNxId)
+            val existingGroupOrChat = chatDao.getChatById(recipientNxId) ?: chatDao.getChatByParticipant(recipientNxId)
+            val isGroupChat = existingGroupOrChat?.chatType == "GROUP" ||
+                recipientNxId.contains("group", ignoreCase = true) ||
+                recipientNxId.startsWith("GRP-", ignoreCase = true)
+            val conversationId = existingGroupOrChat?.conversationId ?: deriveConversationId(myNxId, recipientNxId)
 
             // Blocking Enforcement: Drop outgoing messages if recipient is blocked by user
             if (contactDao?.isUserBlocked(recipientNxId) == true) {
@@ -228,174 +281,197 @@ class ChatRepositoryImpl(
                 return@withContext Result.failure(IllegalStateException("You blocked this contact. Unblock to send messages."))
             }
 
-            // 1. Ensure conversation exists in local vault
-            createOrGetConversation(recipientNxId)
-
-            // 2. Insert into local SQLCipher Room DB with status PENDING (Outbox Pattern)
-            val nextSeq = messageDao.getNextLocalSequence(conversationId)
-            val messageEntity = MessageEntity(
-                packetId = packetId,
-                conversationId = conversationId,
-                senderNxId = myNxId,
-                recipientNxId = recipientNxId,
-                plainTextContent = text,
-                status = MessageStatus.PENDING.name,
-                timestamp = timestamp,
-                isOutgoing = true,
-                transportType = transport.name,
-                replyToMessageId = replyToMessageId,
-                replyToSenderNxId = replyToSender,
-                replyToSnippet = replyToSnippet,
-                localSequence = nextSeq
-            )
-            messageDao.insertMessage(messageEntity)
-            chatDraftDao?.deleteDraft(conversationId)
-
-            // Critical Rule: Scheduled Message Must Remain the Last Message
-            // When a normal outgoing message is committed, automatically cancel all active pending schedules in this chat
-            if (!isScheduledDispatch) {
-                try {
-                    scheduledMessageManager?.cancelPendingSchedulesForChat(conversationId)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to cancel pending schedules for chat $conversationId: ${e.message}")
-                }
+            // 1. Ensure conversation exists in local vault before queueing
+            if (!isGroupChat) {
+                createOrGetConversation(recipientNxId)
             }
 
-            // Update conversation snippet preserving pin/archive/mute metadata
-            val updated = chatDao.updateLastMessage(
+            // 2. Strict Per-Chat FIFO Reservation + Single-Lane Outbox Dispatch
+            lateinit var messageEntity: MessageEntity
+            val dispatchResult: Result<Message> = outboxQueueManager.reserveAndEnqueue(
                 conversationId = conversationId,
-                text = text,
-                timestamp = timestamp,
-                lastMessageId = packetId,
-                lastSenderNxId = myNxId
-            )
-            if (updated == 0) {
-                chatDao.upsertChat(
-                    ChatEntity(
+                messageId = packetId,
+                onReserved = { allocated ->
+                    val nextSeq = messageDao.getNextLocalSequence(conversationId)
+                    messageEntity = MessageEntity(
+                        packetId = packetId,
                         conversationId = conversationId,
-                        participantNxId = recipientNxId,
-                        participantName = recipientNxId,
-                        lastMessageText = text,
-                        lastMessageTimestamp = timestamp,
+                        senderNxId = myNxId,
+                        recipientNxId = recipientNxId,
+                        plainTextContent = text,
+                        status = MessageStatus.PENDING.name,
+                        timestamp = timestamp,
+                        isOutgoing = true,
+                        transportType = transport.name,
+                        replyToMessageId = replyToMessageId,
+                        replyToSenderNxId = replyToSender,
+                        replyToSnippet = replyToSnippet,
+                        localSequence = nextSeq,
+                        clientSeq = allocated.clientSeq,
+                        prevMessageId = allocated.prevMessageId,
+                        isForwarded = isForwarded
+                    )
+                    messageDao.insertMessage(messageEntity)
+                    chatDraftDao?.deleteDraft(conversationId)
+
+                    // Critical Rule: Scheduled Message Must Remain the Last Message
+                    // When a normal outgoing message is committed, automatically cancel all active pending schedules in this chat
+                    if (!isScheduledDispatch) {
+                        try {
+                            scheduledMessageManager?.cancelPendingSchedulesForChat(conversationId)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to cancel pending schedules for chat $conversationId: ${e.message}")
+                        }
+                    }
+
+                    // Update conversation snippet preserving pin/archive/mute metadata
+                    val updated = chatDao.updateLastMessage(
+                        conversationId = conversationId,
+                        text = text,
+                        timestamp = timestamp,
                         lastMessageId = packetId,
-                        lastMessageSenderNxId = myNxId,
-                        unreadCount = 0
+                        lastSenderNxId = myNxId
                     )
-                )
-            }
-
-            var isDispatched = false
-
-            when (transport) {
-                TransportType.DTN_MESH -> {
-                    // Route via Delay-Tolerant Mesh (Store-Carry-Forward)
-                    val contact = contactDao?.getContact(recipientNxId)
-                    val recipientPkHex = contact?.publicKeyHex?.takeIf { it.isNotBlank() } ?: "00".repeat(32)
-                    val dtnResult = dtnRepository.createAndCacheEnvelope(
-                        recipientNxId = recipientNxId,
-                        recipientPublicKeyHex = recipientPkHex,
-                        plainText = payloadToEncrypt
-                    )
-                    if (dtnResult.isSuccess) {
-                        isDispatched = true
-                        messageDao.updateMessageStatus(packetId, MessageStatus.SENT.name)
-                        Log.i(TAG, "Message $packetId encapsulated into DTN envelope and queued for mesh mules")
-                    } else {
-                        messageDao.updateMessageStatus(packetId, MessageStatus.FAILED.name)
-                        return@withContext Result.failure(dtnResult.exceptionOrNull() ?: Exception("DTN encapsulation failed"))
-                    }
-                }
-
-                TransportType.DATA_SMS -> {
-                    // Route via Port 8901 Data SMS (Offline / High-Privacy Fallback)
-                    if (!dataSmsSender.isSupported()) {
-                        messageDao.updateMessageStatus(packetId, MessageStatus.FAILED.name)
-                        val error = UnsupportedOperationException(
-                            "Data SMS transport is disabled in this build for Google Play Protect compliance. Please use Internet or DTN Mesh."
+                    if (updated == 0) {
+                        chatDao.upsertChat(
+                            ChatEntity(
+                                conversationId = conversationId,
+                                participantNxId = recipientNxId,
+                                participantName = recipientNxId,
+                                lastMessageText = text,
+                                lastMessageTimestamp = timestamp,
+                                lastMessageId = packetId,
+                                lastMessageSenderNxId = myNxId,
+                                unreadCount = 0
+                            )
                         )
-                        Log.w(TAG, "Data SMS transmission blocked for packet $packetId: transport is disabled")
-                        return@withContext Result.failure(error)
                     }
-
-                    val targetPhone = destinationPhone?.trim()
-                    if (targetPhone.isNullOrBlank()) {
-                        throw IllegalArgumentException("Data SMS transport requires a destination phone number")
-                    }
-
-                    val rawPlainBytes = payloadToEncrypt.toByteArray(StandardCharsets.UTF_8)
-                    val recipientContact = contactDao?.getContact(recipientNxId)
-                    val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
-
-                    // Double Ratchet E2EE encryption
-                    val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
-
-                    val wirePacket = NexaWirePacket(
-                        packetId = packetId,
-                        type = PacketType.PACKET_MESSAGE,
-                        senderNxId = myNxId,
-                        recipientNxId = recipientNxId,
-                        timestamp = timestamp,
-                        message = envelope.toProtobufPayload()
+                },
+                onDispatch = { allocated ->
+                    val payloadToEncrypt = com.nexa.app.core.util.SafeMessageParser.formatOutgoingPayload(
+                        text = text,
+                        replyToMessageId = replyToMessageId,
+                        replyToSenderNxId = replyToSender,
+                        replyToSnippet = replyToSnippet,
+                        clientSeq = allocated.clientSeq,
+                        prevMessageId = allocated.prevMessageId,
+                        isForwarded = isForwarded
                     )
 
-                    val encodedBytes = wirePacket.encode()
-                    val numericMessageId = UUID.fromString(packetId).mostSignificantBits
+                    when (transport) {
+                        TransportType.DTN_MESH -> {
+                            val contact = contactDao?.getContact(recipientNxId)
+                            val recipientPkHex = contact?.publicKeyHex?.takeIf { it.isNotBlank() } ?: "00".repeat(32)
+                            val dtnResult = dtnRepository.createAndCacheEnvelope(
+                                recipientNxId = recipientNxId,
+                                recipientPublicKeyHex = recipientPkHex,
+                                plainText = payloadToEncrypt
+                            )
+                            if (dtnResult.isSuccess) {
+                                messageDao.updateMessageStatus(packetId, MessageStatus.SENT.name)
+                                Log.i(TAG, "Message $packetId (seq=${allocated.clientSeq}) encapsulated into DTN envelope and queued for mesh mules")
+                            } else {
+                                messageDao.updateMessageStatus(packetId, MessageStatus.FAILED.name)
+                                return@reserveAndEnqueue Result.failure(dtnResult.exceptionOrNull() ?: Exception("DTN encapsulation failed"))
+                            }
+                        }
 
-                    pendingWirePackets[packetId] = wirePacket
-                    val smsResult = dataSmsSender.sendDataSms(
-                        destinationPhone = targetPhone,
-                        messageId = numericMessageId,
-                        encryptedPayload = encodedBytes,
-                        packetId = packetId
-                    )
+                        TransportType.DATA_SMS -> {
+                            if (!dataSmsSender.isSupported()) {
+                                messageDao.updateMessageStatus(packetId, MessageStatus.FAILED.name)
+                                val error = UnsupportedOperationException(
+                                    "Data SMS transport is disabled in this build for Google Play Protect compliance. Please use Internet or DTN Mesh."
+                                )
+                                Log.w(TAG, "Data SMS transmission blocked for packet $packetId: transport is disabled")
+                                return@reserveAndEnqueue Result.failure(error)
+                            }
 
-                    if (smsResult.isSuccess) {
-                        pendingWirePackets.remove(packetId)
-                        isDispatched = true
-                        messageDao.updateMessageStatus(packetId, MessageStatus.SENT.name)
-                        Log.d(TAG, "Message $packetId dispatched via Data SMS to $targetPhone with Double Ratchet E2EE")
-                    } else {
-                        messageDao.updateMessageStatus(packetId, MessageStatus.FAILED.name)
-                        val error = smsResult.exceptionOrNull() ?: Exception("Data SMS transmission failed")
-                        Log.e(TAG, "Data SMS transmission failed for packet $packetId", error)
-                        return@withContext Result.failure(error)
+                            val targetPhone = destinationPhone?.trim()
+                            if (targetPhone.isNullOrBlank()) {
+                                throw IllegalArgumentException("Data SMS transport requires a destination phone number")
+                            }
+
+                            val rawPlainBytes = payloadToEncrypt.toByteArray(StandardCharsets.UTF_8)
+                            val recipientContact = contactDao?.getContact(recipientNxId)
+                            val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
+
+                            val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
+
+                            val wirePacket = NexaWirePacket(
+                                packetId = packetId,
+                                type = PacketType.PACKET_MESSAGE,
+                                senderNxId = myNxId,
+                                recipientNxId = recipientNxId,
+                                groupId = if (isGroupChat) conversationId else "",
+                                timestamp = timestamp,
+                                message = envelope.toProtobufPayload(clientSeq = allocated.clientSeq)
+                            )
+
+                            val encodedBytes = wirePacket.encode()
+                            val numericMessageId = UUID.fromString(packetId).mostSignificantBits
+
+                            pendingWirePackets[packetId] = wirePacket
+                            val smsResult = dataSmsSender.sendDataSms(
+                                destinationPhone = targetPhone,
+                                messageId = numericMessageId,
+                                encryptedPayload = encodedBytes,
+                                packetId = packetId
+                            )
+
+                            if (smsResult.isSuccess) {
+                                pendingWirePackets.remove(packetId)
+                                messageDao.updateMessageStatus(packetId, MessageStatus.SENT.name)
+                                Log.d(TAG, "Message $packetId (seq=${allocated.clientSeq}) dispatched via Data SMS to $targetPhone with Double Ratchet E2EE")
+                            } else {
+                                messageDao.updateMessageStatus(packetId, MessageStatus.FAILED.name)
+                                val error = smsResult.exceptionOrNull() ?: Exception("Data SMS transmission failed")
+                                Log.e(TAG, "Data SMS transmission failed for packet $packetId", error)
+                                return@reserveAndEnqueue Result.failure(error)
+                            }
+                        }
+
+                        TransportType.INTERNET -> {
+                            val rawPlainBytes = payloadToEncrypt.toByteArray(StandardCharsets.UTF_8)
+                            val recipientContact = contactDao?.getContact(recipientNxId)
+                            val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
+
+                            val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
+
+                            val wirePacket = NexaWirePacket(
+                                packetId = packetId,
+                                type = PacketType.PACKET_MESSAGE,
+                                senderNxId = myNxId,
+                                recipientNxId = recipientNxId,
+                                groupId = if (isGroupChat) conversationId else "",
+                                timestamp = timestamp,
+                                message = envelope.toProtobufPayload(clientSeq = allocated.clientSeq)
+                            )
+
+                            val ackWaiter = outboxQueueManager.registerServerAckWaiter(packetId)
+                            pendingWirePackets[packetId] = wirePacket
+                            val isDispatched = webSocketManager.sendPacket(wirePacket)
+                            if (isDispatched) {
+                                pendingWirePackets.remove(packetId)
+                                if (webSocketManager.connectionState.value is ConnectionState.Connected) {
+                                    outboxQueueManager.awaitServerAck(packetId, ackWaiter)
+                                } else {
+                                    outboxQueueManager.cancelServerAckWaiter(packetId)
+                                }
+                                Log.d(TAG, "Message $packetId (seq=${allocated.clientSeq}) enqueued in WebSocket outbox with Double Ratchet E2EE")
+                            } else {
+                                outboxQueueManager.cancelServerAckWaiter(packetId)
+                            }
+                        }
                     }
+
+                    Result.success(
+                        messageEntity.toDomain().copy(
+                            status = MessageStatus.PENDING
+                        )
+                    )
                 }
-
-                TransportType.INTERNET -> {
-                    // Route via Primary Transport: Internet WebSocket (Double Ratchet E2EE)
-                    val rawPlainBytes = payloadToEncrypt.toByteArray(StandardCharsets.UTF_8)
-                    val recipientContact = contactDao?.getContact(recipientNxId)
-                    val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
-
-                    // Double Ratchet E2EE encryption
-                    val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
-
-                    val wirePacket = NexaWirePacket(
-                        packetId = packetId,
-                        type = PacketType.PACKET_MESSAGE,
-                        senderNxId = myNxId,
-                        recipientNxId = recipientNxId,
-                        timestamp = timestamp,
-                        message = envelope.toProtobufPayload()
-                    )
-
-                    pendingWirePackets[packetId] = wirePacket
-                    isDispatched = webSocketManager.sendPacket(wirePacket)
-                    if (isDispatched) {
-                        pendingWirePackets.remove(packetId)
-                        // Local-first Outbox Pattern: Message stays in PENDING state until server
-                        // returns ACK_SERVER_RECEIVED. Never prematurely mark SENT on write.
-                        Log.d(TAG, "Message $packetId enqueued in WebSocket outbox with Double Ratchet E2EE (awaiting ACK_SERVER_RECEIVED)")
-                    }
-                }
-            }
-
-            Result.success(
-                messageEntity.toDomain().copy(
-                    status = MessageStatus.PENDING
-                )
             )
+            dispatchResult
         } catch (e: Exception) {
             Log.e(TAG, "Error dispatching outgoing message", e)
             Result.failure(e)
@@ -684,19 +760,59 @@ class ChatRepositoryImpl(
         }
         val myNxId = getMyNxId()
         val offlineWireValue = chatPrivacyPrefs?.offlineStatusMode?.wireValue ?: 0
-        val packet = NexaWirePacket(
+        val now = System.currentTimeMillis()
+        val serverPacket = NexaWirePacket(
             packetId = UUID.randomUUID().toString(),
             type = PacketType.PACKET_PRESENCE,
             senderNxId = myNxId,
-            timestamp = System.currentTimeMillis(),
+            recipientNxId = "SERVER",
+            timestamp = now,
             presence = PresencePayload(
                 nxId = myNxId,
                 status = effectiveStatus,
-                timestamp = System.currentTimeMillis(),
+                timestamp = now,
                 offlineMode = offlineWireValue
             )
         )
-        webSocketManager.sendPacket(packet)
+        webSocketManager.sendPacket(serverPacket)
+
+        // Dispatch personalized peer presence packets locally evaluated against Zero Server Knowledge audience rules
+        val dao = contactDao ?: return
+        scope.launch {
+            try {
+                val contacts = dao.getAllContactsList()
+                    .filter {
+                        it.status == ContactStatus.MUTUAL_FRIEND ||
+                            it.status == ContactStatus.CONTACT_VERIFIED
+                    }
+                for (contact in contacts) {
+                    val peerNxId = contact.nxId
+                    if (peerNxId.isBlank() || peerNxId == myNxId) continue
+                    val peerStatus = when {
+                        status == PresenceStatus.PRESENCE_OFFLINE -> PresenceStatus.PRESENCE_OFFLINE
+                        chatPrivacyPrefs == null -> effectiveStatus
+                        chatPrivacyPrefs.isPeerAllowedForOnlineStatus(peerNxId, isContact = true) -> effectiveStatus
+                        else -> PresenceStatus.PRESENCE_HIDDEN
+                    }
+                    val peerPacket = NexaWirePacket(
+                        packetId = UUID.randomUUID().toString(),
+                        type = PacketType.PACKET_PRESENCE,
+                        senderNxId = myNxId,
+                        recipientNxId = peerNxId,
+                        timestamp = now,
+                        presence = PresencePayload(
+                            nxId = myNxId,
+                            status = peerStatus,
+                            timestamp = now,
+                            offlineMode = offlineWireValue
+                        )
+                    )
+                    webSocketManager.sendPacket(peerPacket)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed dispatching personalized peer presence updates: ${e.message}")
+            }
+        }
     }
 
     override fun getPinnedMessages(conversationId: String): Flow<List<Message>> {
@@ -862,7 +978,27 @@ class ChatRepositoryImpl(
                     }
                     val ingest = universalTransportIngest
                     if (ingest != null) {
-                        ingest.ingestWirePacket(packet, TransportMedium.INTERNET_WS)
+                        val handled = ingest.ingestWirePacket(packet, TransportMedium.INTERNET_WS)
+                        if (handled) {
+                            when (packet.type) {
+                                PacketType.PACKET_TYPING -> {
+                                    packet.typing?.let { t ->
+                                        scheduleTypingAutoExpiry(packet.senderNxId, t.conversationId, t.isTyping)
+                                        _typingFlow.tryEmit(Pair(t.conversationId, t.isTyping))
+                                    }
+                                }
+                                PacketType.PACKET_PRESENCE -> {
+                                    packet.presence?.let { pr ->
+                                        val isOnline = pr.status == PresenceStatus.PRESENCE_ONLINE
+                                        if (!isOnline && pr.status != PresenceStatus.PRESENCE_HIDDEN) {
+                                            typingExpiryJobs.remove(packet.senderNxId)?.cancel()
+                                        }
+                                        _presenceFlow.tryEmit(Pair(packet.senderNxId, isOnline))
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
                     } else {
                         when (packet.type) {
                             PacketType.PACKET_MESSAGE -> handleIncomingMessage(packet)
@@ -875,19 +1011,46 @@ class ChatRepositoryImpl(
                                         peerNxId = packet.senderNxId,
                                         isTyping = t.isTyping
                                     )
+                                    scheduleTypingAutoExpiry(packet.senderNxId, t.conversationId, t.isTyping)
                                     _typingFlow.tryEmit(Pair(t.conversationId, t.isTyping))
                                 }
                             }
                             PacketType.PACKET_PRESENCE -> {
                                 packet.presence?.let { pr ->
                                     val isOnline = pr.status == PresenceStatus.PRESENCE_ONLINE
+                                    val isHidden = pr.status == PresenceStatus.PRESENCE_HIDDEN
                                     val offlineMode = com.nexa.app.core.presence.OfflineStatusMode.fromWireValue(pr.offlineMode)
-                                    com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerPresence(
-                                        peerNxId = packet.senderNxId,
-                                        isOnline = isOnline,
-                                        offlineMode = offlineMode,
-                                        timestamp = pr.timestamp
-                                    )
+                                    val repo = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance()
+                                    when {
+                                        isHidden -> {
+                                            repo.updatePeerPresence(
+                                                peerNxId = packet.senderNxId,
+                                                isOnline = false,
+                                                offlineMode = offlineMode,
+                                                showOnlineStatus = false,
+                                                timestamp = pr.timestamp
+                                            )
+                                        }
+                                        isOnline -> {
+                                            repo.updatePeerPresence(
+                                                peerNxId = packet.senderNxId,
+                                                isOnline = true,
+                                                offlineMode = offlineMode,
+                                                showOnlineStatus = true,
+                                                timestamp = pr.timestamp
+                                            )
+                                        }
+                                        else -> {
+                                            repo.updatePeerPresence(
+                                                peerNxId = packet.senderNxId,
+                                                isOnline = false,
+                                                offlineMode = offlineMode,
+                                                timestamp = pr.timestamp
+                                            )
+                                            repo.updatePeerTyping(packet.senderNxId, false)
+                                            typingExpiryJobs.remove(packet.senderNxId)?.cancel()
+                                        }
+                                    }
                                     _presenceFlow.tryEmit(Pair(packet.senderNxId, isOnline))
                                 }
                             }
@@ -938,53 +1101,92 @@ class ChatRepositoryImpl(
             com.nexa.app.core.util.SafeMessageParser.DecryptedChatMessage(plainText = decryptedText)
         }
 
-        // 2. Persist in local encrypted Room DB
-        val nextSeq = messageDao.getNextLocalSequence(conversationId)
-        val messageEntity = MessageEntity(
-            packetId = packet.packetId,
-            conversationId = conversationId,
-            senderNxId = senderNxId,
-            recipientNxId = myNxId,
-            plainTextContent = parsedMessage.plainText,
-            status = messageStatus.name,
-            timestamp = packet.timestamp,
-            isOutgoing = false,
-            transportType = TransportType.INTERNET.name,
-            replyToMessageId = parsedMessage.replyToMessageId,
-            replyToSenderNxId = parsedMessage.replyToSenderNxId,
-            replyToSnippet = parsedMessage.replyToSnippet,
-            messageType = parsedMessage.messageType.name,
-            localSequence = nextSeq
-        )
-        messageDao.insertMessage(messageEntity)
-
-        // 3. Update conversation list & unread count preserving pin/archive/mute metadata
-        val existingChat = chatDao.getChatById(conversationId)
-        val unread = (existingChat?.unreadCount ?: 0) + 1
+        val effectiveConversationId = if (packet.groupId.isNotBlank()) packet.groupId else conversationId
         val displaySummaryText = when (parsedMessage.messageType) {
             MessageType.VOICE -> "🎤 Voice note"
             MessageType.AUDIO -> "🎵 Audio"
             else -> parsedMessage.plainText
         }
-        val updatedChat = chatDao.updateLastMessage(
-            conversationId = conversationId,
-            text = displaySummaryText,
+
+        val orderedItem = OrderedIncomingItem.MessageItem(
+            conversationId = effectiveConversationId,
+            senderNxId = senderNxId,
+            packetId = packet.packetId,
+            recipientNxId = myNxId,
+            plainTextContent = parsedMessage.plainText,
+            status = messageStatus.name,
             timestamp = packet.timestamp,
-            lastMessageId = packet.packetId,
-            lastSenderNxId = senderNxId
+            transportType = TransportType.INTERNET.name,
+            replyToMessageId = parsedMessage.replyToMessageId,
+            replyToSenderNxId = parsedMessage.replyToSenderNxId,
+            replyToSnippet = parsedMessage.replyToSnippet,
+            messageType = parsedMessage.messageType.name,
+            clientSeq = parsedMessage.clientSeq,
+            prevMessageId = parsedMessage.prevMessageId,
+            displaySummaryText = displaySummaryText,
+            shouldNotifyAndAck = (decryptedBytes != null),
+            transportMediumName = TransportMedium.INTERNET_WS.name,
+            isForwarded = parsedMessage.isForwarded
+        )
+
+        val reorderBuffer = incomingReorderBuffer
+        if (reorderBuffer != null && orderedItem.clientSeq > 0L) {
+            reorderBuffer.submit(orderedItem) { readyItem ->
+                if (readyItem is OrderedIncomingItem.MessageItem) {
+                    commitOrderedIncomingMessage(readyItem)
+                }
+            }
+        } else {
+            commitOrderedIncomingMessage(orderedItem)
+        }
+    }
+
+    private suspend fun commitOrderedIncomingMessage(item: OrderedIncomingItem.MessageItem) {
+        // 2. Persist in local encrypted Room DB
+        val nextSeq = messageDao.getNextLocalSequence(item.conversationId)
+        val messageEntity = MessageEntity(
+            packetId = item.packetId,
+            conversationId = item.conversationId,
+            senderNxId = item.senderNxId,
+            recipientNxId = item.recipientNxId,
+            plainTextContent = item.plainTextContent,
+            status = item.status,
+            timestamp = item.timestamp,
+            isOutgoing = false,
+            transportType = item.transportType,
+            replyToMessageId = item.replyToMessageId,
+            replyToSenderNxId = item.replyToSenderNxId,
+            replyToSnippet = item.replyToSnippet,
+            messageType = item.messageType,
+            localSequence = nextSeq,
+            clientSeq = item.clientSeq,
+            prevMessageId = item.prevMessageId,
+            isForwarded = item.isForwarded
+        )
+        messageDao.insertMessage(messageEntity)
+
+        // 3. Update conversation list & unread count preserving pin/archive/mute metadata
+        val existingChat = chatDao.getChatById(item.conversationId)
+        val unread = (existingChat?.unreadCount ?: 0) + 1
+        val updatedChat = chatDao.updateLastMessage(
+            conversationId = item.conversationId,
+            text = item.displaySummaryText,
+            timestamp = item.timestamp,
+            lastMessageId = item.packetId,
+            lastSenderNxId = item.senderNxId
         )
         if (updatedChat > 0) {
-            chatDao.incrementUnread(conversationId)
+            chatDao.incrementUnread(item.conversationId)
         } else {
             chatDao.upsertChat(
                 ChatEntity(
-                    conversationId = conversationId,
-                    participantNxId = senderNxId,
-                    participantName = existingChat?.participantName ?: senderNxId,
-                    lastMessageText = displaySummaryText,
-                    lastMessageTimestamp = packet.timestamp,
-                    lastMessageId = packet.packetId,
-                    lastMessageSenderNxId = senderNxId,
+                    conversationId = item.conversationId,
+                    participantNxId = item.senderNxId,
+                    participantName = existingChat?.participantName ?: item.senderNxId,
+                    lastMessageText = item.displaySummaryText,
+                    lastMessageTimestamp = item.timestamp,
+                    lastMessageId = item.packetId,
+                    lastMessageSenderNxId = item.senderNxId,
                     unreadCount = unread
                 )
             )
@@ -992,46 +1194,47 @@ class ChatRepositoryImpl(
 
         // 4. Dispatch privacy-preserving local notification if decrypted successfully and not muted
         val isMuted = existingChat?.isMuted == true && (existingChat.mutedUntil == 0L || existingChat.mutedUntil > System.currentTimeMillis())
-        if (decryptedBytes != null && !isMuted) {
-            val contact = contactDao?.getContact(senderNxId)
-            val resolvedName = contact?.effectiveDisplayName ?: existingChat?.participantName ?: senderNxId
+        if (item.shouldNotifyAndAck && !isMuted) {
+            val contact = contactDao?.getContact(item.senderNxId)
+            val resolvedName = contact?.effectiveDisplayName ?: existingChat?.participantName ?: item.senderNxId
             val isGroup = existingChat?.chatType == "GROUP" ||
-                conversationId.contains("group", ignoreCase = true) ||
-                senderNxId.contains("GROUP", ignoreCase = true)
+                item.conversationId.contains("group", ignoreCase = true) ||
+                item.senderNxId.contains("GROUP", ignoreCase = true)
 
             if (isGroup) {
                 val groupTitle = existingChat?.title?.ifBlank { null } ?: existingChat?.participantName ?: "Group Chat"
                 val myProfile = userDao.getLocalProfile()
                 notificationDispatcher?.postGroupMessageNotification(
-                    groupId = conversationId,
+                    groupId = item.conversationId,
                     groupName = groupTitle,
                     senderName = resolvedName,
-                    decryptedText = displaySummaryText,
-                    messageId = packet.packetId,
+                    decryptedText = item.plainTextContent,
+                    messageId = item.packetId,
                     myNxId = myProfile?.nxId,
                     myDisplayName = myProfile?.fullName
                 )
             } else {
                 notificationDispatcher?.postDirectMessageNotification(
-                    conversationId = conversationId,
-                    senderNxId = senderNxId,
+                    conversationId = item.conversationId,
+                    senderNxId = item.senderNxId,
                     senderDisplayName = resolvedName,
-                    decryptedText = displaySummaryText,
-                    messageId = packet.packetId
+                    decryptedText = item.plainTextContent,
+                    messageId = item.packetId
                 )
             }
         }
 
         // 5. Send ACK_DEVICE_DELIVERED back to sender (zero-disk relay) if decryption succeeded
-        if (decryptedBytes != null) {
+        if (item.shouldNotifyAndAck) {
+            val myNxId = getMyNxId()
             val deliveryAck = NexaWirePacket(
                 packetId = UUID.randomUUID().toString(),
                 type = PacketType.PACKET_ACK,
                 senderNxId = myNxId,
-                recipientNxId = senderNxId,
+                recipientNxId = item.senderNxId,
                 timestamp = System.currentTimeMillis(),
                 ack = DeliveryAckPayload(
-                    originalPacketId = packet.packetId,
+                    originalPacketId = item.packetId,
                     status = AckStatus.ACK_DEVICE_DELIVERED
                 )
             )
@@ -1053,6 +1256,9 @@ class ChatRepositoryImpl(
 
         // Update local status machine (SENT -> DELIVERED -> READ)
         messageDao.updateMessageStatus(targetPacketId, newStatus.name)
+        if (newStatus != MessageStatus.PENDING) {
+            outboxQueueManager.notifyServerAck(targetPacketId)
+        }
         Log.d(TAG, "Updated message $targetPacketId status to $newStatus via incoming ACK")
     }
 
@@ -1188,6 +1394,16 @@ class ChatRepositoryImpl(
         }
     }
 
+    private fun scheduleTypingAutoExpiry(senderNxId: String, conversationId: String, isTyping: Boolean) {
+        typingExpiryJobs.remove(senderNxId)?.cancel()
+        if (!isTyping || senderNxId.isBlank()) return
+        typingExpiryJobs[senderNxId] = scope.launch {
+            delay(4000)
+            com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerTyping(senderNxId, false)
+            _typingFlow.tryEmit(Pair(conversationId, false))
+        }
+    }
+
     private fun observeConnectionState() {
         scope.launch {
             webSocketManager.connectionState
@@ -1195,6 +1411,14 @@ class ChatRepositoryImpl(
                 .distinctUntilChanged()
                 .collect {
                     drainOutboxQueue()
+                    val showOnline = chatPrivacyPrefs?.showOnlineStatus ?: true
+                    val presenceMode = chatPrivacyPrefs?.onlinePresenceMode ?: OnlinePrivacyMode.EVERYONE
+                    val initialStatus = if (showOnline && presenceMode != OnlinePrivacyMode.NOBODY) {
+                        PresenceStatus.PRESENCE_ONLINE
+                    } else {
+                        PresenceStatus.PRESENCE_HIDDEN
+                    }
+                    sendPresenceStatus(initialStatus)
                 }
         }
     }
@@ -1206,37 +1430,62 @@ class ChatRepositoryImpl(
         Log.d(TAG, "Draining ${pendingMessages.size} pending messages from Outbox...")
         val myNxId = getMyNxId()
         for (msg in pendingMessages) {
-            // Only drain internet messages via WebSocket
+            // Only drain internet messages via WebSocket, strictly serialized per conversation FIFO lane
             if (msg.transportType == TransportType.INTERNET.name) {
-                // Reuse existing ratcheted wire packet if present to PREVENT burning ratchet keys
-                val packet = pendingWirePackets[msg.packetId] ?: run {
-                    val rawPlainBytes = msg.plainTextContent.toByteArray(StandardCharsets.UTF_8)
-                    val recipientContact = contactDao?.getContact(msg.recipientNxId)
-                    val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
+                outboxQueueManager.enqueueOnly(msg.conversationId, msg.clientSeq) {
+                    // Reuse existing ratcheted wire packet if present to PREVENT burning ratchet keys
+                    val packet = pendingWirePackets[msg.packetId] ?: run {
+                        val payloadStr = if (msg.messageType == MessageType.TEXT.name) {
+                            com.nexa.app.core.util.SafeMessageParser.formatOutgoingPayload(
+                                text = msg.plainTextContent,
+                                replyToMessageId = msg.replyToMessageId,
+                                replyToSenderNxId = msg.replyToSenderNxId,
+                                replyToSnippet = msg.replyToSnippet,
+                                clientSeq = msg.clientSeq,
+                                prevMessageId = msg.prevMessageId,
+                                isForwarded = msg.isForwarded
+                            )
+                        } else {
+                            com.nexa.app.core.util.SafeMessageParser.formatOutgoingMediaPayload(
+                                content = msg.plainTextContent,
+                                messageType = runCatching { MessageType.valueOf(msg.messageType) }.getOrDefault(MessageType.TEXT),
+                                replyToMessageId = msg.replyToMessageId,
+                                clientSeq = msg.clientSeq,
+                                prevMessageId = msg.prevMessageId,
+                                isForwarded = msg.isForwarded
+                            )
+                        }
+                        val rawPlainBytes = payloadStr.toByteArray(StandardCharsets.UTF_8)
+                        val recipientContact = contactDao?.getContact(msg.recipientNxId)
+                        val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
 
-                    val envelope = doubleRatchetEngine.ratchetEncrypt(msg.recipientNxId, rawPlainBytes, recipientPubKey)
+                        val envelope = doubleRatchetEngine.ratchetEncrypt(msg.recipientNxId, rawPlainBytes, recipientPubKey)
 
-                    val newPacket = NexaWirePacket(
-                        packetId = msg.packetId,
-                        type = PacketType.PACKET_MESSAGE,
-                        senderNxId = myNxId,
-                        recipientNxId = msg.recipientNxId,
-                        timestamp = msg.timestamp,
-                        message = EncryptedMessagePayload(
-                            conversationSeq = msg.timestamp,
-                            ciphertext = envelope.ciphertext,
-                            nonce = envelope.ephemeralPublicKey,
-                            authTag = envelope.authTag
+                        val newPacket = NexaWirePacket(
+                            packetId = msg.packetId,
+                            type = PacketType.PACKET_MESSAGE,
+                            senderNxId = myNxId,
+                            recipientNxId = msg.recipientNxId,
+                            timestamp = msg.timestamp,
+                            message = envelope.toProtobufPayload(clientSeq = msg.clientSeq)
                         )
-                    )
-                    pendingWirePackets[msg.packetId] = newPacket
-                    newPacket
-                }
+                        pendingWirePackets[msg.packetId] = newPacket
+                        newPacket
+                    }
 
-                if (webSocketManager.sendPacket(packet)) {
-                    pendingWirePackets.remove(msg.packetId)
-                    messageDao.updateMessageStatus(msg.packetId, MessageStatus.SENT.name)
-                    Log.d(TAG, "Outbox packet ${msg.packetId} dispatched via WebSocket")
+                    val ackWaiter = outboxQueueManager.registerServerAckWaiter(msg.packetId)
+                    if (webSocketManager.sendPacket(packet)) {
+                        pendingWirePackets.remove(msg.packetId)
+                        if (webSocketManager.connectionState.value is ConnectionState.Connected) {
+                            outboxQueueManager.awaitServerAck(msg.packetId, ackWaiter)
+                        } else {
+                            outboxQueueManager.cancelServerAckWaiter(msg.packetId)
+                        }
+                        messageDao.updateMessageStatus(msg.packetId, MessageStatus.SENT.name)
+                        Log.d(TAG, "Outbox packet ${msg.packetId} (seq=${msg.clientSeq}) dispatched via WebSocket")
+                    } else {
+                        outboxQueueManager.cancelServerAckWaiter(msg.packetId)
+                    }
                 }
             }
         }
@@ -1373,10 +1622,16 @@ class ChatRepositoryImpl(
 
     // --- Message Drafts ---
     override fun getDraftFlow(conversationId: String): Flow<ChatDraftEntity?> {
+        if (conversationId.isBlank() || conversationId.startsWith("ghost_", ignoreCase = true)) {
+            return kotlinx.coroutines.flow.flowOf(null)
+        }
         return chatDraftDao?.getDraftFlow(conversationId) ?: kotlinx.coroutines.flow.flowOf(null)
     }
 
     override suspend fun getDraft(conversationId: String): ChatDraftEntity? = withContext(Dispatchers.IO) {
+        if (conversationId.isBlank() || conversationId.startsWith("ghost_", ignoreCase = true)) {
+            return@withContext null
+        }
         chatDraftDao?.getDraft(conversationId)
     }
 
@@ -1386,6 +1641,45 @@ class ChatRepositoryImpl(
         replyToMessageId: String?,
         attachmentDraftReference: String?
     ) = withContext(Dispatchers.IO) {
+        persistDraft(
+            conversationId = conversationId,
+            draftText = draftText,
+            replyToMessageId = replyToMessageId,
+            replyPreviewTitle = null,
+            replyPreviewSnippet = null,
+            attachmentDraftReference = attachmentDraftReference
+        )
+    }
+
+    override suspend fun saveDraftWithReplyPreview(
+        conversationId: String,
+        draftText: String,
+        replyToMessageId: String?,
+        replyPreviewTitle: String?,
+        replyPreviewSnippet: String?,
+        attachmentDraftReference: String?
+    ) = withContext(Dispatchers.IO) {
+        persistDraft(
+            conversationId = conversationId,
+            draftText = draftText,
+            replyToMessageId = replyToMessageId,
+            replyPreviewTitle = replyPreviewTitle,
+            replyPreviewSnippet = replyPreviewSnippet,
+            attachmentDraftReference = attachmentDraftReference
+        )
+    }
+
+    private suspend fun persistDraft(
+        conversationId: String,
+        draftText: String,
+        replyToMessageId: String?,
+        replyPreviewTitle: String?,
+        replyPreviewSnippet: String?,
+        attachmentDraftReference: String?
+    ) {
+        if (conversationId.isBlank() || conversationId.startsWith("ghost_", ignoreCase = true)) {
+            return
+        }
         if (draftText.isBlank() && replyToMessageId.isNullOrBlank() && attachmentDraftReference.isNullOrBlank()) {
             chatDraftDao?.deleteDraft(conversationId)
         } else {
@@ -1393,16 +1687,20 @@ class ChatRepositoryImpl(
                 ChatDraftEntity(
                     conversationId = conversationId,
                     draftText = draftText,
-                    replyToMessageId = replyToMessageId,
-                    attachmentDraftReference = attachmentDraftReference,
+                    replyToMessageId = replyToMessageId?.takeIf { it.isNotBlank() },
+                    replyPreviewTitle = if (!replyToMessageId.isNullOrBlank()) replyPreviewTitle?.takeIf { it.isNotBlank() } else null,
+                    replyPreviewSnippet = if (!replyToMessageId.isNullOrBlank()) replyPreviewSnippet?.takeIf { it.isNotBlank() } else null,
+                    attachmentDraftReference = attachmentDraftReference?.takeIf { it.isNotBlank() },
                     updatedAt = System.currentTimeMillis()
                 )
             )
         }
-        Unit
     }
 
     override suspend fun clearDraft(conversationId: String) = withContext(Dispatchers.IO) {
+        if (conversationId.isBlank() || conversationId.startsWith("ghost_", ignoreCase = true)) {
+            return@withContext
+        }
         chatDraftDao?.deleteDraft(conversationId)
         Unit
     }
@@ -1474,13 +1772,18 @@ class ChatRepositoryImpl(
         caption: String,
         replyToMessageId: String?,
         durationMs: Long?,
-        waveform: List<Float>
+        waveform: List<Float>,
+        isForwarded: Boolean
     ): Result<Message> = withContext(Dispatchers.IO) {
         try {
             val myNxId = getMyNxId()
             val packetId = UUID.randomUUID().toString()
             val timestamp = System.currentTimeMillis()
-            val conversationId = deriveConversationId(myNxId, recipientNxId)
+            val existingGroupOrChat = chatDao.getChatById(recipientNxId) ?: chatDao.getChatByParticipant(recipientNxId)
+            val isGroupChat = existingGroupOrChat?.chatType == "GROUP" ||
+                recipientNxId.contains("group", ignoreCase = true) ||
+                recipientNxId.startsWith("GRP-", ignoreCase = true)
+            val conversationId = existingGroupOrChat?.conversationId ?: deriveConversationId(myNxId, recipientNxId)
             val nextSeq = messageDao.getNextLocalSequence(conversationId)
 
             val file = java.io.File(localPath)
@@ -1542,63 +1845,97 @@ class ChatRepositoryImpl(
                 else -> if (caption.isNotBlank()) caption else "[${messageType.name}]"
             }
 
-            val messageEntity = MessageEntity(
-                packetId = packetId,
+            lateinit var messageEntity: MessageEntity
+            outboxQueueManager.reserveAndEnqueue(
                 conversationId = conversationId,
-                senderNxId = myNxId,
-                recipientNxId = recipientNxId,
-                plainTextContent = finalContent,
-                status = MessageStatus.SENT.name,
-                timestamp = timestamp,
-                isOutgoing = true,
-                transportType = TransportType.INTERNET.name,
-                replyToMessageId = replyToMessageId,
-                messageType = messageType.name,
-                localSequence = nextSeq,
-                localState = "PERSISTED"
-            )
-            messageDao.insertMessage(messageEntity)
-
-            val updated = chatDao.updateLastMessage(
-                conversationId = conversationId,
-                text = displaySnippet,
-                timestamp = timestamp,
-                lastMessageId = packetId,
-                lastSenderNxId = myNxId
-            )
-            if (updated == 0) {
-                chatDao.upsertChat(
-                    ChatEntity(
+                messageId = packetId,
+                onReserved = { allocated ->
+                    val nextSeq = messageDao.getNextLocalSequence(conversationId)
+                    messageEntity = MessageEntity(
+                        packetId = packetId,
                         conversationId = conversationId,
-                        participantNxId = recipientNxId,
-                        participantName = recipientNxId,
-                        lastMessageText = displaySnippet,
-                        lastMessageTimestamp = timestamp,
-                        lastMessageId = packetId,
-                        lastMessageSenderNxId = myNxId,
-                        unreadCount = 0
+                        senderNxId = myNxId,
+                        recipientNxId = recipientNxId,
+                        plainTextContent = finalContent,
+                        status = MessageStatus.PENDING.name,
+                        timestamp = timestamp,
+                        isOutgoing = true,
+                        transportType = TransportType.INTERNET.name,
+                        replyToMessageId = replyToMessageId,
+                        messageType = messageType.name,
+                        localSequence = nextSeq,
+                        clientSeq = allocated.clientSeq,
+                        prevMessageId = allocated.prevMessageId,
+                        isForwarded = isForwarded,
+                        localState = "PERSISTED"
                     )
-                )
-            }
+                    messageDao.insertMessage(messageEntity)
 
-            // Wire packet dispatch with Double Ratchet E2EE
-            try {
-                val rawPlainBytes = finalContent.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
-                val recipientContact = contactDao?.getContact(recipientNxId)
-                val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
-                val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
-                val wirePacket = NexaWirePacket(
-                    packetId = packetId,
-                    type = PacketType.PACKET_MESSAGE,
-                    senderNxId = myNxId,
-                    recipientNxId = recipientNxId,
-                    timestamp = timestamp,
-                    message = envelope.toProtobufPayload()
-                )
-                webSocketManager.sendPacket(wirePacket)
-            } catch (e: Exception) {
-                Log.w(TAG, "Wire packet dispatch failed or offline: ${e.message}")
-            }
+                    val updated = chatDao.updateLastMessage(
+                        conversationId = conversationId,
+                        text = displaySnippet,
+                        timestamp = timestamp,
+                        lastMessageId = packetId,
+                        lastSenderNxId = myNxId
+                    )
+                    if (updated == 0) {
+                        chatDao.upsertChat(
+                            ChatEntity(
+                                conversationId = conversationId,
+                                participantNxId = recipientNxId,
+                                participantName = recipientNxId,
+                                lastMessageText = displaySnippet,
+                                lastMessageTimestamp = timestamp,
+                                lastMessageId = packetId,
+                                lastMessageSenderNxId = myNxId,
+                                unreadCount = 0
+                            )
+                        )
+                    }
+                },
+                onDispatch = { allocated ->
+                    // Wire packet dispatch with Double Ratchet E2EE strictly serialized in FIFO queue
+                    try {
+                        val wireContent = com.nexa.app.core.util.SafeMessageParser.formatOutgoingMediaPayload(
+                            content = finalContent,
+                            messageType = messageType,
+                            replyToMessageId = replyToMessageId,
+                            clientSeq = allocated.clientSeq,
+                            prevMessageId = allocated.prevMessageId,
+                            isForwarded = isForwarded
+                        )
+                        val rawPlainBytes = wireContent.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+                        val recipientContact = contactDao?.getContact(recipientNxId)
+                        val recipientPubKey = recipientContact?.publicKeyHex?.let { fromHexOrNull(it) }
+                        val envelope = doubleRatchetEngine.ratchetEncrypt(recipientNxId, rawPlainBytes, recipientPubKey)
+                        val wirePacket = NexaWirePacket(
+                            packetId = packetId,
+                            type = PacketType.PACKET_MESSAGE,
+                            senderNxId = myNxId,
+                            recipientNxId = recipientNxId,
+                            groupId = if (isGroupChat) conversationId else "",
+                            timestamp = timestamp,
+                            message = envelope.toProtobufPayload(clientSeq = allocated.clientSeq)
+                        )
+                        val ackWaiter = outboxQueueManager.registerServerAckWaiter(packetId)
+                        pendingWirePackets[packetId] = wirePacket
+                        if (webSocketManager.sendPacket(wirePacket)) {
+                            pendingWirePackets.remove(packetId)
+                            if (webSocketManager.connectionState.value is ConnectionState.Connected) {
+                                outboxQueueManager.awaitServerAck(packetId, ackWaiter)
+                            } else {
+                                outboxQueueManager.cancelServerAckWaiter(packetId)
+                            }
+                            messageDao.updateMessageStatus(packetId, MessageStatus.SENT.name)
+                        } else {
+                            outboxQueueManager.cancelServerAckWaiter(packetId)
+                        }
+                    } catch (e: Exception) {
+                        outboxQueueManager.cancelServerAckWaiter(packetId)
+                        Log.w(TAG, "Wire packet dispatch failed or offline: ${e.message}")
+                    }
+                }
+            )
 
             Result.success(messageEntity.toDomain())
         } catch (e: Exception) {

@@ -80,11 +80,12 @@ func (r *PostgresRepository) CreateAccount(account *identity.UserAccount) error 
 		INSERT INTO accounts (
 			id, nx_id, public_key_hex, dh_key_hex, phone_number, phone_hmac, phone_encrypted,
 			phone_verified, is_discoverable_by_phone, google_id, supabase_user_id,
-			email, profile_name, avatar_url, bio, gender, age, created_at, updated_at
+			email, profile_name, avatar_url, bio, gender, age, date_of_birth, last_age_updated_year,
+			created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4, NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
 			$8, $9, NULLIF($10, ''), NULLIF($11, ''),
-			NULLIF($12, ''), $13, $14, $15, $16, $17, $18, $19
+			NULLIF($12, ''), $13, $14, $15, $16, $17, NULLIF($18, ''), $19, $20, $21
 		);
 	`
 
@@ -93,7 +94,7 @@ func (r *PostgresRepository) CreateAccount(account *identity.UserAccount) error 
 		account.PhoneHMAC, account.PhoneEncrypted,
 		account.PhoneVerified, account.IsDiscoverableByPhone, account.GoogleID, account.SupabaseUserID,
 		account.Email, account.ProfileName, account.AvatarUrl, account.Bio, account.Gender, account.Age,
-		account.CreatedAt, account.UpdatedAt,
+		account.DateOfBirth, account.LastAgeUpdatedYear, account.CreatedAt, account.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to insert account %s: %w", account.NxID, err)
@@ -107,7 +108,8 @@ const accountSelectFields = `
 	COALESCE(phone_hmac, ''), COALESCE(phone_encrypted, ''),
 	phone_verified, is_discoverable_by_phone, COALESCE(google_id, ''), COALESCE(supabase_user_id, ''),
 	COALESCE(email, ''), profile_name, COALESCE(avatar_url, ''), COALESCE(bio, ''),
-	COALESCE(gender, ''), age, created_at, updated_at
+	COALESCE(gender, ''), age, COALESCE(date_of_birth, ''), COALESCE(last_age_updated_year, 0),
+	created_at, updated_at
 `
 
 func scanAccount(row pgx.Row) (*identity.UserAccount, error) {
@@ -117,7 +119,7 @@ func scanAccount(row pgx.Row) (*identity.UserAccount, error) {
 		&a.PhoneHMAC, &a.PhoneEncrypted,
 		&a.PhoneVerified, &a.IsDiscoverableByPhone, &a.GoogleID, &a.SupabaseUserID,
 		&a.Email, &a.ProfileName, &a.AvatarUrl, &a.Bio,
-		&a.Gender, &a.Age, &a.CreatedAt, &a.UpdatedAt,
+		&a.Gender, &a.Age, &a.DateOfBirth, &a.LastAgeUpdatedYear, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -259,7 +261,9 @@ func (r *PostgresRepository) UpdateAccount(account *identity.UserAccount) error 
 			bio = $14,
 			gender = $15,
 			age = $16,
-			updated_at = $17
+			date_of_birth = NULLIF($17, ''),
+			last_age_updated_year = $18,
+			updated_at = $19
 		WHERE nx_id = $1;
 	`
 
@@ -268,7 +272,7 @@ func (r *PostgresRepository) UpdateAccount(account *identity.UserAccount) error 
 		account.PhoneHMAC, account.PhoneEncrypted,
 		account.PhoneVerified, account.IsDiscoverableByPhone, account.GoogleID, account.SupabaseUserID,
 		account.Email, account.ProfileName, account.AvatarUrl, account.Bio,
-		account.Gender, account.Age, account.UpdatedAt,
+		account.Gender, account.Age, account.DateOfBirth, account.LastAgeUpdatedYear, account.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update account %s: %w", account.NxID, err)

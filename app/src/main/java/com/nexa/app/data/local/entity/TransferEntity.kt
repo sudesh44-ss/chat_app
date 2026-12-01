@@ -25,6 +25,8 @@ data class TransferEntity(
     val status: String,              // PENDING, ACTIVE, PAUSED, COMPLETED, FAILED
     val isIncoming: Boolean,
     val timestamp: Long = System.currentTimeMillis(),
+    val clientSeq: Long = 0L,
+    val prevMessageId: String? = null,
     val securityState: String = "OFFERED",
     val scanResult: String = "SCANNING",
     val quarantinePath: String? = null,
@@ -33,5 +35,10 @@ data class TransferEntity(
     val isExplicitlyAccepted: Boolean = false,
     val expiryTimestamp: Long = 0L,
     val fileClassification: String = "UNKNOWN",
-    val caption: String? = null
+    val caption: String? = null,
+    val transferStage: String = "SANDBOX_SCANNING",
+    val progressPercent: Int = 0,
+    val scanProgressPercent: Int = 0,
+    val transferredBytes: Long = 0L,
+    val isForwarded: Boolean = false
 )

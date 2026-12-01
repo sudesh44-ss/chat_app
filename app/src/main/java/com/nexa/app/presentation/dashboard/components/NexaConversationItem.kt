@@ -24,13 +24,19 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.R
@@ -57,24 +63,30 @@ fun NexaConversationItem(
     isPeerOnline: Boolean = false,
     isPeerTyping: Boolean = false,
     peerOfflineStatusText: String? = null,
+    draftText: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onPhotoClick: ((Any) -> Unit)? = null,
+    contextMenuContent: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val isGroup = chat.conversationId.contains("group", ignoreCase = true) ||
-        chat.participantNxId.contains("GROUP", ignoreCase = true)
+    val isGroup = isGroupConversation(chat)
     val isDemo = chat.participantNxId.startsWith("NX-DEMO") || chat.conversationId.startsWith("demo_")
-    val hasGhostUnread = GhostSessionManager.getInstance().hasUnreadGhostMessages(chat.conversationId)
+    val ghostSessions by GhostSessionManager.getInstance().sessions.collectAsState()
+    val hasGhostUnread = ghostSessions.values.any { session ->
+        (session.conversationId == chat.conversationId || session.peerNxId == chat.participantNxId) &&
+            session.unreadGhostCount > 0
+    }
     val isUnread = chat.unreadCount > 0 || chat.hasManualUnread || hasGhostUnread
 
-    NexaGlassSurface(
-        modifier = modifier
-            .fillMaxWidth()
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
-            ),
+    Box(modifier = modifier.fillMaxWidth()) {
+        NexaGlassSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = onLongClick
+                ),
         shape = RoundedCornerShape(NexaGlassTokens.LargeCardRadius),
         elevation = if (isSelected) 8.dp else 3.dp,
         isSelected = isSelected
@@ -225,26 +237,40 @@ fun NexaConversationItem(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val previewText = when {
-                        isPeerTyping -> "typing..."
-                        hasGhostUnread -> "👻 New Ghost message"
-                        chat.lastMessageText.isNotBlank() -> chat.lastMessageText
-                        !peerOfflineStatusText.isNullOrBlank() -> peerOfflineStatusText
-                        else -> "No messages yet"
+                    val cleanDraft = draftText?.trim().orEmpty()
+                    val hasDraft = cleanDraft.isNotEmpty()
+                    val previewAnnotatedText: AnnotatedString = when {
+                        isPeerTyping -> AnnotatedString("typing...")
+                        hasGhostUnread -> AnnotatedString("👻 New Ghost message")
+                        hasDraft -> buildAnnotatedString {
+                            withStyle(
+                                SpanStyle(
+                                    color = Color(0xFF34D399),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            ) {
+                                append("Draft: ")
+                            }
+                            append(cleanDraft.replace('\n', ' '))
+                        }
+                        chat.lastMessageText.isNotBlank() -> AnnotatedString(chat.lastMessageText)
+                        !peerOfflineStatusText.isNullOrBlank() -> AnnotatedString(peerOfflineStatusText)
+                        else -> AnnotatedString("No messages yet")
                     }
                     val previewColor = when {
                         isPeerTyping -> Color(0xFF34D399)
                         hasGhostUnread -> Color(0xFF34D399)
+                        hasDraft -> MaterialTheme.colorScheme.onSurface
                         isUnread -> MaterialTheme.colorScheme.onSurface
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val previewFontWeight = when {
                         isPeerTyping -> FontWeight.Medium
-                        isUnread -> FontWeight.SemiBold
+                        isUnread && !hasDraft -> FontWeight.Bold
                         else -> FontWeight.Normal
                     }
                     Text(
-                        text = previewText,
+                        text = previewAnnotatedText,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = 13.sp,
                             fontWeight = previewFontWeight
@@ -280,6 +306,8 @@ fun NexaConversationItem(
                 }
             }
         }
+        }
+        contextMenuContent?.invoke()
     }
 }
 

@@ -113,9 +113,12 @@ fun AccountScreen(
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var activeNxIdState by remember { mutableStateOf<String?>(null) }
 
-    // Synchronize live profile from remote PostgreSQL backend on mount
+    // Synchronize live profile from remote PostgreSQL backend & verify birthday +1 rollover on mount
     LaunchedEffect(Unit) {
         activeNxIdState = authRepository.getActiveNxId()
+        (context.applicationContext as? com.nexa.app.NexaApplication)
+            ?.birthdayAgeSyncManager
+            ?.verifyAndSyncAgeIfBirthday()
         authRepository.fetchRemoteProfile()
     }
 

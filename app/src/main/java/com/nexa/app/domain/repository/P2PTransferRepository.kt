@@ -19,13 +19,15 @@ interface P2PTransferRepository {
         fileName: String,
         fileSizeBytes: Long,
         caption: String? = null,
-        isOriginalQuality: Boolean = false
+        isOriginalQuality: Boolean = false,
+        isForwarded: Boolean = false
     ): Result<Long>
 
     suspend fun acceptTransfer(transferId: Long): Result<Unit>
     suspend fun declineTransfer(transferId: Long): Result<Unit>
     suspend fun pauseTransfer(transferId: Long): Result<Unit>
     suspend fun resumeTransfer(transferId: Long): Result<Unit>
+    suspend fun retryTransfer(transferId: Long): Result<Unit> = Result.failure(UnsupportedOperationException("Retry not supported"))
     suspend fun cancelTransfer(transferId: Long): Result<Unit>
 
     suspend fun shredTransferQuarantine(transferId: Long): Result<Unit>

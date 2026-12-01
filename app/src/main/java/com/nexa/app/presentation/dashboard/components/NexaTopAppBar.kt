@@ -1,5 +1,11 @@
 package com.nexa.app.presentation.dashboard.components
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,6 +55,8 @@ fun NexaTopAppBar(
     displayName: String = "NEXA",
     hasPendingRequests: Boolean = false,
     unreadActivityCount: Int = 0,
+    isMediaPlaying: Boolean = false,
+    isMediaAvailable: Boolean = false,
     onAudioHeadphonesClick: () -> Unit = {},
     onBrandClick: () -> Unit = {},
     onFriendRequestsClick: () -> Unit = {},
@@ -76,12 +85,53 @@ fun NexaTopAppBar(
                 onClick = onAudioHeadphonesClick,
                 modifier = Modifier.size(44.dp)
             ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_nexa_headphones),
-                    contentDescription = "Audio / Radio Mode",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(24.dp)
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_nexa_headphones),
+                        contentDescription = "Dynamic Island Media Controls",
+                        tint = if (isMediaPlaying || isMediaAvailable) {
+                            Color(0xFF34D399)
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        modifier = Modifier.size(24.dp)
+                    )
+
+                    if (isMediaPlaying) {
+                        HeaderMiniEqualizer(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .background(
+                                    color = Color(0xFF0F1318),
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                                .border(
+                                    width = 0.75.dp,
+                                    color = Color(0xFF34D399).copy(alpha = 0.55f),
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                                .padding(horizontal = 3.dp, vertical = 2.dp)
+                        )
+                    } else if (isMediaAvailable) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(8.dp)
+                                .background(
+                                    color = Color(0xFF34D399),
+                                    shape = CircleShape
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shape = CircleShape
+                                )
+                        )
+                    }
+                }
             }
 
             // Center: NEXA Branding
@@ -243,5 +293,56 @@ private fun RelayStatusBullet(connectionState: ConnectionState) {
             ),
             color = dotColor
         )
+    }
+}
+
+@Composable
+private fun HeaderMiniEqualizer(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "header_mini_eq")
+    val bar1 by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 420, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "eq1"
+    )
+    val bar2 by transition.animateFloat(
+        initialValue = 0.95f,
+        targetValue = 0.3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 360, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "eq2"
+    )
+    val bar3 by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.9f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 480, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "eq3"
+    )
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+        verticalAlignment = Alignment.Bottom
+    ) {
+        val maxH = 8.dp
+        listOf(bar1, bar2, bar3).forEach { fraction ->
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .size(width = 2.dp, height = maxH * fraction)
+                    .background(
+                        color = Color(0xFF34D399),
+                        shape = RoundedCornerShape(1.dp)
+                    )
+            )
+        }
     }
 }

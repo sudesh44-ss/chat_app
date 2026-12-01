@@ -277,11 +277,12 @@ fun SettingsScreen(
             ) {
                 NexaFloatingBottomNavigation(
                     currentDestination = BottomNavDestination.SETTINGS,
-                    showPlusButton = false,
+                    showPlusButton = true,
                     missedCallsCount = missedCallsCount,
                     onNavigateHome = onNavigateHome,
                     onNavigateCalls = onNavigateCalls,
-                    onNavigateProfile = onNavigateProfile
+                    onNavigateProfile = onNavigateProfile,
+                    onTogglePlusMenu = onNavigateHome
                 )
             }
         }

@@ -377,3 +377,67 @@ done:
 		t.Fatal("bob did not receive any typing packets")
 	}
 }
+
+func TestPresence_OnlineHiddenOfflineRelay(t *testing.T) {
+	buffer, _ := queue.NewRedisBufferWithConfig("", "localhost:6379", "", false)
+	defer buffer.Close()
+	hub := NewHub(buffer)
+
+	aliceSession := &ClientSession{
+		Hub:           hub,
+		NxId:          "NX-ALICE",
+		DeviceId:      "dev_alice",
+		Send:          make(chan []byte, 10),
+		Authenticated: true,
+	}
+	bobSession := &ClientSession{
+		Hub:           hub,
+		NxId:          "NX-BOB",
+		DeviceId:      "dev_bob",
+		Send:          make(chan []byte, 10),
+		Authenticated: true,
+	}
+
+	hub.Register(aliceSession)
+	hub.Register(bobSession)
+
+	statuses := []wire.PresenceStatus{
+		wire.PresenceStatus_PRESENCE_ONLINE,
+		wire.PresenceStatus_PRESENCE_HIDDEN,
+		wire.PresenceStatus_PRESENCE_OFFLINE,
+	}
+
+	for idx, status := range statuses {
+		pkt := &wire.NexaWirePacket{
+			PacketId:      fmt.Sprintf("presence_%d", idx),
+			Type:          wire.PacketType_PACKET_PRESENCE,
+			SenderNxId:    "NX-ALICE",
+			RecipientNxId: "NX-BOB",
+			Timestamp:     time.Now().UnixMilli(),
+			Presence: &wire.PresencePayload{
+				NxId:        "NX-ALICE",
+				Status:      status,
+				Timestamp:   time.Now().UnixMilli(),
+				OfflineMode: 2,
+			},
+		}
+		raw, err := pkt.Encode()
+		if err != nil {
+			t.Fatalf("failed to encode presence packet: %v", err)
+		}
+		hub.RouteDecodedPacket(aliceSession, pkt, raw)
+
+		select {
+		case gotBytes := <-bobSession.Send:
+			decoded, err := wire.Decode(gotBytes)
+			if err != nil {
+				t.Fatalf("failed to decode relayed presence packet: %v", err)
+			}
+			if decoded.Presence == nil || decoded.Presence.Status != status {
+				t.Fatalf("expected presence status %v, got %v", status, decoded.Presence)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("bob timed out waiting for presence status %v", status)
+		}
+	}
+}

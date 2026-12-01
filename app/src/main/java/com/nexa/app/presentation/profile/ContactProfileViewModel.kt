@@ -51,6 +51,9 @@ class ContactProfileViewModel(
     )
     val uiState: StateFlow<ContactProfileUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    private var isSelfProfile: Boolean = false
+
     init {
         loadContactProfile()
         observePinnedMessages()
@@ -64,6 +67,7 @@ class ContactProfileViewModel(
                 val contact = contactDao.getContact(participantNxId)
                 val myProfile = userDao.getLocalProfile()
                 val isSelf = participantNxId == myProfile?.nxId
+                isSelfProfile = isSelf
                 val chat = if (initialConversationId.isNotBlank()) {
                     chatDao.getChatById(initialConversationId)
                 } else {
@@ -306,22 +310,68 @@ class ContactProfileViewModel(
 
     fun setShowOnlineStatus(show: Boolean) {
         chatPrivacyPrefs.showOnlineStatus = show
-        _uiState.update { it.copy(showOnlineStatus = show, isOnline = show && it.onlinePrivacyMode != OnlinePrivacyMode.NOBODY) }
+        _uiState.update { current ->
+            if (isSelfProfile) {
+                val canView = show && current.onlinePrivacyMode != OnlinePrivacyMode.NOBODY
+                val selfStatusText = if (canView) "Online" else chatPrivacyPrefs.offlineStatusMode.formatStatus(current.displayName)
+                current.copy(showOnlineStatus = show, isOnline = canView, lastSeenText = selfStatusText)
+            } else {
+                current.copy(showOnlineStatus = show)
+            }
+        }
+        val effectiveStatus = if (show && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY) {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_ONLINE
+        } else {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_HIDDEN
+        }
+        chatRepository.sendPresenceStatus(effectiveStatus)
     }
 
     fun setPresenceMode(mode: OnlinePrivacyMode) {
         chatPrivacyPrefs.onlinePresenceMode = mode
-        _uiState.update { it.copy(onlinePrivacyMode = mode, isOnline = it.showOnlineStatus && mode != OnlinePrivacyMode.NOBODY) }
+        _uiState.update { current ->
+            if (isSelfProfile) {
+                val canView = current.showOnlineStatus && mode != OnlinePrivacyMode.NOBODY
+                val selfStatusText = if (canView) "Online" else chatPrivacyPrefs.offlineStatusMode.formatStatus(current.displayName)
+                current.copy(onlinePrivacyMode = mode, isOnline = canView, lastSeenText = selfStatusText)
+            } else {
+                current.copy(onlinePrivacyMode = mode)
+            }
+        }
+        val effectiveStatus = if (chatPrivacyPrefs.showOnlineStatus && mode != OnlinePrivacyMode.NOBODY) {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_ONLINE
+        } else {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_HIDDEN
+        }
+        chatRepository.sendPresenceStatus(effectiveStatus)
     }
 
     fun setOfflinePresenceMode(mode: OfflinePresenceMode) {
         chatPrivacyPrefs.offlinePresenceMode = mode
-        _uiState.update { it.copy(offlinePresenceMode = mode) }
+        _uiState.update { current ->
+            if (isSelfProfile && !current.isOnline) {
+                current.copy(offlinePresenceMode = mode, lastSeenText = mode.toOfflineStatusMode().formatStatus(current.displayName))
+            } else {
+                current.copy(offlinePresenceMode = mode)
+            }
+        }
+        val effectiveStatus = if (chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY) {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_ONLINE
+        } else {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_HIDDEN
+        }
+        chatRepository.sendPresenceStatus(effectiveStatus)
     }
 
     fun setSelectedOnlineStatusContacts(contacts: Set<String>) {
         chatPrivacyPrefs.selectedOnlineStatusContacts = contacts
         _uiState.update { it.copy(selectedOnlineStatusContacts = contacts.toList()) }
+        val effectiveStatus = if (chatPrivacyPrefs.showOnlineStatus && chatPrivacyPrefs.onlinePresenceMode != OnlinePrivacyMode.NOBODY) {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_ONLINE
+        } else {
+            com.nexa.app.core.proto.PresenceStatus.PRESENCE_HIDDEN
+        }
+        chatRepository.sendPresenceStatus(effectiveStatus)
     }
 
     fun setTypingMode(mode: TypingPrivacyMode) {

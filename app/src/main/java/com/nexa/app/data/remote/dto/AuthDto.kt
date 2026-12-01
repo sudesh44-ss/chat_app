@@ -18,7 +18,8 @@ data class VerifyOtpRequest(
     val profileName: String,
     val age: Int?,
     val gender: String?,
-    val bio: String?
+    val bio: String?,
+    val dateOfBirth: String? = null
 )
 
 data class RegistrationSuccessResponse(
@@ -112,6 +113,7 @@ data class InitiateReverseVerifyRequestDto(
     val avatarUrl: String? = null,
     val gender: String? = null,
     val age: Int? = null,
+    val dateOfBirth: String? = null,
     val bio: String? = null,
     val publicKeyHex: String,
     val dhPublicKeyHex: String? = null,
@@ -150,6 +152,8 @@ data class RemoteUserProfileDto(
     val bio: String? = null,
     val gender: String? = null,
     val age: Int? = null,
+    val dateOfBirth: String? = null,
+    val lastAgeUpdatedYear: Int = 0,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L
 )
@@ -182,6 +186,7 @@ data class FirebaseVerifyRequestDto(
     val avatarUrl: String? = null,
     val gender: String? = null,
     val age: Int? = null,
+    val dateOfBirth: String? = null,
     val bio: String? = null,
     val publicKeyHex: String,
     val dhPublicKeyHex: String? = null,
@@ -203,6 +208,7 @@ data class TruecallerVerifyRequestDto(
     val avatarUrl: String? = null,
     val gender: String? = null,
     val age: Int? = null,
+    val dateOfBirth: String? = null,
     val bio: String? = null,
     val publicKeyHex: String,
     val dhPublicKeyHex: String? = null,

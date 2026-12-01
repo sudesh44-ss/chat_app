@@ -70,6 +70,11 @@ fun NexaVoiceNoteBubble(
     onFailedClick: ((Message) -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     onReactionClick: ((String) -> Unit)? = null,
+    peerName: String? = null,
+    peerAvatarUrl: String? = null,
+    participantNxId: String? = null,
+    isGroup: Boolean = false,
+    isGhostChat: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -159,6 +164,18 @@ fun NexaVoiceNoteBubble(
                 Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
+                    // Forwarded Eyebrow Tag
+                    if (message.isForwarded) {
+                        Text(
+                            text = "↪ Forwarded",
+                            fontSize = 10.sp,
+                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                            fontWeight = FontWeight.Medium,
+                            color = timeColor,
+                            modifier = Modifier.padding(bottom = 3.dp)
+                        )
+                    }
+
                     // 1. Pinned Badge (if pinned)
                     if (message.isPinned) {
                         Row(
@@ -239,10 +256,24 @@ fun NexaVoiceNoteBubble(
                                 .clip(CircleShape)
                                 .background(Color(0xFF34D399))
                                 .clickable {
+                                    val isGhost = isGhostChat || message.conversationId.startsWith("ghost_", ignoreCase = true)
+                                    val isAudio = message.messageType == com.nexa.app.domain.model.MessageType.AUDIO
                                     playerManager.playOrPause(
                                         mediaId = message.packetId,
                                         pathOrUri = meta.filePath,
-                                        fallbackDurationMs = meta.durationMs
+                                        fallbackDurationMs = meta.durationMs,
+                                        chatId = message.conversationId,
+                                        participantNxId = participantNxId ?: if (message.isOutgoing) null else message.senderNxId,
+                                        peerName = peerName,
+                                        peerAvatarUrl = peerAvatarUrl,
+                                        isGroup = isGroup,
+                                        isGhostChat = isGhost,
+                                        isAudioFile = isAudio,
+                                        trackTitle = if (isAudio) {
+                                            meta.filePath.substringAfterLast('/').takeIf { it.isNotBlank() }
+                                        } else {
+                                            null
+                                        }
                                     )
                                 },
                             contentAlignment = Alignment.Center

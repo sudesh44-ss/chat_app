@@ -32,6 +32,7 @@ class TypingAndGreenDotPolicyUnitTests {
 
     @Before
     fun setUp() {
+        DefaultPresenceRepository.resetForTests()
         presenceRepository = DefaultPresenceRepository.getInstance()
         presenceRepository.clear()
     }

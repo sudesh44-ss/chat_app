@@ -122,5 +122,15 @@ interface AuthRepository {
     suspend fun getDevices(): Result<List<com.nexa.app.data.remote.dto.DeviceInfoDto>> = Result.success(emptyList())
     suspend fun revokeDevice(deviceId: String): Result<Boolean> = Result.success(false)
 
+    // Date of Birth & Automatic Birthday Age Sync
+    fun setPendingOnboardingDob(dobIso: String?) {}
+    fun getPendingOnboardingDob(): String? = null
+    suspend fun syncAgeUpdate(
+        nxId: String,
+        age: Int,
+        dateOfBirth: String?,
+        updatedYear: Int
+    ): Result<Unit> = Result.success(Unit)
+
     suspend fun clearSession()
 }

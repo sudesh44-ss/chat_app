@@ -1,5 +1,6 @@
 package com.nexa.app.data.local.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.nexa.app.domain.model.UserProfile
@@ -17,7 +18,11 @@ data class UserEntity(
     val bio: String?,
     val publicKeyHex: String,
     val isVerified: Boolean,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    @ColumnInfo(name = "date_of_birth")
+    val dateOfBirth: String? = null,
+    @ColumnInfo(name = "last_age_updated_year")
+    val lastAgeUpdatedYear: Int = 0
 )
 
 fun UserEntity.toDomain(fallbackAvatarUrl: String? = null): UserProfile {
@@ -28,6 +33,8 @@ fun UserEntity.toDomain(fallbackAvatarUrl: String? = null): UserProfile {
         email = email,
         avatarUrl = avatarUrl ?: fallbackAvatarUrl,
         age = age,
+        dateOfBirth = dateOfBirth,
+        lastAgeUpdatedYear = lastAgeUpdatedYear,
         gender = gender,
         bio = bio,
         publicKeyHex = publicKeyHex,
@@ -48,6 +55,8 @@ fun UserProfile.toEntity(): UserEntity {
         bio = bio,
         publicKeyHex = publicKeyHex,
         isVerified = isVerified,
-        createdAt = createdAt
+        createdAt = createdAt,
+        dateOfBirth = dateOfBirth,
+        lastAgeUpdatedYear = lastAgeUpdatedYear
     )
 }

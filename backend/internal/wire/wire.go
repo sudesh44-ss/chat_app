@@ -31,6 +31,7 @@ const (
 	PacketType_PACKET_GHOST_TYPING     PacketType = 21
 	PacketType_PACKET_GHOST_RECEIPT    PacketType = 22
 	PacketType_PACKET_GHOST_SCREENSHOT PacketType = 23
+	PacketType_PACKET_NORMAL_SCREENSHOT PacketType = 24
 )
 
 type PresenceStatus int32

@@ -79,12 +79,16 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -123,7 +127,9 @@ import com.nexa.app.presentation.chat.components.NexaTransportSelector
 import com.nexa.app.presentation.chat.components.TransportModeSelectorSheet
 import com.nexa.app.presentation.chat.components.PinDurationDialog
 import com.nexa.app.presentation.chat.components.PinnedMessageBanner
+import com.nexa.app.presentation.chat.components.PinnedMessagesBottomSheet
 import com.nexa.app.presentation.chat.components.PinnedMessageUiModel
+import com.nexa.app.presentation.chat.components.formatPinnedMessagePreview
 import com.nexa.app.presentation.chat.components.ScheduleMessageDialog
 import com.nexa.app.presentation.chat.components.ScheduledMessagesSheet
 import com.nexa.app.presentation.chat.components.SmsFailureBottomSheet
@@ -153,6 +159,7 @@ import com.nexa.app.presentation.transfer.components.FilePreSharePreviewDialog
 import com.nexa.app.presentation.transfer.components.IncomingTransferDialog
 import com.nexa.app.presentation.transfer.components.TransferProgressCard
 import com.nexa.app.presentation.chat.components.MediaTransferBubble
+import com.nexa.app.presentation.chat.components.ForwardRecipientPickerSheet
 import com.nexa.app.presentation.chat.components.NexaTransferContextMenu
 import com.nexa.app.presentation.chat.components.TransferContextMenuAction
 import com.nexa.app.presentation.chat.components.TextMessageInfoDialog
@@ -172,15 +179,21 @@ import kotlinx.coroutines.launch
 sealed interface ChatTimelineItem {
     val timelineId: String
     val timestamp: Long
+    val clientSeq: Long
+    val tieBreakerSeq: Long
 
     data class TextMessageItem(val message: Message) : ChatTimelineItem {
         override val timelineId: String get() = message.packetId.ifBlank { "${message.conversationId}:${message.localSequence}:${message.timestamp}" }
         override val timestamp: Long get() = message.timestamp
+        override val clientSeq: Long get() = message.clientSeq
+        override val tieBreakerSeq: Long get() = message.localSequence
     }
 
     data class MediaTransferItem(val transfer: TransferEntity) : ChatTimelineItem {
         override val timelineId: String get() = "transfer_${transfer.transferId}"
         override val timestamp: Long get() = transfer.timestamp
+        override val clientSeq: Long get() = transfer.clientSeq
+        override val tieBreakerSeq: Long get() = transfer.transferId
     }
 }
 
@@ -299,9 +312,11 @@ fun ChatScreen(
                 isAttachmentMenuOpen ||
                 isOverflowMenuOpen ||
                 uiState.showScheduleDialog ||
-                uiState.showScheduledMessagesSheet
+                uiState.showScheduledMessagesSheet ||
+                uiState.showForwardPicker
     ) {
         when {
+            uiState.showForwardPicker -> viewModel.onEvent(ChatUiEvent.DismissForwardPicker)
             activeMediaComposerPayload != null -> activeMediaComposerPayload = null
             selectedMessageForMenu != null -> selectedMessageForMenu = null
             selectedTransferForMenu != null -> selectedTransferForMenu = null
@@ -331,6 +346,26 @@ fun ChatScreen(
             )
         )
         transferViewModel?.bindConversation(conversationId)
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.forwardConfirmationFlow.collect { confirmationMsg ->
+            snackbarHostState.showSnackbar(confirmationMsg)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel, conversationId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.onEvent(ChatUiEvent.FlushDraft)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.onEvent(ChatUiEvent.FlushDraft)
+        }
     }
 
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
@@ -618,10 +653,39 @@ fun ChatScreen(
         }
     }
 
-    // Navigate and scroll to target message from search / date navigation
-    LaunchedEffect(Unit) {
-        viewModel.navigateToMessageFlow.collect { targetPacketId ->
-            val targetIndex = uiState.messages.indexOfFirst { it.packetId == targetPacketId }
+    // Unified causal FIFO timeline shared across date search, jump scroll, and LazyColumn
+    val timelineItems = remember(uiState.messages, transferUiState?.conversationTransfers) {
+        val msgs = uiState.messages.map { ChatTimelineItem.TextMessageItem(it) }
+        val transfers = transferUiState?.conversationTransfers.orEmpty().map { ChatTimelineItem.MediaTransferItem(it) }
+        (msgs + transfers).sortedWith(
+            compareBy<ChatTimelineItem>(
+                { if (it.clientSeq > 0L) 0 else 1 },
+                { it.clientSeq },
+                { it.timestamp },
+                { it.tieBreakerSeq }
+            )
+        )
+    }
+    val latestTimelineItems by rememberUpdatedState(timelineItems)
+
+    // Navigate and scroll to target message/transfer (and its top date header) from search / date navigation / pinned banner
+    LaunchedEffect(viewModel) {
+        viewModel.navigateToMessageFlow.collect { targetId ->
+            var targetIndex = latestTimelineItems.indexOfFirst { item ->
+                item.timelineId == targetId ||
+                    (item is ChatTimelineItem.TextMessageItem && item.message.packetId == targetId)
+            }
+            if (targetIndex < 0) {
+                // Allow a brief frame for expanded older history to recompose into latestTimelineItems
+                repeat(5) {
+                    kotlinx.coroutines.delay(16)
+                    targetIndex = latestTimelineItems.indexOfFirst { item ->
+                        item.timelineId == targetId ||
+                            (item is ChatTimelineItem.TextMessageItem && item.message.packetId == targetId)
+                    }
+                    if (targetIndex >= 0) return@repeat
+                }
+            }
             if (targetIndex >= 0) {
                 listState.animateScrollToItem(targetIndex)
             } else {
@@ -632,8 +696,9 @@ fun ChatScreen(
 
     // Auto-scroll to bottom on new message
     LaunchedEffect(uiState.messages.size) {
-        if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.messages.size - 1)
+        val total = latestTimelineItems.size
+        if (total > 0) {
+            listState.animateScrollToItem(total - 1)
         }
     }
 
@@ -1286,30 +1351,37 @@ fun ChatScreen(
                     }
                 }
 
-                // Pinned Messages Banner (Multi-pin cycle carousel)
+                // Telegram-Style Top Pinned Messages Banner (Cycles up to 4 pins + auto-loads older history)
+                val canManagePins = !uiState.isGroup || uiState.isCurrentUserAdmin
                 if (uiState.pinnedMessages.isNotEmpty()) {
-                    val pinnedUiModels = remember(uiState.pinnedMessages, uiState.messages) {
+                    val pinnedUiModels = remember(uiState.pinnedMessages, timelineItems) {
                         uiState.pinnedMessages.map { pin ->
-                            val origIdx = uiState.messages.indexOfFirst { it.packetId == pin.packetId }.coerceAtLeast(0)
+                            val origIdx = timelineItems.indexOfFirst {
+                                it is ChatTimelineItem.TextMessageItem && it.message.packetId == pin.packetId
+                            }
                             PinnedMessageUiModel(
                                 messageId = pin.packetId,
-                                previewText = pin.plainTextContent.take(60),
+                                previewText = formatPinnedMessagePreview(pin),
                                 originalListIndex = origIdx
                             )
                         }
                     }
                     PinnedMessageBanner(
                         pinnedMessages = pinnedUiModels,
-                        currentIndex = uiState.currentPinnedIndex,
+                        currentIndex = uiState.activePinCursorIndex,
                         onBannerClick = {
-                            val curr = uiState.currentPinnedIndex.coerceIn(0, pinnedUiModels.lastIndex)
-                            val target = pinnedUiModels[curr]
-                            coroutineScope.launch {
-                                listState.animateScrollToItem(target.originalListIndex)
-                            }
                             viewModel.onEvent(ChatUiEvent.OnPinnedBannerClicked)
                         },
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                        onAllPinsClick = {
+                            viewModel.onEvent(ChatUiEvent.SetAllPinsSheetVisible(true))
+                        },
+                        onUnpinClick = { uiModel ->
+                            uiState.pinnedMessages
+                                .firstOrNull { it.packetId == uiModel.messageId }
+                                ?.let { viewModel.onEvent(ChatUiEvent.RequestUnpinMessage(it)) }
+                        },
+                        canUnpin = canManagePins,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
 
@@ -1344,13 +1416,34 @@ fun ChatScreen(
                     }
                 }
 
-                // 2. Vertically Scrollable Message Stream or Cleared Chat Empty State
-                val timelineItems = remember(uiState.messages, transferUiState?.conversationTransfers) {
-                    val msgs = uiState.messages.map { ChatTimelineItem.TextMessageItem(it) }
-                    val transfers = transferUiState?.conversationTransfers.orEmpty().map { ChatTimelineItem.MediaTransferItem(it) }
-                    (msgs + transfers).sortedBy { it.timestamp }
+                // Nearest-Date Jump Pill ("No messages on 1 Nov · Jumped to 2 Nov")
+                AnimatedVisibility(
+                    visible = !uiState.dateJumpNotice.isNullOrBlank(),
+                    enter = fadeIn(tween(220)) + expandVertically(),
+                    exit = fadeOut(tween(220)) + shrinkVertically(),
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Surface(
+                        color = Color(0xEB0F172A),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0x6634D399)),
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clickable { viewModel.onEvent(ChatUiEvent.DismissDateJumpNotice) }
+                    ) {
+                        Text(
+                            text = uiState.dateJumpNotice.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = Color(0xFFE2E8F0),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
                 }
 
+                // 2. Vertically Scrollable Message Stream or Cleared Chat Empty State
                 if (uiState.isContactBlocked && timelineItems.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -1479,6 +1572,11 @@ fun ChatScreen(
                                                     isHighlighted = uiState.highlightedMessageId == msg.packetId ||
                                                             selectedMessageForMenu?.packetId == msg.packetId,
                                                     originalQuotedMessage = originalQuoted,
+                                                    peerName = uiState.participantName,
+                                                    peerAvatarUrl = uiState.participantAvatarUrl,
+                                                    participantNxId = uiState.participantNxId,
+                                                    isGroup = uiState.isGroup,
+                                                    isGhostChat = false,
                                                     onQuotedMessageClick = { targetPacketId ->
                                                         val targetIndex = timelineItems.indexOfFirst {
                                                             it is ChatTimelineItem.TextMessageItem && it.message.packetId == targetPacketId
@@ -1565,6 +1663,9 @@ fun ChatScreen(
                                     MediaTransferBubble(
                                         transfer = transfer,
                                         speedMBps = transferUiState?.transferSpeeds?.get(transfer.transferId),
+                                        mediaTransferState = transferUiState?.transferProgressStates?.get(transfer.transferId),
+                                        isHighlighted = uiState.highlightedMessageId == transferKey ||
+                                                selectedTransferForMenu?.transferId == transfer.transferId,
                                         reactions = trReactions,
                                         onReactionClick = { emoji ->
                                             val list = messageReactions.getOrPut(transferKey) { mutableListOf() }
@@ -1592,6 +1693,7 @@ fun ChatScreen(
                                         onResume = { transferViewModel?.onEvent(TransferUiEvent.ResumeTransfer(transfer.transferId)) },
                                         onCancel = { transferViewModel?.onEvent(TransferUiEvent.CancelTransfer(transfer.transferId)) },
                                         onDelete = { transferViewModel?.onEvent(TransferUiEvent.ShredQuarantine(transfer.transferId)) },
+                                        onRetry = { transferViewModel?.onEvent(TransferUiEvent.RetryTransfer(transfer.transferId)) },
                                         onLongClick = {
                                             selectedTransferForMenu = transfer
                                             isAttachmentMenuOpen = false
@@ -1613,10 +1715,17 @@ fun ChatScreen(
 
                 // 3. Bottom Composer & Optional Panels
                 val activeReplyingMessage = uiState.replyingToMessage ?: replyingMessage
-                val replySenderDisplayName = remember(activeReplyingMessage, uiState.participantName) {
-                    if (activeReplyingMessage == null) null
-                    else if (activeReplyingMessage.isOutgoing) "You"
-                    else uiState.participantName.ifBlank { activeReplyingMessage.senderNxId }
+                val replySenderDisplayName = remember(
+                    activeReplyingMessage,
+                    uiState.participantName,
+                    uiState.restoredReplyTitle
+                ) {
+                    when {
+                        activeReplyingMessage == null -> null
+                        !uiState.restoredReplyTitle.isNullOrBlank() -> uiState.restoredReplyTitle
+                        activeReplyingMessage.isOutgoing -> "You"
+                        else -> uiState.participantName.ifBlank { activeReplyingMessage.senderNxId }
+                    }
                 }
 
                 if (uiState.isContactBlocked) {
@@ -2001,6 +2110,11 @@ fun ChatScreen(
                                     reactions = messageReactions[selectedMsg.packetId].orEmpty(),
                                     isHighlighted = true,
                                     originalQuotedMessage = originalQuoted,
+                                    peerName = uiState.participantName,
+                                    peerAvatarUrl = uiState.participantAvatarUrl,
+                                    participantNxId = uiState.participantNxId,
+                                    isGroup = uiState.isGroup,
+                                    isGhostChat = false,
                                     onLongClick = null,
                                     onReactionClick = null
                                 )
@@ -2073,9 +2187,11 @@ fun ChatScreen(
                                         viewModel.onEvent(ChatUiEvent.OnInputTextChanged(selectedMsg.plainTextContent))
                                     }
                                     ContextMenuAction.FORWARD -> {
-                                        coroutineScope.launch {
-                                            snackbarHostState.showSnackbar("Forwarding message: ${selectedMsg.plainTextContent.take(20)}...")
-                                        }
+                                        viewModel.onEvent(
+                                            ChatUiEvent.OpenForwardPicker(
+                                                ForwardPayload.TextMessage(selectedMsg)
+                                            )
+                                        )
                                     }
                                     ContextMenuAction.PIN -> {
                                         if (selectedMsg.isPinned) {
@@ -2139,6 +2255,7 @@ fun ChatScreen(
                         MediaTransferBubble(
                             transfer = selectedTr,
                             speedMBps = transferUiState?.transferSpeeds?.get(selectedTr.transferId),
+                            mediaTransferState = transferUiState?.transferProgressStates?.get(selectedTr.transferId),
                             reactions = messageReactions[transferKey].orEmpty(),
                             onAccept = { transferViewModel?.onEvent(TransferUiEvent.AcceptOffer(selectedTr.transferId)) },
                             onDecline = { transferViewModel?.onEvent(TransferUiEvent.DeclineOffer(selectedTr.transferId)) },
@@ -2214,9 +2331,11 @@ fun ChatScreen(
                                             selectedTr.status == "COMPLETED" ||
                                             selectedTr.status == "SCAN_PASSED"
                                     if (isSafe) {
-                                        coroutineScope.launch {
-                                            snackbarHostState.showSnackbar("Forwarding ${selectedTr.fileName}...")
-                                        }
+                                        viewModel.onEvent(
+                                            ChatUiEvent.OpenForwardPicker(
+                                                ForwardPayload.MediaTransfer(selectedTr)
+                                            )
+                                        )
                                     } else {
                                         coroutineScope.launch {
                                             snackbarHostState.showSnackbar("Threat Guard: Cannot forward unverified or quarantined file")
@@ -2335,6 +2454,37 @@ fun ChatScreen(
                     )
                 },
                 onDismiss = { activeMediaComposerPayload = null }
+            )
+        }
+
+        // Unified Forward Recipient Picker Sheet (All Personal Chats & Groups)
+        if (uiState.showForwardPicker) {
+            ForwardRecipientPickerSheet(
+                targets = uiState.forwardTargets,
+                initialSelectedConversationIds = uiState.selectedForwardTargetIds,
+                onSelectionChanged = { selectedIds ->
+                    viewModel.onEvent(ChatUiEvent.UpdateForwardSelection(selectedIds))
+                },
+                onDismiss = { viewModel.onEvent(ChatUiEvent.DismissForwardPicker) },
+                onConfirmForward = { selectedTargets ->
+                    viewModel.onEvent(ChatUiEvent.ConfirmForward(selectedTargets))
+                }
+            )
+        }
+
+        // All Active Pinned Messages Bottom Sheet (Quick Jump & Unpin)
+        if (uiState.showAllPinsSheet && uiState.pinnedMessages.isNotEmpty()) {
+            PinnedMessagesBottomSheet(
+                pinnedMessages = uiState.pinnedMessages,
+                activeCursorIndex = uiState.activePinCursorIndex,
+                canUnpin = !uiState.isGroup || uiState.isCurrentUserAdmin,
+                onDismiss = { viewModel.onEvent(ChatUiEvent.SetAllPinsSheetVisible(false)) },
+                onJumpToMessage = { targetMsg ->
+                    viewModel.onEvent(ChatUiEvent.JumpToPinnedMessage(targetMsg.packetId))
+                },
+                onUnpinMessage = { targetMsg ->
+                    viewModel.onEvent(ChatUiEvent.RequestUnpinMessage(targetMsg))
+                }
             )
         }
     }

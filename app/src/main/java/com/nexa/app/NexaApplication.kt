@@ -44,6 +44,8 @@ import com.nexa.app.core.dtn.DtnConstants
 import com.nexa.app.core.dtn.DtnEnvelope
 import com.nexa.app.core.dtn.PairwiseRoutingTokenGenerator
 import com.nexa.app.core.proto.NexaWirePacket
+import com.nexa.app.core.ordering.ChatOutboxQueueManager
+import com.nexa.app.core.ordering.IncomingSequenceReorderBuffer
 import com.nexa.app.core.transport.NexaUniversalTransportIngest
 import com.nexa.app.core.transport.TransportMedium
 import com.nexa.app.data.remote.media.R2MediaFallbackService
@@ -116,6 +118,21 @@ class NexaApplication : Application() {
         private set
 
     lateinit var r2MediaFallbackService: R2MediaFallbackService
+        private set
+
+    lateinit var chatOutboxQueueManager: ChatOutboxQueueManager
+        private set
+
+    lateinit var incomingSequenceReorderBuffer: IncomingSequenceReorderBuffer
+        private set
+
+    lateinit var pendingForwardStateStore: com.nexa.app.core.forwarding.PendingForwardStateStore
+        private set
+
+    lateinit var birthdayAgeSyncManager: com.nexa.app.core.identity.BirthdayAgeSyncManager
+        private set
+
+    lateinit var dynamicIslandMediaRepository: com.nexa.app.core.media.DynamicIslandMediaRepository
         private set
 
     lateinit var hardwareKeystoreVault: HardwareKeystoreVault
@@ -437,7 +454,12 @@ class NexaApplication : Application() {
             conversationPrefs
         )
 
-        // 10. Initialize Chat Repository with Outbox, WebSocket, Data SMS, DTN, and Double Ratchet E2EE
+        // 10. Initialize Causal FIFO Ordering Engine + Chat Repository
+        val sequenceOrderingDao = database.sequenceOrderingDao()
+        chatOutboxQueueManager = ChatOutboxQueueManager(sequenceOrderingDao = sequenceOrderingDao)
+        incomingSequenceReorderBuffer = IncomingSequenceReorderBuffer(sequenceOrderingDao = sequenceOrderingDao)
+        pendingForwardStateStore = com.nexa.app.core.forwarding.PendingForwardStateStore(this)
+
         chatPrivacyPrefs = com.nexa.app.data.local.preferences.ChatPrivacyPrefs(this)
         chatRepository = ChatRepositoryImpl(
             messageDao = database.messageDao(),
@@ -456,7 +478,9 @@ class NexaApplication : Application() {
             chatDraftDao = database.chatDraftDao(),
             messageReactionDao = database.messageReactionDao(),
             messageAttachmentDao = database.messageAttachmentDao(),
-            conversationPreferences = conversationPrefs
+            conversationPreferences = conversationPrefs,
+            outboxQueueManager = chatOutboxQueueManager,
+            incomingReorderBuffer = incomingSequenceReorderBuffer
         )
 
         // 10b. Initialize Universal Multi-Transport Ingestion Pipeline
@@ -525,8 +549,10 @@ class NexaApplication : Application() {
                         // SMS ACK is carrier-dependent / optional
                     }
                 }
-            }
+            },
+            incomingReorderBuffer = incomingSequenceReorderBuffer
         )
+        universalTransportIngest.outboxQueueManager = chatOutboxQueueManager
         (chatRepository as? ChatRepositoryImpl)?.universalTransportIngest = universalTransportIngest
 
         // 10c. Module 3 — Encrypted SMS fallback transport
@@ -597,7 +623,9 @@ class NexaApplication : Application() {
             webRtcClient = webRtcClient,
             secureStorage = secureStorage,
             networkMonitor = networkMonitor,
-            r2FallbackService = r2MediaFallbackService
+            r2FallbackService = r2MediaFallbackService,
+            outboxQueueManager = chatOutboxQueueManager,
+            incomingReorderBuffer = incomingSequenceReorderBuffer
         )
 
         // Initialize E2EE Audio & Video Call Manager
@@ -784,7 +812,47 @@ class NexaApplication : Application() {
             Log.w(TAG, "Failed to schedule DTN opportunistic dump worker", e)
         }
 
+        // 17b. Initialize Birthday +1 Age Auto-Increment Engine, Midnight Rollover Receiver & Daily Worker
+        birthdayAgeSyncManager = com.nexa.app.core.identity.BirthdayAgeSyncManager(
+            userDao = database.userDao(),
+            authRepository = authRepository,
+            pendingSyncStore = com.nexa.app.core.identity.SecurePrefsPendingAgeSyncStore(secureStorage)
+        )
+        try {
+            com.nexa.app.data.worker.BirthdayAgeSyncWorker.scheduleDailySync(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to schedule daily birthday age sync worker", e)
+        }
+        try {
+            val dateFilter = android.content.IntentFilter().apply {
+                addAction(android.content.Intent.ACTION_DATE_CHANGED)
+                addAction(android.content.Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(android.content.Intent.ACTION_TIME_CHANGED)
+            }
+            val dateReceiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
+                    CoroutineScope(Dispatchers.IO).launch {
+                        runCatching { birthdayAgeSyncManager.verifyAndSyncAgeIfBirthday() }
+                    }
+                }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(dateReceiver, dateFilter, android.content.Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(dateReceiver, dateFilter)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register birthday rollover receiver", e)
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { birthdayAgeSyncManager.verifyAndSyncAgeIfBirthday() }
+        }
+
         // 18. Initialize Privacy-First Push Notification Subsystem
+        dynamicIslandMediaRepository = com.nexa.app.core.media.DynamicIslandMediaRepository(
+            context = this
+        )
+
         pushManager = com.nexa.app.data.remote.push.NexaPushManager(
             context = this,
             authApiService = apiService,

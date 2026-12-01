@@ -1003,7 +1003,9 @@ fun AuthNavGraph(
                     chatDao = app.database.chatDao(),
                     chatMemberDao = app.database.chatMemberDao(),
                     userDao = app.database.userDao(),
-                    messageStatusDao = app.database.messageStatusDao()
+                    messageStatusDao = app.database.messageStatusDao(),
+                    p2pTransferRepository = p2pTransferRepository,
+                    pendingForwardStateStore = app.pendingForwardStateStore
                 )
             }
             val transferViewModel = remember(conversationId) { TransferViewModel(p2pTransferRepository) }

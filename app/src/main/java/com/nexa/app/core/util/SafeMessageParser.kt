@@ -263,19 +263,26 @@ object SafeMessageParser {
         val replyToMessageId: String? = null,
         val replyToSenderNxId: String? = null,
         val replyToSnippet: String? = null,
-        val messageType: com.nexa.app.domain.model.MessageType = com.nexa.app.domain.model.MessageType.TEXT
+        val messageType: com.nexa.app.domain.model.MessageType = com.nexa.app.domain.model.MessageType.TEXT,
+        val clientSeq: Long = 0L,
+        val prevMessageId: String? = null,
+        val isForwarded: Boolean = false
     )
 
     /**
      * Parses decrypted text from Double Ratchet AEAD.
      * If the payload is a structured CHAT_MESSAGE or VOICE_NOTE JSON envelope,
-     * extracts text, reply references, and message type. Otherwise returns original text.
+     * extracts text, reply references, causal sequence fields, forwarded flag, and message type.
+     * Otherwise returns original text.
      */
     fun parseIncomingPayload(decryptedText: String): DecryptedChatMessage {
         if (decryptedText.startsWith("{")) {
             try {
                 val json = org.json.JSONObject(decryptedText)
                 val type = json.optString("type")
+                val clientSeq = json.optLong("client_seq", 0L).coerceAtLeast(0L)
+                val prevMessageId = json.optString("prev_message_id").takeIf { it.isNotBlank() }
+                val isForwarded = json.optBoolean("is_forwarded", false)
                 if (type == "CHAT_MESSAGE") {
                     val text = json.optString("text", "")
                     val replyId = json.optString("replyToMessageId").takeIf { it.isNotBlank() }
@@ -286,13 +293,33 @@ object SafeMessageParser {
                         replyToMessageId = replyId,
                         replyToSenderNxId = replySender,
                         replyToSnippet = replySnippet,
-                        messageType = com.nexa.app.domain.model.MessageType.TEXT
+                        messageType = com.nexa.app.domain.model.MessageType.TEXT,
+                        clientSeq = clientSeq,
+                        prevMessageId = prevMessageId,
+                        isForwarded = isForwarded
                     )
                 } else if (type == "VOICE_NOTE" || type == "AUDIO_FILE") {
                     val isAudio = type == "AUDIO_FILE" || json.optBoolean("isAudioFile", false)
                     return DecryptedChatMessage(
                         plainText = decryptedText,
-                        messageType = if (isAudio) com.nexa.app.domain.model.MessageType.AUDIO else com.nexa.app.domain.model.MessageType.VOICE
+                        messageType = if (isAudio) com.nexa.app.domain.model.MessageType.AUDIO else com.nexa.app.domain.model.MessageType.VOICE,
+                        clientSeq = clientSeq,
+                        prevMessageId = prevMessageId,
+                        isForwarded = isForwarded
+                    )
+                } else if (type == "MEDIA_MESSAGE") {
+                    val text = json.optString("content", json.optString("text", ""))
+                    val msgTypeStr = json.optString("messageType", "GIF")
+                    val resolvedType = runCatching {
+                        com.nexa.app.domain.model.MessageType.valueOf(msgTypeStr)
+                    }.getOrDefault(com.nexa.app.domain.model.MessageType.GIF)
+                    return DecryptedChatMessage(
+                        plainText = text,
+                        replyToMessageId = json.optString("replyToMessageId").takeIf { it.isNotBlank() },
+                        messageType = resolvedType,
+                        clientSeq = clientSeq,
+                        prevMessageId = prevMessageId,
+                        isForwarded = isForwarded
                     )
                 }
             } catch (ignored: Exception) {}
@@ -302,28 +329,81 @@ object SafeMessageParser {
 
     /**
      * Formats an outgoing message for E2EE transmission.
-     * When replying to a message, embeds replyToMessageId and safe fallback snapshot
-     * inside the encrypted payload envelope, preserving zero-server-knowledge privacy.
+     * Embeds client_seq, prev_message_id, is_forwarded, and optional reply metadata inside the AEAD encrypted envelope,
+     * keeping causal ordering tamper-proof and preserving zero-server-knowledge privacy.
      */
     fun formatOutgoingPayload(
         text: String,
         replyToMessageId: String? = null,
         replyToSenderNxId: String? = null,
-        replyToSnippet: String? = null
+        replyToSnippet: String? = null,
+        clientSeq: Long = 0L,
+        prevMessageId: String? = null,
+        isForwarded: Boolean = false
     ): String {
-        if (replyToMessageId.isNullOrBlank()) {
+        if (replyToMessageId.isNullOrBlank() && clientSeq <= 0L && prevMessageId.isNullOrBlank() && !isForwarded) {
             return text
         }
         val json = org.json.JSONObject()
         json.put("type", "CHAT_MESSAGE")
         json.put("text", text)
-        json.put("replyToMessageId", replyToMessageId)
+        if (!replyToMessageId.isNullOrBlank()) {
+            json.put("replyToMessageId", replyToMessageId)
+        }
         if (!replyToSenderNxId.isNullOrBlank()) {
             json.put("replyToSender", replyToSenderNxId)
         }
         if (!replyToSnippet.isNullOrBlank()) {
             json.put("replyToSnippet", replyToSnippet.take(120))
         }
+        if (clientSeq > 0L) {
+            json.put("client_seq", clientSeq)
+        }
+        if (!prevMessageId.isNullOrBlank()) {
+            json.put("prev_message_id", prevMessageId)
+        }
+        if (isForwarded) {
+            json.put("is_forwarded", true)
+        }
         return json.toString()
+    }
+
+    fun formatOutgoingMediaPayload(
+        content: String,
+        messageType: com.nexa.app.domain.model.MessageType,
+        replyToMessageId: String? = null,
+        clientSeq: Long = 0L,
+        prevMessageId: String? = null,
+        isForwarded: Boolean = false
+    ): String {
+        if (messageType == com.nexa.app.domain.model.MessageType.VOICE ||
+            messageType == com.nexa.app.domain.model.MessageType.AUDIO
+        ) {
+            return if (content.startsWith("{") && (clientSeq > 0L || !prevMessageId.isNullOrBlank() || isForwarded)) {
+                try {
+                    val json = org.json.JSONObject(content)
+                    if (clientSeq > 0L) json.put("client_seq", clientSeq)
+                    if (!prevMessageId.isNullOrBlank()) json.put("prev_message_id", prevMessageId)
+                    if (isForwarded) json.put("is_forwarded", true)
+                    json.toString()
+                } catch (_: Exception) {
+                    content
+                }
+            } else {
+                content
+            }
+        }
+        if (clientSeq <= 0L && prevMessageId.isNullOrBlank() && replyToMessageId.isNullOrBlank() && !isForwarded) {
+            return content
+        }
+        return org.json.JSONObject().apply {
+            put("type", "MEDIA_MESSAGE")
+            put("messageType", messageType.name)
+            put("content", content)
+            if (!replyToMessageId.isNullOrBlank()) put("replyToMessageId", replyToMessageId)
+            if (clientSeq > 0L) put("client_seq", clientSeq)
+            if (!prevMessageId.isNullOrBlank()) put("prev_message_id", prevMessageId)
+            if (isForwarded) put("is_forwarded", true)
+        }.toString()
     }
 }

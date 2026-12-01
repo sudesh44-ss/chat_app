@@ -39,6 +39,12 @@ interface UserDao {
     @Query("UPDATE user_profile SET phoneNumber = :phoneNumber WHERE nxId = :nxId")
     suspend fun updatePhoneNumber(nxId: String, phoneNumber: String): Int
 
+    suspend fun updateUserAge(nxId: String, age: Int, year: Int): Int {
+        val existing = getProfileByNxId(nxId) ?: return 0
+        saveUserProfile(existing.copy(age = age, lastAgeUpdatedYear = year))
+        return 1
+    }
+
     @Query("DELETE FROM user_profile WHERE nxId = 'NX-DEV-USER'")
     suspend fun deleteDemoProfile(): Int
 

@@ -39,6 +39,8 @@ interface AuthApiService {
     suspend fun lookupContacts(sessionToken: String, phoneNumbers: List<String>): Result<List<com.nexa.app.data.remote.dto.ContactMatchDto>>
     suspend fun fetchProfile(sessionToken: String): Result<com.nexa.app.data.remote.dto.RemoteUserProfileDto>
     suspend fun updateProfile(sessionToken: String, name: String? = null, bio: String? = null, gender: String? = null, age: Int? = null, avatarUrl: String? = null): Result<Boolean>
+    suspend fun updateProfileAge(sessionToken: String, age: Int, dateOfBirth: String?, updatedYear: Int): Result<Boolean> =
+        updateProfile(sessionToken = sessionToken, age = age)
     suspend fun verifyFirebase(request: com.nexa.app.data.remote.dto.FirebaseVerifyRequestDto): Result<com.nexa.app.data.remote.dto.PhoneVerifyResponseDto>
     suspend fun verifyTruecaller(request: com.nexa.app.data.remote.dto.TruecallerVerifyRequestDto): Result<com.nexa.app.data.remote.dto.PhoneVerifyResponseDto>
     suspend fun getTruecallerNonce(): Result<String>
@@ -749,6 +751,7 @@ class AuthApiServiceImpl(
                 if (!request.avatarUrl.isNullOrBlank()) put("avatar_url", request.avatarUrl)
                 if (!request.gender.isNullOrBlank()) put("gender", request.gender)
                 if (request.age != null) put("age", request.age)
+                if (!request.dateOfBirth.isNullOrBlank()) put("date_of_birth", request.dateOfBirth)
                 if (!request.bio.isNullOrBlank()) put("bio", request.bio)
                 put("public_key_hex", request.publicKeyHex)
                 if (!request.dhPublicKeyHex.isNullOrBlank()) put("dh_public_key_hex", request.dhPublicKeyHex)
@@ -926,6 +929,8 @@ class AuthApiServiceImpl(
                 bio = json.optString("bio").takeIf { it.isNotEmpty() },
                 gender = json.optString("gender").takeIf { it.isNotEmpty() },
                 age = json.optInt("age").takeIf { it > 0 },
+                dateOfBirth = json.optString("date_of_birth").takeIf { it.isNotEmpty() },
+                lastAgeUpdatedYear = json.optInt("last_age_updated_year", 0),
                 createdAt = json.optLong("created_at", 0L),
                 updatedAt = json.optLong("updated_at", 0L)
             )
@@ -972,6 +977,42 @@ class AuthApiServiceImpl(
             Result.success(true)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update profile on backend: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun updateProfileAge(
+        sessionToken: String,
+        age: Int,
+        dateOfBirth: String?,
+        updatedYear: Int
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        if (isTestMode) return@withContext Result.success(true)
+
+        try {
+            val url = "$baseUrl/api/v1/users/profile/age"
+            val json = JSONObject().apply {
+                put("age", age)
+                if (!dateOfBirth.isNullOrBlank()) put("date_of_birth", dateOfBirth)
+                put("last_age_updated_year", updatedYear)
+            }
+
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $sessionToken")
+                .patch(json.toString().toRequestBody(JSON_MEDIA))
+                .build()
+
+            val resp = client.newCall(req).execute()
+            val body = resp.body?.string() ?: ""
+
+            if (!resp.isSuccessful) {
+                return@withContext Result.failure(IOException("Profile age sync failed (HTTP ${resp.code}): $body"))
+            }
+
+            Result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to sync age to backend: ${e.message}", e)
             Result.failure(e)
         }
     }
@@ -1033,6 +1074,7 @@ class AuthApiServiceImpl(
                 request.avatarUrl?.let { put("avatar_url", it) }
                 request.gender?.let { put("gender", it) }
                 request.age?.let { put("age", it) }
+                request.dateOfBirth?.let { put("date_of_birth", it) }
                 request.bio?.let { put("bio", it) }
                 put("public_key_hex", request.publicKeyHex)
                 request.dhPublicKeyHex?.let { put("dh_public_key_hex", it) }
@@ -1114,6 +1156,7 @@ class AuthApiServiceImpl(
                 request.avatarUrl?.let { put("avatar_url", it) }
                 request.gender?.let { put("gender", it) }
                 request.age?.let { put("age", it) }
+                request.dateOfBirth?.let { put("date_of_birth", it) }
                 request.bio?.let { put("bio", it) }
                 put("public_key_hex", request.publicKeyHex)
                 request.dhPublicKeyHex?.let { put("dh_public_key_hex", it) }
