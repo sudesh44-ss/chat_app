@@ -143,11 +143,20 @@ type VerificationStatusResponse struct {
 }
 
 type UserResolveResponse struct {
-	NxID      string `json:"nx_id"`
-	Name      string `json:"name"`
-	AvatarURL string `json:"avatar_url,omitempty"`
-	Bio       string `json:"bio,omitempty"`
-	IsFriend  bool   `json:"is_friend"`
+	Exists          bool   `json:"exists"`
+	IsSelf          bool   `json:"is_self,omitempty"`
+	NxID            string `json:"nx_id"`
+	Name            string `json:"name"`
+	DisplayName     string `json:"display_name,omitempty"`
+	AvatarURL       string `json:"avatar_url,omitempty"`
+	Bio             string `json:"bio,omitempty"`
+	PublicKeyHex    string `json:"public_key_hex,omitempty"`
+	DhKeyHex        string `json:"dh_key_hex,omitempty"`
+	IsFriend        bool   `json:"is_friend"`
+	PhoneNumber     string `json:"phone_number,omitempty"`
+	IsPhoneShared   bool   `json:"is_phone_shared"`
+	PhotoVisibility string `json:"photo_visibility,omitempty"`
+	AboutVisibility string `json:"about_visibility,omitempty"`
 }
 
 type ReverseSmsService struct {
@@ -1098,39 +1107,81 @@ func (s *ReverseSmsService) GetVerificationStatus(key string) (*VerificationStat
 // ResolveUser looks up a user by NxID or Phone Number for friend discovery & QR scanner.
 func (s *ReverseSmsService) ResolveUser(target string, callerNxID string) (*UserResolveResponse, error) {
 	cleanTarget := strings.TrimSpace(target)
+	if cleanTarget == "" {
+		return nil, fmt.Errorf("missing lookup target")
+	}
+
+	if strings.HasPrefix(strings.ToUpper(cleanTarget), "NX-") {
+		return s.LookupUser(strings.ToUpper(cleanTarget), "", callerNxID)
+	}
+	return s.LookupUser("", cleanTarget, callerNxID)
+}
+
+// LookupUser verifies whether a recipient exists on NEXA by NX-ID or registered phone number.
+// Returns public identity/key fields only and never exposes the user's phone number.
+func (s *ReverseSmsService) LookupUser(nxID string, phone string, callerNxID string) (*UserResolveResponse, error) {
+	cleanNxID := strings.ToUpper(strings.TrimSpace(nxID))
+	cleanPhone := strings.TrimSpace(phone)
 
 	var targetAccount *identity.UserAccount
 	var found bool
 
-	if strings.HasPrefix(cleanTarget, "NX-") {
-		targetAccount, found = s.store.GetAccountByNxID(cleanTarget)
-	} else {
-		canonicalPhone, err := CanonicalizeDomesticPhone(cleanTarget)
-		if err == nil {
+	if cleanNxID != "" {
+		targetAccount, found = s.store.GetAccountByNxID(cleanNxID)
+	} else if cleanPhone != "" {
+		if canonicalPhone, err := CanonicalizeDomesticPhone(cleanPhone); err == nil {
 			targetAccount, found = s.store.GetAccountByPhone(canonicalPhone)
 		}
+		if (!found || targetAccount == nil) && strings.HasPrefix(cleanPhone, "+") {
+			normalized := "+" + digitsOnly(cleanPhone)
+			targetAccount, found = s.store.GetAccountByPhone(normalized)
+		}
+		if !found || targetAccount == nil {
+			targetAccount, found = s.store.GetAccountByPhone(cleanPhone)
+		}
+	} else {
+		return nil, fmt.Errorf("missing lookup target")
 	}
 
 	if !found || targetAccount == nil {
-		return nil, fmt.Errorf("user not found for target '%s'", target)
+		return nil, fmt.Errorf("user not found")
 	}
 
-	// Privacy check: only discoverable users or existing contacts
-	if !targetAccount.PhoneVerified {
-		return nil, fmt.Errorf("target account is not verified")
+	isSelf := callerNxID != "" && callerNxID == targetAccount.NxID
+	displayName := strings.TrimSpace(targetAccount.ProfileName)
+	if displayName == "" {
+		displayName = targetAccount.NxID
 	}
 
-	isFriend := false
-	// Caller check: if caller is the target user
-	if callerNxID != "" && callerNxID == targetAccount.NxID {
-		isFriend = true
+	phoneNum := ""
+	if isSelf {
+		phoneNum = strings.TrimSpace(targetAccount.PhoneNumber)
 	}
 
 	return &UserResolveResponse{
-		NxID:      targetAccount.NxID,
-		Name:      targetAccount.ProfileName,
-		AvatarURL: targetAccount.AvatarUrl,
-		Bio:       targetAccount.Bio,
-		IsFriend:  isFriend,
+		Exists:          true,
+		IsSelf:          isSelf,
+		NxID:            targetAccount.NxID,
+		Name:            displayName,
+		DisplayName:     displayName,
+		AvatarURL:       targetAccount.AvatarUrl,
+		Bio:             targetAccount.Bio,
+		PublicKeyHex:    targetAccount.PublicKeyHex,
+		DhKeyHex:        targetAccount.DhKeyHex,
+		IsFriend:        isSelf,
+		PhoneNumber:     phoneNum,
+		IsPhoneShared:   isSelf,
+		PhotoVisibility: "EVERYONE",
+		AboutVisibility: "EVERYONE",
 	}, nil
+}
+
+func digitsOnly(input string) string {
+	var b strings.Builder
+	for _, r := range input {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

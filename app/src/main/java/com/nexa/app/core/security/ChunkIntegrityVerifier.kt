@@ -11,6 +11,8 @@ import javax.crypto.spec.SecretKeySpec
 sealed interface ChunkVerificationResult {
     data object Valid : ChunkVerificationResult
     data object DuplicateOrReplayed : ChunkVerificationResult
+    /** A single frame failed its CRC32: only these indices must be re-requested. */
+    data class CorruptChunk(val indices: List<Int>) : ChunkVerificationResult
     data class Rejected(val reason: String, val threatCategory: ThreatCategory) : ChunkVerificationResult
 }
 
@@ -106,6 +108,12 @@ class ChunkIntegrityVerifier {
                 "Chunk index ${chunk.chunkIndex} out of valid bounds [0, ${session.expectedTotalChunks - 1}]",
                 ThreatCategory.CORRUPTED_STREAM
             )
+        }
+
+        // 2b. Per-frame CRC32 (single-chunk bit-flip on a bad network). A corrupt frame is not
+        // recorded, so the resend is accepted as a normal chunk rather than as a duplicate.
+        if (chunk.hasCrc && !chunk.crcValid) {
+            return ChunkVerificationResult.CorruptChunk(listOf(chunk.chunkIndex))
         }
 
         // 3. Duplicate and Replay Protection

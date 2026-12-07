@@ -22,7 +22,8 @@ class P2PFileTransferUnitTests {
     @Test
     fun fileChunk_constants_conformToSpecification() {
         assertEquals(65536, FileChunk.DEFAULT_CHUNK_SIZE) // 64 KB Slicing
-        assertEquals(13, FileChunk.HEADER_SIZE)            // 8B TransferId + 4B ChunkIndex + 1B EOF
+        assertEquals(13, FileChunk.LEGACY_HEADER_SIZE)    // legacy: 8B TransferId + 4B ChunkIndex + 1B EOF
+        assertEquals(19, FileChunk.HEADER_SIZE)           // 2B "NX" magic + 8B ID + 4B index + 1B EOF + 4B CRC32
     }
 
     @Test

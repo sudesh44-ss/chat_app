@@ -90,6 +90,7 @@ import com.nexa.app.presentation.settings.components.SettingsSwitchRow
 fun AppearanceSettingsScreen(
     appearancePrefs: AppearancePreferences,
     onNavigateBack: () -> Unit,
+    onOpenGlobalWallpaper: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val currentMode by appearancePrefs.appearanceMode.collectAsState()
@@ -322,6 +323,59 @@ fun AppearanceSettingsScreen(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+
+        if (onOpenGlobalWallpaper != null) {
+            SettingsSectionLabel("Chat Wallpaper")
+            SettingsCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenGlobalWallpaper() }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .background(
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_nexa_theme),
+                            contentDescription = "Global Chat Wallpaper",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Global Chat Wallpaper",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = primaryText
+                        )
+                        Text(
+                            text = "Choose default Liquid Glass or custom image wallpaper for all chats",
+                            fontSize = 12.sp,
+                            color = secondaryText
+                        )
+                    }
+
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = null,
+                        tint = secondaryText
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+        }
 
         // -------------------------------------------------------------
         // 3. LIVE INTERACTIVE PREVIEW CARD

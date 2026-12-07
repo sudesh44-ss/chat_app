@@ -26,7 +26,9 @@ interface SmsFallbackRepository {
         text: String,
         destinationPhone: String? = null,
         /** The real chat id. Used for group detection and message mapping; derived only if null. */
-        requestedConversationId: String? = null
+        requestedConversationId: String? = null,
+        existingPacketId: String? = null,
+        skipMessageInsert: Boolean = false
     ): SmsPrepareOutcome
 
     suspend fun markHandedOffToSmsApp(packetId: String)

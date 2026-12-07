@@ -222,6 +222,56 @@ class ContactsAndDemoUnitTests {
         assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_NEXA_CORE_ID }.size)
         assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_GROUP_COLLEGE_ID }.size)
         assertEquals(3, fakeMessageDao.messages.filter { it.conversationId == DemoDataSeeder.DEMO_PERSONAL_CONVERSATION_ID }.size)
+
+        // Demo Contact & Rahul have valid SMS phone numbers; Sam (QR peer) intentionally has none
+        assertEquals("+15550101001", demoContact?.phoneNumber)
+        val samContact = fakeContactDao.getContact(DemoDataSeeder.DEMO_MEMBER_SAM_NX_ID)
+        assertNotNull(samContact)
+        assertNull(com.nexa.app.core.contacts.ContactVisibilityResolver.resolvePermittedSmsPhoneNumber(samContact!!))
+    }
+
+    @Test
+    fun resolvePermittedSmsPhoneNumber_respectsPeerSharingAndLocalDeviceContacts() {
+        val sharedQrPeer = ContactEntity(
+            nxId = "NX-QR-SHARED",
+            displayName = "Aria",
+            publicKeyHex = "aa".repeat(32),
+            phoneNumber = "+919988776655",
+            isPhoneSharedByPeer = true,
+            isPhoneInLocalAddressBook = false,
+            connectionSource = "QR"
+        )
+        assertEquals(
+            "+919988776655",
+            com.nexa.app.core.contacts.ContactVisibilityResolver.resolvePermittedSmsPhoneNumber(sharedQrPeer)
+        )
+
+        val unsharedQrPeer = ContactEntity(
+            nxId = "NX-QR-HIDDEN",
+            displayName = "Zed",
+            publicKeyHex = "bb".repeat(32),
+            phoneNumber = null,
+            isPhoneSharedByPeer = false,
+            isPhoneInLocalAddressBook = false,
+            connectionSource = "QR"
+        )
+        assertNull(
+            com.nexa.app.core.contacts.ContactVisibilityResolver.resolvePermittedSmsPhoneNumber(unsharedQrPeer)
+        )
+
+        // Local device contact match when READ_CONTACTS returns a unique match
+        val matchedFromDeviceBook = com.nexa.app.core.contacts.ContactVisibilityResolver.resolvePermittedSmsPhoneNumber(
+            unsharedQrPeer,
+            deviceContacts = listOf(
+                DeviceContact(
+                    id = "1",
+                    displayName = "Zed",
+                    phoneNumber = "9876543210",
+                    normalizedNumber = "+919876543210"
+                )
+            )
+        )
+        assertEquals("+919876543210", matchedFromDeviceBook)
     }
 
     // ==========================================
@@ -286,6 +336,9 @@ class ContactsAndDemoUnitTests {
     }
 
     private class FakeChatDao : ChatDao {
+        override suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int = 0
+        override suspend fun getDisappearingSeconds(conversationId: String): Long? = null
+        override suspend fun getDisappearingConversationIds(): List<String> = emptyList()
         val chats = mutableMapOf<String, ChatEntity>()
 
         override fun getChatsFlow(): Flow<List<ChatEntity>> = flowOf(chats.values.toList())
@@ -345,6 +398,8 @@ class ContactsAndDemoUnitTests {
     }
 
     private class FakeMessageDao : MessageDao {
+        override suspend fun deleteMessagesOlderThan(conversationId: String, cutoff: Long): Int = 0
+        override suspend fun countLinkMessages(conversationId: String): Int = 0
         override suspend fun updateMessageContent(packetId: String, newContent: String, editedAt: Long): Int = 0
         override suspend fun tombstoneMessage(packetId: String, tombstoneText: String): Int = 0
         override suspend fun getUnreadIncomingPacketIds(conversationId: String): List<String> = emptyList()
@@ -371,6 +426,8 @@ class ContactsAndDemoUnitTests {
             return 1L
         }
         override suspend fun updateMessageStatus(packetId: String, status: String): Int = 1
+        override suspend fun updateMessageStatusMonotonic(packetId: String, targetStatus: String, targetRank: Int): Int = 1
+        override suspend fun getUnreadIncomingMessages(conversationId: String): List<MessageEntity> = emptyList()
         override suspend fun getPendingOutgoingMessages(): List<MessageEntity> = emptyList()
         override suspend fun markMessagesAsRead(conversationId: String): Int = 1
         override suspend fun getMessageByPacketId(packetId: String): MessageEntity? =

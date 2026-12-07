@@ -1,10 +1,12 @@
 package com.nexa.app.presentation.chat.components
 
+import android.view.inputmethod.EditorInfo
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -36,9 +38,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import coil.compose.AsyncImage
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +85,7 @@ fun NexaMessageComposer(
     onCameraClicked: () -> Unit,
     selectedTransport: TransportType,
     replyingMessage: Message? = null,
+    activeReplyQuote: ReplyQuoteModel? = null,
     replySenderName: String? = null,
     onCancelReply: () -> Unit = {},
     editingMessage: Message? = null,
@@ -90,6 +99,7 @@ fun NexaMessageComposer(
     onScheduleClicked: (() -> Unit)? = null,
     textScale: Float = 1f,
     enterToSend: Boolean = true,
+    incognitoKeyboardEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val isDark = isSystemInDarkTheme()
@@ -187,20 +197,35 @@ fun NexaMessageComposer(
             }
         }
 
-        // Reply Preview Banner
+        // Reply Preview Banner (Supports Text, Photo/Video thumbnails, Documents, and Voice Notes)
         AnimatedVisibility(
-            visible = replyingMessage != null && editingMessage == null,
+            visible = (activeReplyQuote != null || replyingMessage != null) && editingMessage == null,
             enter = androidx.compose.animation.expandVertically() + fadeIn(),
             exit = androidx.compose.animation.shrinkVertically() + fadeOut()
         ) {
-            if (replyingMessage != null) {
-                val displayInfo = remember(replyingMessage, replySenderName) {
-                    QuotedMessageHelper.resolveDisplayInfo(
-                        originalMessage = replyingMessage,
-                        fallbackSenderName = replySenderName,
-                        fallbackSnippet = null
-                    )
+            if (activeReplyQuote != null || replyingMessage != null) {
+                val displayInfo = remember(activeReplyQuote, replyingMessage, replySenderName) {
+                    if (activeReplyQuote != null) {
+                        QuotedMessageHelper.resolveDisplayInfo(
+                            originalMessage = replyingMessage,
+                            fallbackSenderName = activeReplyQuote.senderDisplayName.ifBlank { replySenderName },
+                            fallbackSnippet = activeReplyQuote.previewSnippet,
+                            explicitMediaType = activeReplyQuote.mediaType.name,
+                            explicitThumbnailUri = activeReplyQuote.thumbnailUri
+                        )
+                    } else {
+                        QuotedMessageHelper.resolveDisplayInfo(
+                            originalMessage = replyingMessage,
+                            fallbackSenderName = replySenderName,
+                            fallbackSnippet = replyingMessage?.replyToSnippet
+                        )
+                    }
                 }
+                val bannerSender = activeReplyQuote?.senderDisplayName?.takeIf { it.isNotBlank() }
+                    ?: displayInfo.senderName
+                val bannerPreview = activeReplyQuote?.previewSnippet?.takeIf { it.isNotBlank() }
+                    ?: displayInfo.previewText
+                val bannerThumb = activeReplyQuote?.thumbnailUri ?: displayInfo.thumbnailUri
 
                 NexaGlassSurface(
                     modifier = Modifier
@@ -219,32 +244,32 @@ fun NexaMessageComposer(
                         Box(
                             modifier = Modifier
                                 .width(3.5.dp)
-                                .height(36.dp)
-                                .background(actionButtonTint, RoundedCornerShape(2.dp))
+                                .height(38.dp)
+                                .background(Color(0xFF34D399), RoundedCornerShape(2.dp))
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Replying to ${displayInfo.senderName}",
+                                text = "Replying to $bannerSender",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = actionButtonTint,
+                                color = Color(0xFF34D399),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (displayInfo.iconRes != null) {
+                                if (displayInfo.iconRes != null && bannerThumb == null) {
                                     Icon(
                                         painter = painterResource(id = displayInfo.iconRes),
                                         contentDescription = null,
-                                        tint = contentColor.copy(alpha = 0.8f),
+                                        tint = Color(0xFF34D399),
                                         modifier = Modifier
-                                            .size(14.dp)
+                                            .size(15.dp)
                                             .padding(end = 4.dp)
                                     )
                                 }
                                 Text(
-                                    text = displayInfo.previewText,
+                                    text = bannerPreview,
                                     fontSize = 13.sp,
                                     color = contentColor,
                                     maxLines = 1,
@@ -252,6 +277,19 @@ fun NexaMessageComposer(
                                 )
                             }
                         }
+                        if (!bannerThumb.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            AsyncImage(
+                                model = bannerThumb,
+                                contentDescription = bannerPreview,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(0.75.dp, Color(0xFF34D399).copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
                         IconButton(
                             onClick = onCancelReply,
                             modifier = Modifier.size(24.dp)
@@ -398,45 +436,66 @@ fun NexaMessageComposer(
                             }
                         }
 
-                        BasicTextField(
-                            value = textFieldValueState,
-                            onValueChange = { newValue ->
-                                textFieldValueState = newValue
-                                if (newValue.text != text) {
-                                    onTextChanged(newValue.text)
+                        val composerField: @Composable () -> Unit = {
+                            BasicTextField(
+                                value = textFieldValueState,
+                                onValueChange = { newValue ->
+                                    textFieldValueState = newValue
+                                    if (newValue.text != text) {
+                                        onTextChanged(newValue.text)
+                                    }
+                                },
+                                textStyle = TextStyle(
+                                    color = contentColor,
+                                    fontSize = (15f * scale).sp
+                                ),
+                                cursorBrush = SolidColor(actionButtonTint),
+                                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                    autoCorrectEnabled = !incognitoKeyboardEnabled,
+                                    imeAction = if (enterToSend) {
+                                        androidx.compose.ui.text.input.ImeAction.Send
+                                    } else {
+                                        androidx.compose.ui.text.input.ImeAction.Default
+                                    }
+                                ),
+                                keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                                    onSend = {
+                                        if (enterToSend && text.isNotBlank()) onSendClicked()
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(vertical = 8.dp),
+                                decorationBox = { innerTextField ->
+                                    if (text.isEmpty()) {
+                                        Text(
+                                            text = if (editingMessage != null) "Edit message..." else "Type a message...",
+                                            color = hintColor,
+                                            fontSize = (15f * scale).sp
+                                        )
+                                    }
+                                    innerTextField()
                                 }
-                            },
-                            textStyle = TextStyle(
-                                color = contentColor,
-                                fontSize = (15f * scale).sp
-                            ),
-                            cursorBrush = SolidColor(actionButtonTint),
-                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                                imeAction = if (enterToSend) {
-                                    androidx.compose.ui.text.input.ImeAction.Send
-                                } else {
-                                    androidx.compose.ui.text.input.ImeAction.Default
+                            )
+                        }
+                        if (incognitoKeyboardEnabled) {
+                            @OptIn(ExperimentalComposeUiApi::class)
+                            InterceptPlatformTextInput(
+                                interceptor = { request, nextHandler ->
+                                    val incognitoRequest = PlatformTextInputMethodRequest { outAttributes ->
+                                        val ic = request.createInputConnection(outAttributes)
+                                        outAttributes.imeOptions =
+                                            outAttributes.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                                        ic
+                                    }
+                                    nextHandler.startInputMethod(incognitoRequest)
                                 }
-                            ),
-                            keyboardActions = androidx.compose.foundation.text.KeyboardActions(
-                                onSend = {
-                                    if (enterToSend && text.isNotBlank()) onSendClicked()
-                                }
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(vertical = 8.dp),
-                            decorationBox = { innerTextField ->
-                                if (text.isEmpty()) {
-                                    Text(
-                                        text = if (editingMessage != null) "Edit message..." else "Type a message...",
-                                        color = hintColor,
-                                        fontSize = (15f * scale).sp
-                                    )
-                                }
-                                innerTextField()
+                            ) {
+                                composerField()
                             }
-                        )
+                        } else {
+                            composerField()
+                        }
 
                         // Camera shortcut
                         IconButton(

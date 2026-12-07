@@ -20,18 +20,64 @@ type GroupMembershipProvider interface {
 	SetGroupPermissions(ctx context.Context, groupId, sendPerm, replyPerm string) error
 }
 
+// GroupRestrictionChecker is optionally implemented by providers that enforce per-member text restrictions.
+type GroupRestrictionChecker interface {
+	CanMemberSendText(ctx context.Context, groupId, nxId string, nowMs int64) bool
+}
+
 // InMemoryGroupProvider provides a thread-safe in-memory group membership store for tests and standalone relay.
 type InMemoryGroupProvider struct {
-	mu          sync.RWMutex
-	members     map[string]map[string]string // groupId -> nxId -> role
-	permissions map[string][2]string         // groupId -> [sendPerm, replyPerm]
+	mu           sync.RWMutex
+	members      map[string]map[string]string // groupId -> nxId -> role
+	permissions  map[string][2]string         // groupId -> [sendPerm, replyPerm]
+	restrictions map[string]map[string]int64  // groupId -> nxId -> blockedUntilMs (-1 = permanent)
 }
 
 func NewInMemoryGroupProvider() *InMemoryGroupProvider {
 	return &InMemoryGroupProvider{
-		members:     make(map[string]map[string]string),
-		permissions: make(map[string][2]string),
+		members:      make(map[string]map[string]string),
+		permissions:  make(map[string][2]string),
+		restrictions: make(map[string]map[string]int64),
 	}
+}
+
+func (p *InMemoryGroupProvider) SetMemberTextRestriction(groupId, nxId string, allowText bool, restrictedUntilMs int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if allowText {
+		if p.restrictions[groupId] != nil {
+			delete(p.restrictions[groupId], nxId)
+		}
+		return
+	}
+	if p.restrictions[groupId] == nil {
+		p.restrictions[groupId] = make(map[string]int64)
+	}
+	if restrictedUntilMs <= 0 {
+		p.restrictions[groupId][nxId] = -1
+	} else {
+		p.restrictions[groupId][nxId] = restrictedUntilMs
+	}
+}
+
+func (p *InMemoryGroupProvider) CanMemberSendText(ctx context.Context, groupId, nxId string, nowMs int64) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if groupMap, exists := p.members[groupId]; exists && groupMap[nxId] == "ADMIN" {
+		return true
+	}
+	rmap := p.restrictions[groupId]
+	if rmap == nil {
+		return true
+	}
+	until, found := rmap[nxId]
+	if !found {
+		return true
+	}
+	if until > 0 && nowMs >= until {
+		return true
+	}
+	return false
 }
 
 func (p *InMemoryGroupProvider) GetMemberRole(ctx context.Context, groupId, nxId string) (string, error) {
@@ -215,4 +261,11 @@ func (p *RedisGroupProvider) SetGroupPermissions(ctx context.Context, groupId, s
 		return p.fallback.SetGroupPermissions(ctx, groupId, sendPerm, replyPerm)
 	}
 	return nil
+}
+
+func (p *RedisGroupProvider) CanMemberSendText(ctx context.Context, groupId, nxId string, nowMs int64) bool {
+	if checker, ok := p.fallback.(GroupRestrictionChecker); ok {
+		return checker.CanMemberSendText(ctx, groupId, nxId, nowMs)
+	}
+	return true
 }

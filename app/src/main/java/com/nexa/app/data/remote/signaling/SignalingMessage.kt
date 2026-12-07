@@ -99,6 +99,27 @@ sealed class SignalingMessage(val action: String) {
         }
     }
 
+    /**
+     * Silent background P2P pull: the recipient lost the ephemeral CEK (app restarted) or the 30-day
+     * buffer entry expired. This is a silent system control packet (no chat message, no manual
+     * re-request): the sender's client transparently re-streams the file from its local vault over
+     * WebRTC P2P, or publishes a fresh ephemeral entry when P2P is not reachable.
+     */
+    data class FileReRequest(
+        val transferId: Long,
+        val fileName: String,
+        val senderNxId: String,
+        val recipientNxId: String
+    ) : SignalingMessage(ACTION_RE_REQUEST) {
+        override fun toJson(): JSONObject = JSONObject().apply {
+            put("action", action)
+            put("transfer_id", transferId)
+            put("file_name", fileName)
+            put("sender_nx_id", senderNxId)
+            put("recipient_nx_id", recipientNxId)
+        }
+    }
+
     data class ResumeFromChunk(
         val transferId: Long,
         val startChunkIndex: Int,
@@ -114,6 +135,34 @@ sealed class SignalingMessage(val action: String) {
         }
     }
 
+    /**
+     * Targeted repair: a CRC32 (or duplicate/bounds check) rejected specific frames. Only those
+     * chunk indices are re-streamed, so a single bit-flip never restarts the whole file.
+     */
+    data class RequestChunks(
+        val transferId: Long,
+        val chunkIndices: List<Int>,
+        val senderNxId: String,
+        val recipientNxId: String
+    ) : SignalingMessage(ACTION_REQUEST_CHUNKS) {
+        override fun toJson(): JSONObject = JSONObject().apply {
+            put("action", action)
+            put("transfer_id", transferId)
+            put(
+                "chunk_indices",
+                org.json.JSONArray().apply {
+                    chunkIndices.distinct().sorted().take(MAX_REPAIR_CHUNKS).forEach { put(it) }
+                }
+            )
+            put("sender_nx_id", senderNxId)
+            put("recipient_nx_id", recipientNxId)
+        }
+
+        companion object {
+            const val MAX_REPAIR_CHUNKS = 512
+        }
+    }
+
     companion object {
         const val ACTION_OFFER = "OFFER_TRANSFER"
         const val ACTION_ACCEPT = "ACCEPT_TRANSFER"
@@ -121,6 +170,9 @@ sealed class SignalingMessage(val action: String) {
         const val ACTION_SDP = "SIGNALING_SDP"
         const val ACTION_ICE = "SIGNALING_ICE"
         const val ACTION_RESUME = "RESUME_FROM_CHUNK"
+        const val ACTION_REQUEST_CHUNKS = "REQUEST_CHUNKS"
+        const val ACTION_RE_REQUEST = "SILENT_P2P_PULL"
+        private const val LEGACY_ACTION_RE_REQUEST = "FILE_REREQUEST"
 
         fun fromJson(jsonStr: String): SignalingMessage? {
             return try {
@@ -170,6 +222,28 @@ sealed class SignalingMessage(val action: String) {
                         startChunkIndex = json.getInt("start_chunk_index"),
                         senderNxId = json.getString("sender_nx_id"),
                         recipientNxId = json.getString("recipient_nx_id")
+                    )
+                    ACTION_REQUEST_CHUNKS -> {
+                        val raw = json.optJSONArray("chunk_indices")
+                        val indices = buildList {
+                            if (raw != null) {
+                                for (i in 0 until raw.length()) {
+                                    if (raw.optInt(i, -1) >= 0) add(raw.getInt(i))
+                                }
+                            }
+                        }
+                        RequestChunks(
+                            transferId = json.getLong("transfer_id"),
+                            chunkIndices = indices,
+                            senderNxId = json.getString("sender_nx_id"),
+                            recipientNxId = json.getString("recipient_nx_id")
+                        )
+                    }
+                    ACTION_RE_REQUEST, LEGACY_ACTION_RE_REQUEST -> FileReRequest(
+                        transferId = json.getLong("transfer_id"),
+                        fileName = json.optString("file_name", ""),
+                        senderNxId = json.optString("sender_nx_id", ""),
+                        recipientNxId = json.optString("recipient_nx_id", "")
                     )
                     else -> null
                 }

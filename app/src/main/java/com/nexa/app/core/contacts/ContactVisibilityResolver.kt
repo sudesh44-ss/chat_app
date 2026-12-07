@@ -109,4 +109,58 @@ object ContactVisibilityResolver {
             connectionSource = contact.connectionSource
         )
     }
+
+    /**
+     * Resolves an SMS-routable phone number for [contact] from all permitted sources:
+     * 1. Permitted `contact.phoneNumber` explicitly shared by the peer or saved in the local address book.
+     * 2. Matched local Android device contact phone number (provided via [deviceContacts] when READ_CONTACTS is granted).
+     *
+     * Returns null when a QR / NX-ID peer has genuinely not shared a phone number and is not matched locally.
+     */
+    fun resolvePermittedSmsPhoneNumber(
+        contact: ContactEntity,
+        deviceContacts: List<com.nexa.app.domain.model.DeviceContact> = emptyList()
+    ): String? {
+        val rawStored = contact.phoneNumber?.trim()?.takeIf { it.isNotBlank() }
+        val isLocallyKnown = contact.isPhoneInLocalAddressBook ||
+            contact.connectionSource.equals("ADDRESS_BOOK", ignoreCase = true)
+
+        if (rawStored != null && (contact.isPhoneSharedByPeer || isLocallyKnown)) {
+            return ContactsProviderHelper.normalizePhoneNumber(rawStored) ?: rawStored
+        }
+
+        if (deviceContacts.isNotEmpty()) {
+            if (rawStored != null) {
+                val normalizedStored = ContactsProviderHelper.normalizePhoneNumber(rawStored)
+                val matchedByNumber = deviceContacts.firstOrNull { dc ->
+                    val dcNorm = dc.normalizedNumber.ifBlank {
+                        ContactsProviderHelper.normalizePhoneNumber(dc.phoneNumber).orEmpty()
+                    }
+                    normalizedStored != null && dcNorm == normalizedStored
+                }
+                if (matchedByNumber != null) {
+                    return matchedByNumber.normalizedNumber.ifBlank { matchedByNumber.phoneNumber }
+                }
+            }
+
+            val candidateNames = listOfNotNull(
+                contact.deviceContactName?.trim()?.takeIf { it.isNotBlank() },
+                contact.displayName.trim().takeIf { it.isNotBlank() }
+            )
+            for (name in candidateNames) {
+                val matches = deviceContacts.filter {
+                    it.displayName.trim().equals(name, ignoreCase = true) &&
+                        (it.normalizedNumber.isNotBlank() || it.phoneNumber.isNotBlank())
+                }
+                if (matches.size == 1) {
+                    val only = matches.first()
+                    return only.normalizedNumber.ifBlank {
+                        ContactsProviderHelper.normalizePhoneNumber(only.phoneNumber) ?: only.phoneNumber
+                    }
+                }
+            }
+        }
+
+        return null
+    }
 }

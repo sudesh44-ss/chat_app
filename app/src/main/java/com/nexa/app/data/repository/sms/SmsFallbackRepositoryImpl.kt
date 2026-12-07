@@ -2,6 +2,7 @@ package com.nexa.app.data.repository.sms
 
 import android.util.Log
 import androidx.room.withTransaction
+import com.nexa.app.core.contacts.ContactVisibilityResolver
 import com.nexa.app.core.sms.SmsBlockReason
 import com.nexa.app.core.sms.SmsEligibility
 import com.nexa.app.core.sms.SmsEligibilityEvaluator
@@ -12,6 +13,7 @@ import com.nexa.app.core.sms.SmsFallbackState
 import com.nexa.app.core.sms.SmsHandoffState
 import com.nexa.app.core.sms.SmsImportOutcome
 import com.nexa.app.core.sms.SmsOutboundPlan
+import com.nexa.app.core.sms.SmsPhonePrivacyGuard
 import com.nexa.app.core.sms.SmsPrepareOutcome
 import com.nexa.app.core.sms.SmsSessionStatus
 import com.nexa.app.core.sms.maskPhoneNumber
@@ -41,6 +43,7 @@ import com.nexa.app.data.local.entity.ContactStatus
 import com.nexa.app.data.local.entity.MessageEntity
 import com.nexa.app.data.local.entity.SmsInboundPartEntity
 import com.nexa.app.data.local.entity.SmsPacketEntity
+import com.nexa.app.domain.model.DeviceContact
 import com.nexa.app.domain.model.MessageStatus
 import com.nexa.app.domain.model.TransportType
 import com.nexa.app.domain.repository.SmsFallbackRepository
@@ -75,6 +78,12 @@ class SmsFallbackRepositoryImpl(
     private val internetAvailable: () -> Boolean = { false },
     private val meshAvailable: () -> Boolean = { false },
     private val smsCapable: () -> Boolean = { true },
+    /**
+     * Local address-book source used to prove a number is already saved on this device.
+     * The same resolver powers the chat UI, so the repository can re-check the privacy decision
+     * instead of trusting a value that merely happens to sit in UI state.
+     */
+    private val deviceContactsProvider: suspend () -> List<DeviceContact> = { emptyList() },
     private val maxSegmentsPerMessage: Int = SmsSegmentCalculator.DEFAULT_SEGMENT_SAFETY_LIMIT,
     private val clock: () -> Long = System::currentTimeMillis
 ) : SmsFallbackRepository {
@@ -105,15 +114,33 @@ class SmsFallbackRepositoryImpl(
         destinationPhone: String?
     ): SmsEligibility = withContext(Dispatchers.IO) {
         val contact = contactDao.getContact(peerNxId)
-        val phone = resolvePhoneNumber(contact, destinationPhone)
+        val phoneResolution = resolvePermittedPhoneNumber(contact, destinationPhone)
+        evaluateEligibility(
+            peerNxId = peerNxId,
+            conversationId = conversationId,
+            contactStatusName = contact?.status?.name,
+            storedPhoneNumber = contact?.phoneNumber,
+            phoneResolution = phoneResolution
+        )
+    }
+
+    private suspend fun evaluateEligibility(
+        peerNxId: String,
+        conversationId: String,
+        contactStatusName: String?,
+        storedPhoneNumber: String?,
+        phoneResolution: SmsPhonePrivacyGuard.Resolution
+    ): SmsEligibility {
         val session = sessionManager.status(peerNxId)
         val isGroup = SmsConversationGuard.isGroupConversation(conversationId, peerNxId)
-        SmsEligibilityEvaluator.evaluate(
+        return SmsEligibilityEvaluator.evaluate(
             SmsEligibilityInput(
                 isGroupConversation = isGroup,
-                contactStatusName = contact?.status?.name,
-                hasPeerPhoneNumber = !phone.isNullOrBlank(),
-                phoneNumberVisibleToUser = !phone.isNullOrBlank(),
+                contactStatusName = contactStatusName,
+                // A stored-but-hidden number still counts as "present" so the evaluator can show
+                // the precise privacy message instead of a generic missing-number message.
+                hasPeerPhoneNumber = phoneResolution.isPermitted || !storedPhoneNumber.isNullOrBlank(),
+                phoneNumberVisibleToUser = phoneResolution.isPermitted,
                 sessionReady = session.ready,
                 sessionExpired = session.expired,
                 sessionRevoked = session.revoked,
@@ -128,7 +155,9 @@ class SmsFallbackRepositoryImpl(
         peerNxId: String,
         text: String,
         destinationPhone: String?,
-        requestedConversationId: String?
+        requestedConversationId: String?,
+        existingPacketId: String?,
+        skipMessageInsert: Boolean
     ): SmsPrepareOutcome = withContext(Dispatchers.IO) {
         val myNxId = myNxId()
         // Use the caller's real conversation id so group chats cannot be written into a direct
@@ -158,20 +187,27 @@ class SmsFallbackRepositoryImpl(
             return@withContext blockedPayloadTooLarge()
         }
 
-        val eligibility = eligibilityFor(peerNxId, conversationId, destinationPhone)
+        val contact = contactDao.getContact(peerNxId)
+        val phoneResolution = resolvePermittedPhoneNumber(contact, destinationPhone)
+        val eligibility = evaluateEligibility(
+            peerNxId = peerNxId,
+            conversationId = conversationId,
+            contactStatusName = contact?.status?.name,
+            storedPhoneNumber = contact?.phoneNumber,
+            phoneResolution = phoneResolution
+        )
         if (!eligibility.eligible) {
             return@withContext SmsPrepareOutcome.Blocked(eligibility)
         }
 
-        val contact = contactDao.getContact(peerNxId)
-        val destination = resolvePhoneNumber(contact, destinationPhone)
+        val destination = phoneResolution.permittedNumber
         if (destination.isNullOrBlank()) {
             return@withContext SmsPrepareOutcome.Blocked(
                 SmsEligibility(
                     false,
                     SmsFallbackState.SMS_PHONE_UNAVAILABLE,
                     SmsBlockReason.PHONE_NUMBER_UNAVAILABLE,
-                    "This contact has no phone number available for SMS fallback."
+                    SmsPhonePrivacyGuard.PHONE_NOT_SHARED_MESSAGE
                 )
             )
         }
@@ -197,7 +233,7 @@ class SmsFallbackRepositoryImpl(
             )
 
         val messageId = Nx1Codec.newMessageId()
-        val packetId = UUID.randomUUID().toString()
+        val packetId = existingPacketId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val timestamp = clock()
 
         val plaintext = trimmed.toByteArray(StandardCharsets.UTF_8)
@@ -237,45 +273,47 @@ class SmsFallbackRepositoryImpl(
         }
 
         database.withTransaction {
-            val nextSeq = messageDao.getNextLocalSequence(conversationId)
-            messageDao.insertMessageIfNotExists(
-                MessageEntity(
-                    packetId = packetId,
-                    conversationId = conversationId,
-                    senderNxId = myNxId,
-                    recipientNxId = peerNxId,
-                    plainTextContent = trimmed,
-                    status = MessageStatus.PENDING.name,
-                    timestamp = timestamp,
-                    isOutgoing = true,
-                    transportType = TransportType.DATA_SMS.name,
-                    localSequence = nextSeq
-                )
-            )
-
-            val existingChat = chatDao.getChatById(conversationId)
-            val updated = chatDao.updateLastMessage(
-                conversationId = conversationId,
-                text = trimmed,
-                timestamp = timestamp,
-                lastMessageId = packetId,
-                lastSenderNxId = myNxId
-            )
-            if (updated == 0) {
-                chatDao.upsertChat(
-                    ChatEntity(
+            if (!skipMessageInsert) {
+                val nextSeq = messageDao.getNextLocalSequence(conversationId)
+                messageDao.insertMessageIfNotExists(
+                    MessageEntity(
+                        packetId = packetId,
                         conversationId = conversationId,
-                        participantNxId = peerNxId,
-                        participantName = existingChat?.participantName
-                            ?: contact?.effectiveDisplayName
-                            ?: peerNxId,
-                        lastMessageText = trimmed,
-                        lastMessageTimestamp = timestamp,
-                        lastMessageId = packetId,
-                        lastMessageSenderNxId = myNxId,
-                        unreadCount = 0
+                        senderNxId = myNxId,
+                        recipientNxId = peerNxId,
+                        plainTextContent = trimmed,
+                        status = MessageStatus.PENDING.name,
+                        timestamp = timestamp,
+                        isOutgoing = true,
+                        transportType = TransportType.DATA_SMS.name,
+                        localSequence = nextSeq
                     )
                 )
+
+                val existingChat = chatDao.getChatById(conversationId)
+                val updated = chatDao.updateLastMessage(
+                    conversationId = conversationId,
+                    text = trimmed,
+                    timestamp = timestamp,
+                    lastMessageId = packetId,
+                    lastSenderNxId = myNxId
+                )
+                if (updated == 0) {
+                    chatDao.upsertChat(
+                        ChatEntity(
+                            conversationId = conversationId,
+                            participantNxId = peerNxId,
+                            participantName = existingChat?.participantName
+                                ?: contact?.effectiveDisplayName
+                                ?: peerNxId,
+                            lastMessageText = trimmed,
+                            lastMessageTimestamp = timestamp,
+                            lastMessageId = packetId,
+                            lastMessageSenderNxId = myNxId,
+                            unreadCount = 0
+                        )
+                    )
+                }
             }
 
             packetDao.upsert(
@@ -588,11 +626,30 @@ class SmsFallbackRepositoryImpl(
         }
     }
 
-    private fun resolvePhoneNumber(contact: ContactEntity?, explicit: String?): String? {
-        val explicitClean = explicit?.trim()?.takeIf { it.isNotBlank() }
-        if (explicitClean != null) return explicitClean
-        val stored = contact?.phoneNumber?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        return if (contact.shouldShowPhoneNumber) stored else null
+    /**
+     * Privacy guard (repository-side, not UI-only):
+     *  - the number must already be saved in the device address book, or explicitly shared by the
+     *    peer, exactly as resolved by [ContactVisibilityResolver];
+     *  - an explicit value is only accepted when it is the same subscriber number.
+     *
+     * A contact reached purely by NX-ID / QR code with a hidden number therefore cannot send SMS.
+     */
+    private suspend fun resolvePermittedPhoneNumber(
+        contact: ContactEntity?,
+        explicit: String?
+    ): SmsPhonePrivacyGuard.Resolution {
+        if (contact == null) {
+            return SmsPhonePrivacyGuard.Resolution(permittedNumber = null, blockedByPrivacy = false)
+        }
+        val deviceContacts = runCatching { deviceContactsProvider() }.getOrDefault(emptyList())
+        val permitted = ContactVisibilityResolver.resolvePermittedSmsPhoneNumber(contact, deviceContacts)
+        return SmsPhonePrivacyGuard.resolve(
+            permittedNumber = permitted,
+            explicitNumber = explicit,
+            storedNumber = contact.phoneNumber,
+            isPhoneInLocalAddressBook = contact.isPhoneInLocalAddressBook,
+            isPhoneSharedByPeer = contact.isPhoneSharedByPeer
+        )
     }
 
     private fun inboundPacketId(senderNxId: String, messageId: String): String = "nx1-$senderNxId-$messageId"

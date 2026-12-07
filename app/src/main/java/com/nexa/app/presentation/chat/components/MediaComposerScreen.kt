@@ -37,13 +37,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Close
+import com.nexa.app.core.media.BlurBrushStroke
+import com.nexa.app.core.media.ImagePrivacyBlurEngine
+import com.nexa.app.core.media.NormalizedBlurRect
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.VisibilityOff
+import com.nexa.app.core.group.power.SpoilerTextParser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -150,9 +156,14 @@ fun MediaComposerScreen(
 
     var caption by remember { mutableStateOf("") }
     var isHdQuality by remember { mutableStateOf(false) }
+    var isMediaSpoiler by remember { mutableStateOf(false) }
     var rotationDegrees by remember { mutableIntStateOf(0) }
     var isDrawMode by remember { mutableStateOf(false) }
+    var isBlurMode by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
+    val blurFaceRects = remember { mutableStateListOf<NormalizedBlurRect>() }
+    val blurBrushStrokes = remember { mutableStateListOf<BlurBrushStroke>() }
+    var activeBlurPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
 
     val drawColors = remember {
         listOf(
@@ -243,6 +254,34 @@ fun MediaComposerScreen(
                                                 }
                                             )
                                         }
+                                    } else if (isBlurMode) {
+                                        Modifier.pointerInput(containerSize) {
+                                            detectDragGestures(
+                                                onDragStart = { offset -> activeBlurPoints = listOf(offset) },
+                                                onDrag = { change, _ ->
+                                                    change.consume()
+                                                    activeBlurPoints = activeBlurPoints + change.position
+                                                },
+                                                onDragEnd = {
+                                                    val w = containerSize.width.coerceAtLeast(1).toFloat()
+                                                    val h = containerSize.height.coerceAtLeast(1).toFloat()
+                                                    if (activeBlurPoints.isNotEmpty()) {
+                                                        blurBrushStrokes.add(
+                                                            BlurBrushStroke(
+                                                                normalizedPoints = activeBlurPoints.map { pt ->
+                                                                    android.graphics.PointF(
+                                                                        (pt.x / w).coerceIn(0f, 1f),
+                                                                        (pt.y / h).coerceIn(0f, 1f)
+                                                                    )
+                                                                }
+                                                            )
+                                                        )
+                                                    }
+                                                    activeBlurPoints = emptyList()
+                                                },
+                                                onDragCancel = { activeBlurPoints = emptyList() }
+                                            )
+                                        }
                                     } else Modifier
                                 )
                         ) {
@@ -271,6 +310,29 @@ fun MediaComposerScreen(
                                         cap = StrokeCap.Round
                                     )
                                 }
+                            }
+                            // Visual preview overlays for auto-detected faces & manual privacy blur brush
+                            for (faceRect in blurFaceRects) {
+                                drawRect(
+                                    color = Color(0xAA0F172A),
+                                    topLeft = Offset(faceRect.left * size.width, faceRect.top * size.height),
+                                    size = androidx.compose.ui.geometry.Size(
+                                        (faceRect.right - faceRect.left) * size.width,
+                                        (faceRect.bottom - faceRect.top) * size.height
+                                    )
+                                )
+                            }
+                            for (bStroke in blurBrushStrokes) {
+                                bStroke.normalizedPoints.forEach { npt ->
+                                    drawCircle(
+                                        color = Color(0x991E293B),
+                                        radius = 22f,
+                                        center = Offset(npt.x * size.width, npt.y * size.height)
+                                    )
+                                }
+                            }
+                            activeBlurPoints.forEach { pt ->
+                                drawCircle(color = Color(0x9938BDF8), radius = 22f, center = pt)
                             }
                         }
 
@@ -402,6 +464,34 @@ fun MediaComposerScreen(
                                                 onDragCancel = {
                                                     currentStrokePoints = emptyList()
                                                 }
+                                            )
+                                        }
+                                    } else if (isBlurMode) {
+                                        Modifier.pointerInput(containerSize) {
+                                            detectDragGestures(
+                                                onDragStart = { offset -> activeBlurPoints = listOf(offset) },
+                                                onDrag = { change, _ ->
+                                                    change.consume()
+                                                    activeBlurPoints = activeBlurPoints + change.position
+                                                },
+                                                onDragEnd = {
+                                                    val w = containerSize.width.coerceAtLeast(1).toFloat()
+                                                    val h = containerSize.height.coerceAtLeast(1).toFloat()
+                                                    if (activeBlurPoints.isNotEmpty()) {
+                                                        blurBrushStrokes.add(
+                                                            BlurBrushStroke(
+                                                                normalizedPoints = activeBlurPoints.map { pt ->
+                                                                    android.graphics.PointF(
+                                                                        (pt.x / w).coerceIn(0f, 1f),
+                                                                        (pt.y / h).coerceIn(0f, 1f)
+                                                                    )
+                                                                }
+                                                            )
+                                                        )
+                                                    }
+                                                    activeBlurPoints = emptyList()
+                                                },
+                                                onDragCancel = { activeBlurPoints = emptyList() }
                                             )
                                         }
                                     } else Modifier
@@ -665,6 +755,32 @@ fun MediaComposerScreen(
                         }
 
                         if (payload.mediaType == ComposerMediaType.IMAGE || payload.mediaType == ComposerMediaType.VIDEO) {
+                            // Spoiler Blur Toggle
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (isMediaSpoiler) Color(0xFFA855F7) else Color(0x33FFFFFF),
+                                modifier = Modifier.clickable { isMediaSpoiler = !isMediaSpoiler }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.VisibilityOff,
+                                        contentDescription = "Mark as Spoiler",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "Spoiler",
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
                             // Rotate 90° Clockwise
                             IconButton(
                                 onClick = {
@@ -684,7 +800,10 @@ fun MediaComposerScreen(
 
                             // Freehand Pen / Draw Toggle
                             IconButton(
-                                onClick = { isDrawMode = !isDrawMode },
+                                onClick = {
+                                    isDrawMode = !isDrawMode
+                                    if (isDrawMode) isBlurMode = false
+                                },
                                 modifier = Modifier
                                     .size(40.dp)
                                     .background(
@@ -698,6 +817,30 @@ fun MediaComposerScreen(
                                     tint = if (isDrawMode) Color.Black else Color.White,
                                     modifier = Modifier.size(20.dp)
                                 )
+                            }
+
+                            // Privacy Face / PII Blur Tool (Images)
+                            if (payload.mediaType == ComposerMediaType.IMAGE) {
+                                IconButton(
+                                    onClick = {
+                                        isBlurMode = !isBlurMode
+                                        if (isBlurMode) isDrawMode = false
+                                    },
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .background(
+                                            if (isBlurMode || blurFaceRects.isNotEmpty() || blurBrushStrokes.isNotEmpty()) Color(0xFF38BDF8)
+                                            else Color(0x33FFFFFF),
+                                            CircleShape
+                                        )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.BlurOn,
+                                        contentDescription = "Blur Faces / PII",
+                                        tint = if (isBlurMode || blurFaceRects.isNotEmpty() || blurBrushStrokes.isNotEmpty()) Color.Black else Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
 
@@ -775,6 +918,63 @@ fun MediaComposerScreen(
                         }
                     }
                 }
+
+                // Signal-style Privacy Face & PII Blur Bar (auto face detection + manual brush + undo)
+                AnimatedVisibility(
+                    visible = isBlurMode && payload.mediaType == ComposerMediaType.IMAGE,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFF38BDF8),
+                            modifier = Modifier.clickable {
+                                coroutineScope.launch {
+                                    val bmp = withContext(Dispatchers.IO) {
+                                        context.contentResolver.openInputStream(payload.uri)?.use {
+                                            BitmapFactory.decodeStream(it)
+                                        }
+                                    }
+                                    if (bmp != null) {
+                                        val detected = ImagePrivacyBlurEngine.detectFacesOffline(bmp)
+                                        blurFaceRects.clear()
+                                        blurFaceRects.addAll(detected)
+                                        bmp.recycle()
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = if (blurFaceRects.isEmpty()) "Auto Blur Faces" else "Faces (${blurFaceRects.size})",
+                                color = Color.Black,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                        Text(
+                            text = "Drag finger over photo to blur PII",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (blurBrushStrokes.isNotEmpty() || blurFaceRects.isNotEmpty()) {
+                            TextButton(onClick = {
+                                if (blurBrushStrokes.isNotEmpty()) blurBrushStrokes.removeAt(blurBrushStrokes.lastIndex)
+                                else blurFaceRects.clear()
+                            }) {
+                                Text("Undo", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -836,14 +1036,16 @@ fun MediaComposerScreen(
                                     strokes = strokes.toList(),
                                     textSticker = textSticker,
                                     containerWidth = containerSize.width,
-                                    containerHeight = containerSize.height
+                                    containerHeight = containerSize.height,
+                                    blurFaceRects = blurFaceRects.toList(),
+                                    blurBrushStrokes = blurBrushStrokes.toList()
                                 )
                                 isExporting = false
                                 onSend(
                                     finalUri,
                                     payload.fileName,
                                     finalSize,
-                                    caption.trim(),
+                                    SpoilerTextParser.tagMediaCaption(caption.trim(), isMediaSpoiler),
                                     isHdQuality
                                 )
                             }
@@ -927,9 +1129,11 @@ private suspend fun exportComposedMedia(
     strokes: List<DrawStroke>,
     textSticker: TextSticker?,
     containerWidth: Int,
-    containerHeight: Int
+    containerHeight: Int,
+    blurFaceRects: List<NormalizedBlurRect> = emptyList(),
+    blurBrushStrokes: List<BlurBrushStroke> = emptyList()
 ): Pair<Uri, Long> = withContext(Dispatchers.IO) {
-    if (payload.mediaType != ComposerMediaType.IMAGE || (rotationDegrees == 0 && strokes.isEmpty() && textSticker == null)) {
+    if (payload.mediaType != ComposerMediaType.IMAGE || (rotationDegrees == 0 && strokes.isEmpty() && textSticker == null && blurFaceRects.isEmpty() && blurBrushStrokes.isEmpty())) {
         return@withContext Pair(payload.uri, payload.fileSizeBytes)
     }
 
@@ -956,7 +1160,12 @@ private suspend fun exportComposedMedia(
             true
         )
 
-        val mutableBitmap = rotatedBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val blurredOrRaw = if (blurFaceRects.isNotEmpty() || blurBrushStrokes.isNotEmpty()) {
+            ImagePrivacyBlurEngine.applyPrivacyBlur(rotatedBitmap, blurFaceRects, blurBrushStrokes)
+        } else {
+            rotatedBitmap
+        }
+        val mutableBitmap = blurredOrRaw.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(mutableBitmap)
 
         val scaleX = mutableBitmap.width.toFloat() / containerWidth.coerceAtLeast(1)

@@ -65,12 +65,18 @@ import com.nexa.app.R
 import com.nexa.app.core.qr.QrBitmapGenerator
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaVerifiedGreen
+import com.nexa.app.data.remote.dto.FollowUserProfileDto
 import com.nexa.app.domain.model.UserProfile
 import com.nexa.app.domain.repository.AuthRepository
+import com.nexa.app.domain.repository.FollowRepository
+import com.nexa.app.domain.repository.PeerFollowSummary
 import com.nexa.app.presentation.common.avatar.NexaAvatar
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import com.nexa.app.presentation.dashboard.components.BottomNavDestination
 import com.nexa.app.presentation.dashboard.components.NexaFloatingBottomNavigation
+import com.nexa.app.presentation.profile.components.FollowConnectionsSheet
+import com.nexa.app.presentation.profile.components.FollowCountersBar
+import com.nexa.app.presentation.profile.components.FollowSheetMode
 import com.nexa.app.presentation.settings.components.NexaSettingsItem
 import com.nexa.app.presentation.settings.components.SettingsHeader
 import kotlinx.coroutines.launch
@@ -91,6 +97,8 @@ fun AccountScreen(
     onNavigateChangePhone: () -> Unit,
     onNavigateSecurity: () -> Unit,
     onNavigateAccountStatus: () -> Unit,
+    followRepository: FollowRepository? = null,
+    onOpenPeerProfile: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = isSystemInDarkTheme()
@@ -130,6 +138,26 @@ fun AccountScreen(
     val avatarUrl = resolvedProfile?.avatarUrl
     val ageText = resolvedProfile?.age?.let { "$it years" } ?: "Not specified"
     val genderText = resolvedProfile?.gender?.takeIf { it.isNotBlank() } ?: "Not specified"
+
+    val resolvedFollowRepo = followRepository ?: (context.applicationContext as? com.nexa.app.NexaApplication)?.followRepository
+    val followSummary by (remember(nxId, resolvedFollowRepo) {
+        if (resolvedFollowRepo != null && nxId.isNotBlank() && nxId != "NX-PENDING") {
+            resolvedFollowRepo.observeFollowSummary(nxId)
+        } else {
+            kotlinx.coroutines.flow.flowOf(PeerFollowSummary(targetNxId = nxId))
+        }
+    }).collectAsState(initial = PeerFollowSummary(targetNxId = nxId))
+
+    var followSheetMode by remember { mutableStateOf<FollowSheetMode?>(null) }
+    var followSheetUsers by remember { mutableStateOf<List<FollowUserProfileDto>>(emptyList()) }
+    var isFollowSheetLoading by remember { mutableStateOf(false) }
+    var followSheetBusyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(nxId, resolvedFollowRepo) {
+        if (resolvedFollowRepo != null && nxId.isNotBlank() && nxId != "NX-PENDING") {
+            resolvedFollowRepo.refreshFollowStats(nxId)
+        }
+    }
 
     // Generate permanent NX-ID QR Code bitmap
     LaunchedEffect(nxId) {
@@ -289,6 +317,34 @@ fun AccountScreen(
                             color = secondaryText
                         )
                     }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    FollowCountersBar(
+                        followersCount = followSummary.followersCount,
+                        followingCount = followSummary.followingCount,
+                        onFollowersClick = {
+                            val repo = resolvedFollowRepo ?: return@FollowCountersBar
+                            followSheetMode = FollowSheetMode.FOLLOWERS
+                            followSheetUsers = emptyList()
+                            isFollowSheetLoading = true
+                            coroutineScope.launch {
+                                val res = repo.fetchFollowers(nxId)
+                                isFollowSheetLoading = false
+                                followSheetUsers = res.getOrDefault(emptyList())
+                            }
+                        },
+                        onFollowingClick = {
+                            val repo = resolvedFollowRepo ?: return@FollowCountersBar
+                            followSheetMode = FollowSheetMode.FOLLOWING
+                            followSheetUsers = emptyList()
+                            isFollowSheetLoading = true
+                            coroutineScope.launch {
+                                val res = repo.fetchFollowing(nxId)
+                                isFollowSheetLoading = false
+                                followSheetUsers = res.getOrDefault(emptyList())
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 
@@ -486,6 +542,51 @@ fun AccountScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+    followSheetMode?.let { mode ->
+        FollowConnectionsSheet(
+            mode = mode,
+            users = followSheetUsers,
+            myNxId = nxId,
+            isLoading = isFollowSheetLoading,
+            busyNxIds = followSheetBusyIds,
+            onToggleFollow = { user ->
+                val repo = resolvedFollowRepo ?: return@FollowConnectionsSheet
+                if (followSheetBusyIds.contains(user.nxId)) return@FollowConnectionsSheet
+                followSheetBusyIds = followSheetBusyIds + user.nxId
+                coroutineScope.launch {
+                    val resetManager = (context.applicationContext as? com.nexa.app.NexaApplication)?.unfollowResetManager
+                    val res = if (user.isFollowedByMe) {
+                        if (resetManager != null) {
+                            resetManager.unfollowAndHardReset(user.nxId)
+                        } else {
+                            repo.unfollowUser(user.nxId).map { Unit }
+                        }
+                    } else {
+                        repo.followUser(user.nxId, user.displayName, user.avatarUrl).map { Unit }
+                    }
+                    if (res.isSuccess) {
+                        val nowFollowing = !user.isFollowedByMe
+                        followSheetUsers = followSheetUsers.map { item ->
+                            if (item.nxId == user.nxId) {
+                                item.copy(isFollowedByMe = nowFollowing, isMutual = nowFollowing && item.followsMe)
+                            } else item
+                        }
+                    } else {
+                        snackbarHostState.showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "Action failed")
+                    }
+                    followSheetBusyIds = followSheetBusyIds - user.nxId
+                }
+            },
+            onUserClick = { user ->
+                followSheetMode = null
+                onOpenPeerProfile(user.nxId)
+            },
+            onDismiss = {
+                followSheetMode = null
+                followSheetUsers = emptyList()
+            }
+        )
     }
 }
 

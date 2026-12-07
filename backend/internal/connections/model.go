@@ -31,6 +31,7 @@ type PublicProfile struct {
 	AvatarUrl    string `json:"avatar_url,omitempty"`
 	Bio          string `json:"bio,omitempty"`
 	PublicKeyHex string `json:"public_key_hex"`
+	DhKeyHex     string `json:"dh_key_hex,omitempty"`
 	IsConnected  bool   `json:"is_connected"`
 	IsPending    bool   `json:"is_pending"`
 	IsBlocked    bool   `json:"is_blocked"`
@@ -39,14 +40,16 @@ type PublicProfile struct {
 
 // ConnectionRequest represents an asymmetric invitation to connect between two users.
 type ConnectionRequest struct {
-	ID           string `json:"id"`
-	SenderNxID   string `json:"sender_nx_id"`
-	RecipientNxID string `json:"recipient_nx_id"`
-	IntroMessage string `json:"intro_message,omitempty"`
-	Status       string `json:"status"` // PENDING, ACCEPTED, REJECTED, CANCELLED, EXPIRED
-	CreatedAt    int64  `json:"created_at"`
-	UpdatedAt    int64  `json:"updated_at"`
-	ExpiresAt    int64  `json:"expires_at"`
+	ID                   string `json:"id"`
+	SenderNxID           string `json:"sender_nx_id"`
+	RecipientNxID        string `json:"recipient_nx_id"`
+	SenderDisplayName    string `json:"sender_display_name,omitempty"`
+	RecipientDisplayName string `json:"recipient_display_name,omitempty"`
+	IntroMessage         string `json:"intro_message,omitempty"`
+	Status               string `json:"status"` // PENDING, ACCEPTED, REJECTED, CANCELLED, EXPIRED
+	CreatedAt            int64  `json:"created_at"`
+	UpdatedAt            int64  `json:"updated_at"`
+	ExpiresAt            int64  `json:"expires_at"`
 }
 
 // ConnectionRequestWithProfile augments a ConnectionRequest with counterpart public metadata.
@@ -57,13 +60,15 @@ type ConnectionRequestWithProfile struct {
 
 // Connection represents an established, bilateral relationship.
 type Connection struct {
-	ID        string `json:"id"`
-	UserANxID string `json:"user_a_nx_id"`
-	UserBNxID string `json:"user_b_nx_id"`
-	Status    string `json:"status"` // ACTIVE, REMOVED
-	Source    string `json:"source"` // ADDRESS_BOOK, QR_SCAN, NEXA_ID, MESH_PROXIMITY
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID                string `json:"id"`
+	UserANxID         string `json:"user_a_nx_id"`
+	UserBNxID         string `json:"user_b_nx_id"`
+	UserADisplayName  string `json:"user_a_display_name,omitempty"`
+	UserBDisplayName  string `json:"user_b_display_name,omitempty"`
+	Status            string `json:"status"` // ACTIVE, REMOVED
+	Source            string `json:"source"` // ADDRESS_BOOK, QR_SCAN, NEXA_ID, MESH_PROXIMITY
+	CreatedAt         int64  `json:"created_at"`
+	UpdatedAt         int64  `json:"updated_at"`
 }
 
 // PhoneVisibilityGrant represents a directional grant from granter to grantee.

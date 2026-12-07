@@ -133,6 +133,8 @@ class ExactDeduplicationAndPeerSyncTests {
     }
 
     class FakeMessageDao : MessageDao {
+        override suspend fun deleteMessagesOlderThan(conversationId: String, cutoff: Long): Int = 0
+        override suspend fun countLinkMessages(conversationId: String): Int = 0
         override suspend fun updateMessageContent(packetId: String, newContent: String, editedAt: Long): Int = 0
         override suspend fun tombstoneMessage(packetId: String, tombstoneText: String): Int = 0
         override suspend fun getUnreadIncomingPacketIds(conversationId: String): List<String> = emptyList()
@@ -160,6 +162,18 @@ class ExactDeduplicationAndPeerSyncTests {
             messages[packetId] = existing.copy(status = status)
             return 1
         }
+
+        override suspend fun updateMessageStatusMonotonic(packetId: String, targetStatus: String, targetRank: Int): Int {
+            val existing = messages[packetId] ?: return 0
+            if (com.nexa.app.domain.model.MessageStatus.monotonicRank(existing.status) < targetRank) {
+                messages[packetId] = existing.copy(status = targetStatus)
+                return 1
+            }
+            return 0
+        }
+
+        override suspend fun getUnreadIncomingMessages(conversationId: String): List<MessageEntity> =
+            messages.values.filter { it.conversationId == conversationId && !it.isOutgoing && it.status !in setOf("READ", "SEEN") }
 
         override suspend fun getPendingOutgoingMessages(): List<MessageEntity> =
             messages.values.filter { it.status == "PENDING" && it.isOutgoing }
@@ -254,6 +268,9 @@ class ExactDeduplicationAndPeerSyncTests {
     }
 
     class FakeChatDao : ChatDao {
+        override suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int = 0
+        override suspend fun getDisappearingSeconds(conversationId: String): Long? = null
+        override suspend fun getDisappearingConversationIds(): List<String> = emptyList()
         val chats = mutableMapOf<String, ChatEntity>()
 
         override fun getChatsFlow(): Flow<List<ChatEntity>> = flowOf(chats.values.filter { !it.isArchived })

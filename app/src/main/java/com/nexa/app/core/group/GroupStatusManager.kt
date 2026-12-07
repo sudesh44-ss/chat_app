@@ -13,6 +13,8 @@ data class GroupStatusAnnouncement(
     val text: String?,
     val mediaUri: String? = null,
     val statusType: String = "TEXT",
+    val cekHex: String? = null,
+    val downloadUrl: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val expiresAt: Long = createdAt + (24 * 3600 * 1000L) // 24-hour automatic expiry
 ) {
@@ -21,15 +23,22 @@ data class GroupStatusAnnouncement(
 }
 
 /**
- * Manages Admin-Only Group Status Announcements with automatic 24-hour expiry.
- * Strictly checks that sender is an ADMIN before publishing group status updates.
+ * Manages 24-Hour Group Status updates (Admin-Only OR Everyone when permitted by Admin)
+ * encrypted for group members with automatic 24h expiry & instant revoke.
  */
 class GroupStatusManager {
 
     private val announcements = ConcurrentHashMap<String, MutableList<GroupStatusAnnouncement>>()
+    private val groupPermissions = ConcurrentHashMap<String, Boolean>() // groupId -> allowEveryonePost
+
+    fun setEveryoneCanPostGroupStatus(groupId: String, allowEveryone: Boolean) {
+        groupPermissions[groupId] = allowEveryone
+    }
+
+    fun canEveryonePostGroupStatus(groupId: String): Boolean = groupPermissions[groupId] == true
 
     /**
-     * Publishes a group announcement. Only group Admins are allowed to post.
+     * Publishes a 24-hour group status update. Enforces admin-only rule unless admin enabled Everyone.
      */
     fun postGroupStatus(
         groupId: String,
@@ -39,9 +48,13 @@ class GroupStatusManager {
         senderRole: String,
         text: String?,
         mediaUri: String? = null,
-        statusType: String = "TEXT"
+        statusType: String = "TEXT",
+        allowMembersOverride: Boolean? = null,
+        cekHex: String? = null,
+        downloadUrl: String? = null
     ): Result<GroupStatusAnnouncement> {
-        if (senderRole != GroupConfig.ROLE_ADMIN) {
+        val everyoneAllowed = allowMembersOverride ?: (groupPermissions[groupId] == true)
+        if (!everyoneAllowed && senderRole != GroupConfig.ROLE_ADMIN) {
             return Result.failure(IllegalAccessException("Only group admins can post group status announcements."))
         }
 
@@ -55,12 +68,31 @@ class GroupStatusManager {
             text = text,
             mediaUri = mediaUri,
             statusType = statusType,
+            cekHex = cekHex,
+            downloadUrl = downloadUrl,
             createdAt = now,
             expiresAt = now + (24 * 3600 * 1000L)
         )
 
         announcements.computeIfAbsent(groupId) { mutableListOf() }.add(announcement)
         return Result.success(announcement)
+    }
+
+    fun revokeGroupStatus(groupId: String, statusId: String, actorNxId: String, isAdmin: Boolean): Boolean {
+        val list = announcements[groupId] ?: return false
+        val target = list.firstOrNull { it.id == statusId } ?: return false
+        if (!isAdmin && target.senderNxId != actorNxId) return false
+        return list.removeAll { it.id == statusId }
+    }
+
+    fun purgeExpired(nowMs: Long = System.currentTimeMillis()): Int {
+        var removed = 0
+        for ((_, list) in announcements) {
+            val before = list.size
+            list.removeAll { it.expiresAt <= nowMs }
+            removed += (before - list.size)
+        }
+        return removed
     }
 
     /**

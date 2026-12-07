@@ -45,6 +45,51 @@ interface ChatRepository {
         isScheduledDispatch: Boolean,
         isForwarded: Boolean
     ): Result<Message> = sendMessage(recipientNxId, text, transport, destinationPhone, replyToMessageId, isScheduledDispatch)
+
+    suspend fun sendMessageWithQuote(
+        recipientNxId: String,
+        text: String,
+        transport: TransportType,
+        destinationPhone: String?,
+        replyToMessageId: String?,
+        replyQuoteSender: String?,
+        replyQuoteSnippet: String?,
+        isScheduledDispatch: Boolean = false,
+        isForwarded: Boolean = false
+    ): Result<Message> = sendMessage(
+        recipientNxId = recipientNxId,
+        text = text,
+        transport = transport,
+        destinationPhone = destinationPhone,
+        replyToMessageId = replyToMessageId,
+        isScheduledDispatch = isScheduledDispatch,
+        isForwarded = isForwarded
+    )
+
+    suspend fun sendMessageWithPolicy(
+        recipientNxId: String,
+        text: String,
+        transport: TransportType,
+        destinationPhone: String?,
+        replyToMessageId: String?,
+        replyQuoteSender: String?,
+        replyQuoteSnippet: String?,
+        isScheduledDispatch: Boolean = false,
+        isForwarded: Boolean = false,
+        allowAutoSmsToMeshFallback: Boolean = false
+    ): Result<Message> = sendMessageWithQuote(
+        recipientNxId = recipientNxId,
+        text = text,
+        transport = transport,
+        destinationPhone = destinationPhone,
+        replyToMessageId = replyToMessageId,
+        replyQuoteSender = replyQuoteSender,
+        replyQuoteSnippet = replyQuoteSnippet,
+        isScheduledDispatch = isScheduledDispatch,
+        isForwarded = isForwarded
+    )
+
+    suspend fun fallbackAutoSmsFailureToMesh(packetId: String): Boolean = false
     suspend fun retryFailedMessage(
         packetId: String,
         transport: TransportType,
@@ -52,7 +97,14 @@ interface ChatRepository {
     ): Result<Message> = Result.failure(UnsupportedOperationException())
     suspend fun markConversationRead(conversationId: String)
     suspend fun markConversationUnread(conversationId: String) {}
+    suspend fun drainOutboxQueue(): Int = 0
     suspend fun createOrGetConversation(participantNxId: String, participantName: String? = null): ChatConversation
+    suspend fun ensurePendingOutgoingConversation(
+        participantNxId: String,
+        participantName: String? = null,
+        avatarUrl: String? = null,
+        previewText: String = "Request sent · Waiting for acceptance"
+    ): ChatConversation = createOrGetConversation(participantNxId, participantName)
     fun startConnection()
     fun stopConnection()
     fun getConnectionState(): StateFlow<ConnectionState>
@@ -65,8 +117,18 @@ interface ChatRepository {
     suspend fun sendSmsKeyProvisioning(recipientNxId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("SMS provisioning unavailable"))
     fun sendTypingIndicator(recipientNxId: String, conversationId: String, isTyping: Boolean)
+    fun sendTypingIndicator(
+        recipientNxId: String,
+        conversationId: String,
+        action: com.nexa.app.core.proto.TypingAction,
+        isGroup: Boolean = conversationId.startsWith("GRP-", ignoreCase = true) || recipientNxId.startsWith("GRP-", ignoreCase = true)
+    ) {
+        sendTypingIndicator(recipientNxId, conversationId, action.isActive)
+    }
     fun getTypingEvents(): Flow<Pair<String, Boolean>>
+    fun getTypingActivityEvents(): Flow<com.nexa.app.core.presence.PeerTypingState> = kotlinx.coroutines.flow.emptyFlow()
     fun sendPresenceStatus(status: com.nexa.app.core.proto.PresenceStatus) {}
+    fun queryPeerPresence(peerNxId: String) {}
     fun getPresenceEvents(): Flow<Pair<String, Boolean>> = kotlinx.coroutines.flow.emptyFlow()
     fun getPinnedMessages(conversationId: String): Flow<List<Message>> = kotlinx.coroutines.flow.emptyFlow()
     suspend fun pinMessage(packetId: String, conversationId: String, recipientNxId: String, durationMillis: Long?): Result<Unit> = Result.success(Unit)
@@ -106,6 +168,26 @@ interface ChatRepository {
         attachmentDraftReference: String? = null
     ) {
         saveDraft(conversationId, draftText, replyToMessageId, attachmentDraftReference)
+    }
+
+    suspend fun saveDraftWithRichReplyPreview(
+        conversationId: String,
+        draftText: String,
+        replyToMessageId: String? = null,
+        replyPreviewTitle: String? = null,
+        replyPreviewSnippet: String? = null,
+        replyMediaType: String? = null,
+        replyThumbnailUri: String? = null,
+        attachmentDraftReference: String? = null
+    ) {
+        saveDraftWithReplyPreview(
+            conversationId = conversationId,
+            draftText = draftText,
+            replyToMessageId = replyToMessageId,
+            replyPreviewTitle = replyPreviewTitle,
+            replyPreviewSnippet = replyPreviewSnippet,
+            attachmentDraftReference = attachmentDraftReference
+        )
     }
     suspend fun clearDraft(conversationId: String) {}
 

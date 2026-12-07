@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,9 +41,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +67,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.nexa.app.core.qr.QrPeerPayload
 import com.nexa.app.data.remote.scanner.CameraXScannerFallback
+import com.nexa.app.presentation.qr.components.QrScannedProfilePopup
 import java.util.concurrent.Executors
 
 /**
@@ -79,6 +83,7 @@ fun QrScannerScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val uiState by viewModel.uiState.collectAsState()
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -133,7 +138,9 @@ fun QrScannerScreen(
                         val scannerAnalyzer = CameraXScannerFallback(
                             onPeerScanned = { payload ->
                                 viewModel.handleScannedPayload(payload)
-                                onScannedSuccessfully(payload)
+                            },
+                            onRawCodeScanned = { rawText ->
+                                viewModel.handleScannedRawText(rawText)
                             }
                         )
 
@@ -320,6 +327,42 @@ fun QrScannerScreen(
                     )
                 }
             }
+        }
+
+        uiState.scannedProfilePreview?.let { preview ->
+            QrScannedProfilePopup(
+                profile = preview,
+                isLoadingProfile = uiState.isLoadingScannedProfile,
+                isFollowLoading = uiState.isFollowMutating,
+                actionError = uiState.followActionError,
+                onFollowClick = { viewModel.followScannedPeer() },
+                onDone = {
+                    val peerPayload = preview.rawPeerPayload
+                    viewModel.dismissScannedProfile()
+                    if (peerPayload != null) {
+                        onScannedSuccessfully(peerPayload)
+                    } else {
+                        onBack()
+                    }
+                },
+                onCancel = {
+                    viewModel.dismissScannedProfile()
+                    onBack()
+                }
+            )
+        }
+
+        uiState.error?.let { err ->
+            AlertDialog(
+                onDismissRequest = { viewModel.clearError() },
+                title = { Text("QR Scan", fontWeight = FontWeight.Bold) },
+                text = { Text(err) },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.clearError() }) {
+                        Text("OK")
+                    }
+                }
+            )
         }
     }
 }

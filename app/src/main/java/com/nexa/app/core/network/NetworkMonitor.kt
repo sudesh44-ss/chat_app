@@ -2,9 +2,13 @@ package com.nexa.app.core.network
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.nexa.app.core.transfer.LinkChange
+import com.nexa.app.core.transfer.LinkSnapshot
+import com.nexa.app.core.transfer.NetworkHandoffPolicy
 import android.os.Build
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,6 +83,10 @@ data class NetworkChangeEvent(
     val isOnline: Boolean,
     val networkHandle: Long,
     val classification: NetworkClassification = NetworkClassification(),
+    val linkSnapshot: LinkSnapshot? = null,
+    val linkChange: LinkChange = LinkChange.NONE,
+    /** True when the assigned IP/interface changed (Wi-Fi <-> 5G, tower switch, VPN toggle). */
+    val isIpChanged: Boolean = linkChange == LinkChange.IP_CHANGED,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -100,27 +108,28 @@ class NetworkMonitor(context: Context) {
     private val _networkClassification = MutableStateFlow(determineCurrentClassification())
     val networkClassification: StateFlow<NetworkClassification> = _networkClassification.asStateFlow()
 
+    private val _isValidatedOnline = MutableStateFlow(hasValidatedInternet())
+    val isValidatedOnline: StateFlow<Boolean> = _isValidatedOnline.asStateFlow()
+
     private val _networkChangeEvents = MutableSharedFlow<NetworkChangeEvent>(extraBufferCapacity = 32)
     val networkChangeEvents: SharedFlow<NetworkChangeEvent> = _networkChangeEvents.asSharedFlow()
 
     private var activeNetworkHandle: Long = getActiveHandle()
+    private var lastLinkSnapshot: LinkSnapshot? =
+        snapshotOf(connectivityManager?.activeNetwork, determineCurrentClassification())
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val handle = extractNetworkHandle(network)
             activeNetworkHandle = handle
             _isOnline.value = true
+            _isValidatedOnline.value = hasValidatedInternet()
             val typeState = classifyNetwork(network)
             val classification = classifyNetworkClassification(network)
             _networkTypeState.value = typeState
             _networkClassification.value = classification
             _networkChangeEvents.tryEmit(
-                NetworkChangeEvent(
-                    networkState = typeState,
-                    isOnline = true,
-                    networkHandle = handle,
-                    classification = classification
-                )
+                buildEvent(network, typeState, classification, isOnline = true, handleOverride = handle)
             )
         }
 
@@ -128,16 +137,44 @@ class NetworkMonitor(context: Context) {
             val handle = extractNetworkHandle(network)
             val isStillOnline = checkCurrentConnectivity()
             _isOnline.value = isStillOnline
+            _isValidatedOnline.value = hasValidatedInternet()
             val typeState = determineCurrentTypeState()
             val classification = determineCurrentClassification()
             _networkTypeState.value = typeState
             _networkClassification.value = classification
             _networkChangeEvents.tryEmit(
+                buildEvent(
+                    network = null,
+                    typeState = typeState,
+                    classification = classification,
+                    isOnline = isStillOnline,
+                    handleOverride = if (isStillOnline) getActiveHandle() else 0L
+                )
+            )
+        }
+
+        /**
+         * Fires the instant the assigned IP/interface changes, so stale sockets are dropped
+         * immediately instead of waiting for an OS TCP timeout.
+         */
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val typeState = classifyNetwork(network)
+            val classification = classifyNetworkClassification(network)
+            val snapshot = snapshotOfLinkProperties(network, linkProperties, classification)
+            val change = NetworkHandoffPolicy.detect(lastLinkSnapshot, snapshot)
+            lastLinkSnapshot = snapshot
+            if (change == LinkChange.NONE) return
+
+            activeNetworkHandle = snapshot.networkHandle
+            _networkChangeEvents.tryEmit(
                 NetworkChangeEvent(
                     networkState = typeState,
-                    isOnline = isStillOnline,
-                    networkHandle = if (isStillOnline) getActiveHandle() else 0L,
-                    classification = classification
+                    isOnline = _isOnline.value,
+                    networkHandle = snapshot.networkHandle,
+                    classification = classification,
+                    linkSnapshot = snapshot,
+                    linkChange = change,
+                    isIpChanged = change == LinkChange.IP_CHANGED
                 )
             )
         }
@@ -148,20 +185,61 @@ class NetworkMonitor(context: Context) {
             val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             _isOnline.value = hasInternet
+            _isValidatedOnline.value = hasInternet
 
             val typeState = classifyCapabilities(capabilities)
             val classification = classifyCapabilitiesToClassification(capabilities)
             _networkTypeState.value = typeState
             _networkClassification.value = classification
             _networkChangeEvents.tryEmit(
-                NetworkChangeEvent(
-                    networkState = typeState,
-                    isOnline = hasInternet,
-                    networkHandle = handle,
-                    classification = classification
-                )
+                buildEvent(network, typeState, classification, isOnline = hasInternet, handleOverride = handle)
             )
         }
+    }
+
+    private fun buildEvent(
+        network: Network?,
+        typeState: NetworkTypeState,
+        classification: NetworkClassification,
+        isOnline: Boolean,
+        handleOverride: Long? = null
+    ): NetworkChangeEvent {
+        val snapshot = snapshotOf(network, classification)
+        val change = if (snapshot != null) NetworkHandoffPolicy.detect(lastLinkSnapshot, snapshot) else LinkChange.NONE
+        if (snapshot != null) lastLinkSnapshot = snapshot
+        return NetworkChangeEvent(
+            networkState = typeState,
+            isOnline = isOnline,
+            networkHandle = handleOverride ?: snapshot?.networkHandle ?: 0L,
+            classification = classification,
+            linkSnapshot = snapshot,
+            linkChange = change,
+            isIpChanged = change == LinkChange.IP_CHANGED
+        )
+    }
+
+    private fun snapshotOf(network: Network?, classification: NetworkClassification): LinkSnapshot? {
+        val cm = connectivityManager ?: return null
+        val active = network ?: cm.activeNetwork ?: return null
+        val linkProperties = runCatching { cm.getLinkProperties(active) }.getOrNull()
+        return snapshotOfLinkProperties(active, linkProperties, classification)
+    }
+
+    private fun snapshotOfLinkProperties(
+        network: Network,
+        linkProperties: LinkProperties?,
+        classification: NetworkClassification
+    ): LinkSnapshot {
+        val addresses = linkProperties?.linkAddresses
+            ?.mapNotNull { it.address?.hostAddress }
+            ?.sorted()
+            ?: emptyList()
+        return LinkSnapshot(
+            interfaceName = linkProperties?.interfaceName,
+            ipAddresses = addresses,
+            networkHandle = extractNetworkHandle(network),
+            transport = classification.primaryTransport.name
+        )
     }
 
     init {
@@ -178,6 +256,14 @@ class NetworkMonitor(context: Context) {
         val activeNetwork = cm.activeNetwork ?: return false
         val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
         return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    fun hasValidatedInternet(): Boolean {
+        val cm = connectivityManager ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     private fun determineCurrentTypeState(): NetworkTypeState {

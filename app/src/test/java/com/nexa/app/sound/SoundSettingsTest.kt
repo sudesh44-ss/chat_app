@@ -285,4 +285,52 @@ class AudioValidationResultTest {
         assertEquals("Error reason must match", errorMsg, result.reason)
         assertFalse("Error must not be Success", result is AudioValidationResult.Success)
     }
+
+    @Test
+    fun nexaSoundCatalog_coversAll55BundledSoundsWithDistinctDescriptiveNames() {
+        val all = com.nexa.app.core.sound.NexaSoundCatalog.allTones
+        assertEquals("Expected all 55 bundled raw sound files in NexaSoundCatalog", 55, all.size)
+        assertEquals("Every sound ID must be unique", all.size, all.map { it.id }.toSet().size)
+        assertEquals("Every raw resource name must be unique", all.size, all.map { it.rawResName }.toSet().size)
+        assertEquals("Every display name must be distinct", all.size, all.map { it.displayName }.toSet().size)
+
+        // Check every category has mapped tones & valid default recommendation
+        for (category in SoundCategory.values()) {
+            assertTrue(
+                "Category $category should have selectable tones",
+                com.nexa.app.core.sound.NexaSoundCatalog.tonesForCategory(category).isNotEmpty()
+            )
+            val rec = com.nexa.app.core.sound.NexaSoundCatalog.recommendedDefaultTone(category)
+            assertTrue(rec.rawResId != 0)
+        }
+
+        // Check vibration_notify cue is cataloged
+        assertEquals("nexa_snd_general_vibration_notify", com.nexa.app.core.sound.NexaSoundCatalog.vibrationCueTone.rawResName)
+    }
+
+    @Test
+    fun notificationPreferencesRepository_persistsBuiltInRawResIdAndName() {
+        val notifPrefs = com.nexa.app.data.local.preferences.NotificationPrefs(InMemorySharedPrefs())
+        val soundPrefs = SoundPreferences(InMemorySharedPrefs())
+        val repo = com.nexa.app.data.repository.NotificationPreferencesRepository(notifPrefs, soundPrefs)
+
+        val crystalChime = com.nexa.app.core.sound.NexaSoundCatalog.allTones.first { it.displayName == "Crystal Chime" }
+        repo.selectBuiltInSound(SoundCategory.MESSAGE, crystalChime)
+
+        assertEquals(crystalChime.rawResId, repo.getSelectedRawResId(SoundCategory.MESSAGE))
+        assertEquals("Crystal Chime", soundPrefs.getConfig(SoundCategory.MESSAGE).displayName)
+        assertEquals(crystalChime.rawResName, soundPrefs.getConfig(SoundCategory.MESSAGE).rawResName)
+
+        repo.selectSystemDefault(SoundCategory.MESSAGE)
+        assertEquals(0, repo.getSelectedRawResId(SoundCategory.MESSAGE))
+        assertEquals("System Default", soundPrefs.getConfig(SoundCategory.MESSAGE).displayName)
+    }
+
+    @Test
+    fun nexaWallpaperCatalog_includesOriginal5PlusAll61UniqueImportedWallpapers() {
+        val presets = com.nexa.app.presentation.chat.settings.NexaWallpaperCatalog.buildPresets(isDark = true)
+        assertEquals(5 + 61, presets.size)
+        assertEquals(listOf("default", "midnight", "emerald", "amethyst", "graphite"), presets.take(5).map { it.id })
+        assertTrue(presets.drop(5).all { it.drawableResId != null && it.name.isNotBlank() })
+    }
 }

@@ -53,13 +53,13 @@ fun ClearChatDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "All messages and media transferred in this chat will be permanently deleted from your local device vault.",
+                    text = "All local messages, pinned items, drafts, and media files in this conversation will be deleted from your device.",
                     style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
                     color = primaryTextColor.copy(alpha = 0.9f)
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "• Your contact connection and encryption session keys remain intact.\n• Other participants retain their independent message copies.",
+                    text = "• Your follow status, connection, and E2EE encryption keys remain intact.\n• You can keep messaging right away without sending a new request.",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                     color = secondaryTextColor
                 )

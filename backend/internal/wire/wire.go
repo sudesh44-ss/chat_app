@@ -32,6 +32,13 @@ const (
 	PacketType_PACKET_GHOST_RECEIPT    PacketType = 22
 	PacketType_PACKET_GHOST_SCREENSHOT PacketType = 23
 	PacketType_PACKET_NORMAL_SCREENSHOT PacketType = 24
+	PacketType_PACKET_PRESENCE_QUERY     PacketType = 25
+	PacketType_PACKET_GROUP_SEALED_TEXT  PacketType = 26
+	PacketType_PACKET_GROUP_EXPENSE_SETTLE PacketType = 27
+	PacketType_PACKET_GROUP_TASK_TOGGLE    PacketType = 28
+	PacketType_PACKET_GROUP_CONSENSUS_SIGN PacketType = 29
+	PacketType_PACKET_STATUS_VIEWED_ACK    PacketType = 30
+	PacketType_PACKET_STATUS_REVOKE        PacketType = 31
 )
 
 type PresenceStatus int32
@@ -109,8 +116,11 @@ type AuthResponsePayload struct {
 }
 
 type TypingPayload struct {
-	ConversationId string `json:"conversation_id"`
-	IsTyping       bool   `json:"is_typing"`
+	ConversationId    string `json:"conversation_id"`
+	IsTyping          bool   `json:"is_typing"`
+	Action            string `json:"action,omitempty"`              // "TYPING", "RECORDING_AUDIO", "IDLE"
+	IsGroup           bool   `json:"is_group,omitempty"`
+	SenderDisplayName string `json:"sender_display_name,omitempty"`
 }
 
 type DeviceSyncPayload struct {
@@ -376,6 +386,18 @@ func (p *NexaWirePacket) Encode() ([]byte, error) {
 		} else {
 			writeTag(tBuf, 2, 0)
 			writeVarint(tBuf, 0)
+		}
+		if p.Typing.Action != "" {
+			writeTag(tBuf, 3, 2)
+			writeLengthDelimited(tBuf, []byte(p.Typing.Action))
+		}
+		if p.Typing.IsGroup {
+			writeTag(tBuf, 4, 0)
+			writeVarint(tBuf, 1)
+		}
+		if p.Typing.SenderDisplayName != "" {
+			writeTag(tBuf, 5, 2)
+			writeLengthDelimited(tBuf, []byte(p.Typing.SenderDisplayName))
 		}
 
 		writeTag(buf, 10, 2)
@@ -1181,11 +1203,39 @@ func decodeTypingPayload(data []byte) (*TypingPayload, error) {
 				return nil, err
 			}
 			payload.IsTyping = v != 0
+		case 3:
+			b, err := readLengthDelimited(r)
+			if err != nil {
+				return nil, err
+			}
+			payload.Action = string(b)
+		case 4:
+			v, err := binary.ReadUvarint(r)
+			if err != nil {
+				return nil, err
+			}
+			payload.IsGroup = v != 0
+		case 5:
+			b, err := readLengthDelimited(r)
+			if err != nil {
+				return nil, err
+			}
+			payload.SenderDisplayName = string(b)
 		default:
 			if err := skipField(r, wireType); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if payload.Action == "" {
+		if payload.IsTyping {
+			payload.Action = "TYPING"
+		} else {
+			payload.Action = "IDLE"
+		}
+	}
+	if !payload.IsTyping && (payload.Action == "TYPING" || payload.Action == "RECORDING_AUDIO") {
+		payload.IsTyping = true
 	}
 	return payload, nil
 }

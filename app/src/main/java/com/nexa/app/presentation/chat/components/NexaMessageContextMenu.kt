@@ -47,6 +47,7 @@ fun Message.isEditable(now: Long = System.currentTimeMillis()): Boolean =
 
 enum class ContextMenuAction {
     REPLY,
+    REPLY_PRIVATELY,
     COPY,
     EDIT,
     FORWARD,
@@ -68,6 +69,9 @@ enum class ContextMenuAction {
 fun NexaMessageContextMenu(
     message: Message,
     isPinned: Boolean = message.isPinned,
+    isExpiredMediaStub: Boolean = false,
+    /** Group chats: "Reply privately" opens the sender's 1-to-1 chat with this message quoted. */
+    showReplyPrivately: Boolean = false,
     onActionSelected: (ContextMenuAction) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -92,30 +96,44 @@ fun NexaMessageContextMenu(
         Column(
             modifier = Modifier.padding(vertical = 8.dp)
         ) {
-            // 1. Reply
-            ContextMenuItem(
-                title = "Reply",
-                iconRes = R.drawable.ic_nexa_reply,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ContextMenuAction.REPLY)
-                    onDismiss()
-                }
-            )
+            // 1. Reply — hidden for a pre-join expired media stub (no content to act on).
+            if (!isExpiredMediaStub) {
+                ContextMenuItem(
+                    title = "Reply",
+                    iconRes = R.drawable.ic_nexa_reply,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ContextMenuAction.REPLY)
+                        onDismiss()
+                    }
+                )
 
-            // 2. Copy
-            ContextMenuItem(
-                title = "Copy",
-                iconRes = R.drawable.ic_nexa_copy,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ContextMenuAction.COPY)
-                    onDismiss()
+                if (showReplyPrivately) {
+                    ContextMenuItem(
+                        title = "Reply privately",
+                        iconRes = R.drawable.ic_nexa_reply,
+                        tint = contentColor,
+                        onClick = {
+                            onActionSelected(ContextMenuAction.REPLY_PRIVATELY)
+                            onDismiss()
+                        }
+                    )
                 }
-            )
+
+                // 2. Copy
+                ContextMenuItem(
+                    title = "Copy",
+                    iconRes = R.drawable.ic_nexa_copy,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ContextMenuAction.COPY)
+                        onDismiss()
+                    }
+                )
+            }
 
             // Edit (Outgoing text message within 15 mins)
-            if (message.isEditable()) {
+            if (message.isEditable() && !isExpiredMediaStub) {
                 ContextMenuItem(
                     title = "Edit",
                     iconRes = R.drawable.ic_nexa_edit,
@@ -128,26 +146,28 @@ fun NexaMessageContextMenu(
             }
 
             // 3. Forward
-            ContextMenuItem(
-                title = "Forward",
-                iconRes = R.drawable.ic_nexa_forward,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ContextMenuAction.FORWARD)
-                    onDismiss()
-                }
-            )
+            if (!isExpiredMediaStub) {
+                ContextMenuItem(
+                    title = "Forward",
+                    iconRes = R.drawable.ic_nexa_forward,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ContextMenuAction.FORWARD)
+                        onDismiss()
+                    }
+                )
 
-            // 4. Pin
-            ContextMenuItem(
-                title = if (isPinned) "Unpin" else "Pin",
-                iconRes = R.drawable.ic_nexa_pin,
-                tint = contentColor,
-                onClick = {
-                    onActionSelected(ContextMenuAction.PIN)
-                    onDismiss()
-                }
-            )
+                // 4. Pin
+                ContextMenuItem(
+                    title = if (isPinned) "Unpin" else "Pin",
+                    iconRes = R.drawable.ic_nexa_pin,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ContextMenuAction.PIN)
+                        onDismiss()
+                    }
+                )
+            }
 
             // 5. Message Info
             ContextMenuItem(

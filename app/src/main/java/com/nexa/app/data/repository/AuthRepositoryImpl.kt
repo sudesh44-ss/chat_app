@@ -604,6 +604,7 @@ class AuthRepositoryImpl(
     ): Result<UserProfile> = withContext(Dispatchers.IO) {
         try {
             val keys = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+            val dhKeys = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
             val deviceId = secureStorage.getOrCreateDeviceId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
@@ -623,7 +624,7 @@ class AuthRepositoryImpl(
                 dateOfBirth = pendingDob,
                 bio = bio,
                 publicKeyHex = keys.publicKeyHex,
-                dhPublicKeyHex = null,
+                dhPublicKeyHex = dhKeys.publicKeyHex,
                 deviceId = deviceId,
                 deviceName = deviceName,
                 isReverify = isReverify
@@ -668,6 +669,7 @@ class AuthRepositoryImpl(
     ): Result<UserProfile> = withContext(Dispatchers.IO) {
         try {
             val keys = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+            val dhKeys = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
             val deviceId = secureStorage.getOrCreateDeviceId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
@@ -692,7 +694,7 @@ class AuthRepositoryImpl(
                 dateOfBirth = pendingDob,
                 bio = bio,
                 publicKeyHex = keys.publicKeyHex,
-                dhPublicKeyHex = null,
+                dhPublicKeyHex = dhKeys.publicKeyHex,
                 deviceId = deviceId,
                 deviceName = deviceName,
                 isReverify = isReverify
@@ -850,6 +852,7 @@ class AuthRepositoryImpl(
     ): Result<UserProfile> = withContext(Dispatchers.IO) {
         try {
             val identityKeys = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+            val dhKeys = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
             val pendingDob = getPendingOnboardingDob()
             val today = java.time.LocalDate.now(java.time.ZoneId.systemDefault())
             val resolvedAge = pendingDob?.let {
@@ -865,7 +868,8 @@ class AuthRepositoryImpl(
                     age = resolvedAge,
                     dateOfBirth = pendingDob,
                     gender = gender,
-                    bio = bio
+                    bio = bio,
+                    dhPublicKeyHex = dhKeys.publicKeyHex
                 )
             ).getOrThrow()
 

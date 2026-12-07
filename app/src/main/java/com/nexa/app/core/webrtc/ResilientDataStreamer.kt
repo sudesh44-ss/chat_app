@@ -78,6 +78,12 @@ class ResilientDataStreamer(
                 delay(50)
             }
 
+            // Scenario 27: low battery / power-saver -> gentle transfer pacing.
+            val gentleDelayMs = thermalMonitor.interChunkDelayMs()
+            if (gentleDelayMs > 0L) {
+                delay(gentleDelayMs)
+            }
+
             val rawBuffer = bufferPool.acquire() // Scenario 13: Zero-allocation buffer pool
             try {
                 val bytesRead = inputStream.read(rawBuffer, 0, chunkSize)

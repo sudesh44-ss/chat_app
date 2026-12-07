@@ -178,9 +178,62 @@ class FileDataChannelBridge(
         }
     }
 
+    /**
+     * Re-streams only the requested chunk indices (CRC32 repair). A corrupt 64 KB frame is
+     * re-sent without restarting the 100 MB file or touching the already-verified chunks.
+     */
+    suspend fun streamChunks(
+        file: File,
+        transferId: Long,
+        chunkIndices: List<Int>,
+        onChunkSent: (chunkIndex: Int) -> Unit = {}
+    ) {
+        val totalBytes = file.length()
+        if (totalBytes <= 0L) return
+        val totalChunks = ((totalBytes + FileChunk.DEFAULT_CHUNK_SIZE - 1) / FileChunk.DEFAULT_CHUNK_SIZE).toInt()
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            for (index in chunkIndices.distinct().sorted()) {
+                if (index < 0 || index >= totalChunks) continue
+                val offset = index.toLong() * FileChunk.DEFAULT_CHUNK_SIZE
+                raf.seek(offset)
+                val length = minOf(FileChunk.DEFAULT_CHUNK_SIZE.toLong(), totalBytes - offset).toInt()
+                val payload = ByteArray(length)
+                raf.readFully(payload)
+                val isLast = index == totalChunks - 1
+
+                while (dataChannel.bufferedAmount() > maxBufferLimitBytes) {
+                    delay(BACKOFF_DELAY_MS)
+                }
+                if (dataChannel.state() != DataChannel.State.OPEN) {
+                    throw IllegalStateException("DataChannel closed in state: ${dataChannel.state()}")
+                }
+                var sent = false
+                var attempts = 0
+                while (!sent && attempts < MAX_REPAIR_SEND_ATTEMPTS) {
+                    val chunk = FileChunk(
+                        transferId = transferId,
+                        chunkIndex = index,
+                        isEof = isLast,
+                        data = payload
+                    )
+                    sent = dataChannel.send(DataChannel.Buffer(chunk.serialize(), true))
+                    if (!sent) {
+                        attempts++
+                        delay(BACKOFF_DELAY_MS)
+                    }
+                }
+                if (!sent) {
+                    throw IllegalStateException("DataChannel refused repaired chunk $index")
+                }
+                onChunkSent(index)
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "FileDataChannelBridge"
         const val MAX_BUFFER_CEILING = 1024L * 1024L // 1 MB buffer ceiling
         const val BACKOFF_DELAY_MS = 15L // 15ms throttling backoff
+        private const val MAX_REPAIR_SEND_ATTEMPTS = 40
     }
 }

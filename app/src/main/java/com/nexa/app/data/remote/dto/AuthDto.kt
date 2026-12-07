@@ -19,7 +19,8 @@ data class VerifyOtpRequest(
     val age: Int?,
     val gender: String?,
     val bio: String?,
-    val dateOfBirth: String? = null
+    val dateOfBirth: String? = null,
+    val dhPublicKeyHex: String? = null
 )
 
 data class RegistrationSuccessResponse(
@@ -175,7 +176,14 @@ data class UserResolveDto(
     val name: String,
     val avatarUrl: String? = null,
     val bio: String? = null,
-    val isFriend: Boolean = false
+    val isFriend: Boolean = false,
+    val isSelf: Boolean = false,
+    val publicKeyHex: String? = null,
+    val dhKeyHex: String? = null,
+    val phoneNumber: String? = null,
+    val isPhoneSharedByPeer: Boolean = false,
+    val photoVisibility: String = "EVERYONE",
+    val aboutVisibility: String = "EVERYONE"
 )
 
 data class FirebaseVerifyRequestDto(

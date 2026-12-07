@@ -349,6 +349,9 @@ class BlockedContactsAndEnforcementUnitTests {
     }
 
     private class TestFakeChatDao : ChatDao {
+        override suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int = 0
+        override suspend fun getDisappearingSeconds(conversationId: String): Long? = null
+        override suspend fun getDisappearingConversationIds(): List<String> = emptyList()
         val chats = mutableMapOf<String, ChatEntity>()
 
         override suspend fun getChatByParticipant(nxId: String): ChatEntity? =

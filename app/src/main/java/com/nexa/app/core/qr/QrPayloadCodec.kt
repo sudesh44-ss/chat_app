@@ -79,4 +79,42 @@ object QrPayloadCodec {
             null
         }
     }
+
+    /**
+     * Extracts a normalized NX-ID from any supported NEXA QR format:
+     * - `nx://add?...&id=NX-XXXX`
+     * - `nexa://user?id=NX-XXXX`
+     * - `nexa://user/NX-XXXX`
+     * - Raw `NX-XXXX`
+     */
+    fun extractNxIdFromQrText(rawText: String): String? {
+        val trimmed = rawText.trim()
+        if (trimmed.isBlank()) return null
+
+        decode(trimmed)?.let { return it.nxId.trim().uppercase() }
+
+        val parsedUri = runCatching { java.net.URI(trimmed) }.getOrNull()
+        if (parsedUri != null &&
+            parsedUri.scheme.equals("nexa", ignoreCase = true) &&
+            parsedUri.host.equals("user", ignoreCase = true)
+        ) {
+            val queryId = parsedUri.rawQuery
+                ?.split("&")
+                ?.firstNotNullOfOrNull { part ->
+                    val kv = part.split("=", limit = 2)
+                    if (kv.size == 2 && kv[0].equals("id", ignoreCase = true)) {
+                        URLDecoder.decode(kv[1], "UTF-8").trim()
+                    } else null
+                }
+            if (!queryId.isNullOrBlank()) return queryId.uppercase()
+            val pathSegment = parsedUri.path?.trim('/')?.substringAfterLast('/')?.trim()
+            if (!pathSegment.isNullOrBlank()) return pathSegment.uppercase()
+        }
+
+        val upper = trimmed.uppercase()
+        if (Regex("^NX-[A-Z0-9]{4,32}$").matches(upper)) {
+            return upper
+        }
+        return null
+    }
 }

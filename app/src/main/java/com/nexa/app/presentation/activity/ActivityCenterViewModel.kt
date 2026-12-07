@@ -11,12 +11,15 @@ import com.nexa.app.data.local.entity.ContactEntity
 import com.nexa.app.data.local.entity.ContactStatus
 import com.nexa.app.data.remote.dto.ConnectionRequestItemDto
 import com.nexa.app.domain.repository.ActivityNotificationRepository
+import com.nexa.app.domain.repository.FollowRepository
 import com.nexa.app.presentation.contacts.ContactViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -71,7 +74,8 @@ data class ActivityCategoryCounts(
 
 class ActivityCenterViewModel(
     private val notificationRepository: ActivityNotificationRepository,
-    val contactViewModel: ContactViewModel
+    val contactViewModel: ContactViewModel,
+    private val followRepository: FollowRepository? = null
 ) : ViewModel() {
 
     private val _selectedFilterTab = MutableStateFlow(ActivityFilterTab.ALL)
@@ -83,6 +87,19 @@ class ActivityCenterViewModel(
     init {
         contactViewModel.loadIncomingRequests()
         contactViewModel.loadOutgoingRequests()
+        viewModelScope.launch {
+            followRepository?.syncIncomingFollowRequests()
+        }
+        viewModelScope.launch {
+            contactViewModel.uiState
+                .map { it.pendingReceived.map { c -> c.nxId }.toSet() }
+                .distinctUntilChanged()
+                .collect { receivedIds ->
+                    if (receivedIds.isNotEmpty()) {
+                        contactViewModel.loadIncomingRequests()
+                    }
+                }
+        }
     }
 
     private val dbNotificationsFlow = notificationRepository.getAllNotifications()
@@ -93,6 +110,15 @@ class ActivityCenterViewModel(
         contactUiStateFlow
     ) { notifications, contactUi ->
         val incoming = contactUi.incomingRequests
+        val incomingIds = incoming.map { it.senderNxId.uppercase() }.toSet()
+        val fallbackIncoming = contactUi.pendingReceived.filter { it.nxId.uppercase() !in incomingIds }
+        val followRequests = notifications.count {
+            it.subType == ActivitySubType.FOLLOW_REQUEST_RECEIVED && it.actionState == ActivityActionState.PENDING
+        }
+        val followNotices = notifications.count {
+            it.subType == ActivitySubType.FOLLOW_CREATED || it.subType == ActivitySubType.FOLLOW_REQUEST_ACCEPTED
+        }
+        val totalIncoming = incoming.size + fallbackIncoming.size + followRequests
         val outgoing = contactUi.pendingSent
 
         val groups = notifications.filter { it.category == ActivityCategory.GROUPS }
@@ -101,12 +127,12 @@ class ActivityCenterViewModel(
         val calls = notifications.filter { it.category == ActivityCategory.CALLS }
 
         val unreadNotifications = notifications.count { !it.isRead }
-        val totalUnread = unreadNotifications + incoming.size
+        val totalUnread = unreadNotifications + incoming.size + fallbackIncoming.size
 
         ActivityCategoryCounts(
-            allCount = notifications.size + incoming.size + outgoing.size,
-            requestsCount = incoming.size + outgoing.size,
-            incomingRequestsCount = incoming.size,
+            allCount = notifications.size + incoming.size + fallbackIncoming.size + outgoing.size,
+            requestsCount = totalIncoming + outgoing.size + followNotices,
+            incomingRequestsCount = totalIncoming,
             outgoingRequestsCount = outgoing.size,
             groupsCount = groups.size,
             privacyGhostCount = privacy.size,
@@ -123,9 +149,11 @@ class ActivityCenterViewModel(
         _selectedRequestSubFilter
     ) { notifications, contactUi, filterTab, subFilter ->
         val items = mutableListOf<ActivityItemUiModel>()
+        val incomingSenderIds = hashSetOf<String>()
 
-        // 1. Map incoming requests to UI models
+        // 1. Map incoming REST requests to UI models
         contactUi.incomingRequests.forEach { req ->
+            incomingSenderIds.add(req.senderNxId.uppercase())
             val profile = req.profile
             val contactEntity = ContactEntity(
                 nxId = req.senderNxId,
@@ -159,6 +187,32 @@ class ActivityCenterViewModel(
             )
         }
 
+        // 1b. Merge reactive local REQUEST_RECEIVED entries not yet fetched via REST
+        contactUi.pendingReceived.forEach { contact ->
+            if (contact.nxId.uppercase() !in incomingSenderIds) {
+                items.add(
+                    ActivityItemUiModel(
+                        id = "req_in_local_${contact.nxId}",
+                        category = ActivityCategory.REQUESTS,
+                        subType = ActivitySubType.INCOMING_REQUEST,
+                        peerNxId = contact.nxId,
+                        groupId = null,
+                        title = contact.effectiveDisplayName,
+                        body = contact.introMessage?.takeIf { it.isNotBlank() } ?: "Wants to connect on NEXA",
+                        metadataJson = null,
+                        isRead = false,
+                        actionState = ActivityActionState.PENDING,
+                        createdAt = contact.createdAtTimestamp,
+                        formattedTime = formatTime(contact.createdAtTimestamp),
+                        dateGroupHeader = formatDateGroup(contact.createdAtTimestamp),
+                        avatarUrl = contact.effectiveAvatarUrl,
+                        rawRequestDto = null,
+                        rawContactEntity = contact
+                    )
+                )
+            }
+        }
+
         // 2. Map outgoing requests to UI models
         contactUi.pendingSent.forEach { contact ->
             items.add(
@@ -168,8 +222,10 @@ class ActivityCenterViewModel(
                     subType = ActivitySubType.OUTGOING_REQUEST,
                     peerNxId = contact.nxId,
                     groupId = null,
-                    title = contact.displayName,
-                    body = "Status: Pending approval",
+                    title = contact.effectiveDisplayName,
+                    body = contact.introMessage?.takeIf { it.isNotBlank() }
+                        ?.let { "⏳ Request Sent · Waiting for ${contact.effectiveDisplayName} to accept · \"$it\"" }
+                        ?: "⏳ Request Sent · Waiting for ${contact.effectiveDisplayName} to accept",
                     metadataJson = null,
                     isRead = true,
                     actionState = ActivityActionState.PENDING,
@@ -207,27 +263,19 @@ class ActivityCenterViewModel(
 
         // 4. Filter according to selected filter tab & sub-filter
         val filtered = when (filterTab) {
-            ActivityFilterTab.ALL -> {
-                // In All tab, if user toggles Incoming vs Outgoing sub-filter, filter requests accordingly or show all
-                items.filter { item ->
-                    if (item.category == ActivityCategory.REQUESTS) {
-                        if (subFilter == RequestSubFilter.INCOMING) {
-                            item.subType == ActivitySubType.INCOMING_REQUEST
-                        } else {
-                            item.subType == ActivitySubType.OUTGOING_REQUEST
-                        }
-                    } else {
-                        true
-                    }
-                }
-            }
+            ActivityFilterTab.ALL -> items
             ActivityFilterTab.REQUESTS -> {
                 items.filter { item ->
                     item.category == ActivityCategory.REQUESTS &&
                         if (subFilter == RequestSubFilter.INCOMING) {
-                            item.subType == ActivitySubType.INCOMING_REQUEST
+                            item.subType == ActivitySubType.INCOMING_REQUEST ||
+                                item.subType == ActivitySubType.FOLLOW_REQUEST_RECEIVED ||
+                                item.subType == ActivitySubType.FOLLOW_CREATED ||
+                                item.subType == ActivitySubType.FOLLOW_REQUEST_ACCEPTED ||
+                                (item.subType == ActivitySubType.CONNECTION_ACCEPTED && item.title.startsWith("✓"))
                         } else {
-                            item.subType == ActivitySubType.OUTGOING_REQUEST
+                            item.subType == ActivitySubType.OUTGOING_REQUEST ||
+                                (item.subType == ActivitySubType.CONNECTION_ACCEPTED && !item.title.startsWith("✓"))
                         }
                 }
             }
@@ -271,29 +319,57 @@ class ActivityCenterViewModel(
     }
 
     fun acceptIncomingRequest(item: ActivityItemUiModel) {
-        val req = item.rawRequestDto ?: return
+        if (item.subType == ActivitySubType.FOLLOW_REQUEST_RECEIVED) {
+            val followerNxId = item.peerNxId ?: return
+            viewModelScope.launch {
+                followRepository?.acceptFollowRequest(followerNxId)
+            }
+            return
+        }
         val contact = item.rawContactEntity ?: return
-        contactViewModel.acceptConnectionRequest(req.id, contact)
+        val req = item.rawRequestDto
+        if (req != null) {
+            contactViewModel.acceptConnectionRequest(req.id, contact)
+        } else {
+            contactViewModel.acceptRequest(contact)
+        }
     }
 
     fun declineIncomingRequest(item: ActivityItemUiModel) {
-        val req = item.rawRequestDto ?: return
-        val senderNxId = item.peerNxId ?: req.senderNxId
-        contactViewModel.rejectConnectionRequest(req.id, senderNxId)
+        if (item.subType == ActivitySubType.FOLLOW_REQUEST_RECEIVED) {
+            val followerNxId = item.peerNxId ?: return
+            viewModelScope.launch {
+                followRepository?.rejectFollowRequest(followerNxId)
+            }
+            return
+        }
+        val req = item.rawRequestDto
+        val senderNxId = item.peerNxId ?: req?.senderNxId ?: return
+        if (req != null) {
+            contactViewModel.rejectConnectionRequest(req.id, senderNxId)
+        } else {
+            contactViewModel.rejectContact(senderNxId)
+        }
     }
 
     fun cancelOutgoingRequest(item: ActivityItemUiModel) {
         val nxId = item.peerNxId ?: return
-        contactViewModel.rejectContact(nxId)
+        contactViewModel.cancelOutgoingPeerRequest(nxId, item.rawRequestDto?.id)
+        viewModelScope.launch {
+            runCatching { followRepository?.unfollowUser(nxId) }
+            runCatching { notificationRepository.deleteNotification("follow_out_$nxId") }
+            runCatching { notificationRepository.deleteNotification("follow_out_${nxId.uppercase()}") }
+        }
     }
 
     class Factory(
         private val notificationRepository: ActivityNotificationRepository,
-        private val contactViewModel: ContactViewModel
+        private val contactViewModel: ContactViewModel,
+        private val followRepository: FollowRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return ActivityCenterViewModel(notificationRepository, contactViewModel) as T
+            return ActivityCenterViewModel(notificationRepository, contactViewModel, followRepository) as T
         }
     }
 }

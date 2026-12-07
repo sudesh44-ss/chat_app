@@ -89,11 +89,18 @@ object SmsEligibilityEvaluator {
             )
         }
         if (!input.hasPeerPhoneNumber || !input.phoneNumberVisibleToUser) {
+            // A stored-but-hidden number is a privacy decision, not a missing-data condition:
+            // the peer connected via QR / NX-ID and never shared the number with this device.
+            val hiddenByPrivacy = input.hasPeerPhoneNumber && !input.phoneNumberVisibleToUser
             return SmsEligibility(
                 false,
                 SmsFallbackState.SMS_PHONE_UNAVAILABLE,
-                if (input.hasPeerPhoneNumber) SmsBlockReason.PHONE_NUMBER_UNAVAILABLE else SmsBlockReason.PHONE_NUMBER_UNAVAILABLE,
-                "This contact has no phone number available for SMS fallback."
+                SmsBlockReason.PHONE_NUMBER_UNAVAILABLE,
+                if (hiddenByPrivacy) {
+                    SmsPhonePrivacyGuard.PHONE_NOT_SHARED_MESSAGE
+                } else {
+                    SmsPhonePrivacyGuard.PHONE_NOT_AVAILABLE_MESSAGE
+                }
             )
         }
         if (!input.payloadWithinLimits) {

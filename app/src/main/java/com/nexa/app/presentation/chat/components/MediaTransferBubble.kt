@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexa.app.core.transfer.AdaptiveTransferController
 import coil.compose.AsyncImage
 import com.nexa.app.R
 import com.nexa.app.core.theme.NexaBadgeMonospace
@@ -89,6 +91,7 @@ fun MediaTransferBubble(
     transfer: TransferEntity,
     speedMBps: Double? = null,
     mediaTransferState: MediaTransferUiState? = null,
+    recipientName: String? = null,
     onAccept: () -> Unit,
     onDecline: () -> Unit,
     onOpenOrSave: () -> Unit,
@@ -101,6 +104,8 @@ fun MediaTransferBubble(
     isHighlighted: Boolean = false,
     reactions: List<String> = emptyList(),
     onReactionClick: ((String) -> Unit)? = null,
+    /** Per-chat media visibility OFF: keep the preview blurred until the user taps it. */
+    hiddenPreview: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -115,29 +120,37 @@ fun MediaTransferBubble(
     val status = transfer.status.uppercase()
     val secState = transfer.securityState.uppercase()
 
-    val isQueuedInFifo = resolvedState.stage == TransferStage.QUEUED_IN_FIFO
-    val isPreparing = status == "PREPARING" || secState == "PREPARING"
-    val isAwaitingRelease = status == "SCAN_PASSED" && secState == "WAITING_FOR_USER_ACCEPTANCE"
-    val isScanning = !isAwaitingRelease && (resolvedState.stage == TransferStage.SANDBOX_SCANNING || status == "VERIFYING" || secState == "SCANNING" || isPreparing)
     val isRejected = resolvedState.stage == TransferStage.BLOCKED_THREAT || status.contains("REJECTED") || secState == "SCAN_REJECTED"
-    val isFailed = resolvedState.stage == TransferStage.FAILED || status == "FAILED" || status == "SCAN_ERROR"
-    val isSafe = secState == "SAFE" || status == "SCAN_PASSED" || status == "COMPLETED" || secState == "RELEASED"
+    val isFailed = !isRejected && (resolvedState.stage == TransferStage.FAILED || status == "FAILED" || status == "SCAN_ERROR" || secState == "FAILED")
+    val isQueuedOffline = !isRejected && !isFailed && (resolvedState.stage == TransferStage.QUEUED_OFFLINE || status == "QUEUED_OFFLINE" || secState == "VERIFIED_OFFLINE_QUEUED")
+    val isQueuedInFifo = !isRejected && !isFailed && !isQueuedOffline && resolvedState.stage == TransferStage.QUEUED_IN_FIFO
+    val isPreparing = !isRejected && !isFailed && !isQueuedOffline && (status == "PREPARING" || secState == "PREPARING")
+    val isAwaitingRelease = !isRejected && !isFailed && status == "SCAN_PASSED" && secState == "WAITING_FOR_USER_ACCEPTANCE"
+    val isScanning = !isRejected && !isFailed && !isQueuedOffline && !isAwaitingRelease &&
+        (resolvedState.stage == TransferStage.SANDBOX_SCANNING || status == "VERIFYING" || secState == "SCANNING" || isPreparing)
+    val isSafe = secState == "SAFE" || status == "SCAN_PASSED" || status == "COMPLETED" ||
+        status == "SENT" || status == "DELIVERED" || status == "READ" || status == "SEEN" ||
+        secState == "RELEASED" || isQueuedOffline
     val isOffered = isIncoming && (status == "OFFERED" || secState == "OFFERED" || (secState == "WAITING_FOR_USER_ACCEPTANCE" && !transfer.isExplicitlyAccepted && status != "SCAN_PASSED"))
-    val isTransferring = !isOffered && resolvedState.stage == TransferStage.TRANSFERRING && !isRejected && !isFailed
-    val isReleased = resolvedState.stage == TransferStage.VERIFIED_COMPLETE || secState == "RELEASED" || status == "COMPLETED"
+    val isTransferring = !isOffered && !isQueuedOffline && resolvedState.stage == TransferStage.TRANSFERRING && !isRejected && !isFailed
+    val isReleased = !isQueuedOffline && (
+        resolvedState.stage == TransferStage.VERIFIED_COMPLETE ||
+            secState == "RELEASED" ||
+            status in setOf("COMPLETED", "SENT", "DELIVERED", "READ", "SEEN")
+        )
 
     val isImageOrVideo = remember(transfer.fileName) {
         val ext = transfer.fileName.substringAfterLast('.', "").lowercase()
         ext in setOf("jpg", "jpeg", "png", "webp", "gif", "mp4", "mkv", "mov")
     }
 
-    // Heavy blur lock: 24.dp during preparation/scanning/rejection, smoothly animated to 0.dp on SAFE
+    // Heavy blur lock: 24.dp during preparation/scanning/rejection, smoothly animated to 0.dp on SAFE/QUEUED_OFFLINE
     val targetBlur = when {
         isRejected || isFailed -> 28.dp
         isQueuedInFifo || isPreparing -> 24.dp
         isScanning || isOffered -> 24.dp
         isTransferring -> 12.dp
-        isSafe || isAwaitingRelease || isReleased -> 0.dp
+        isQueuedOffline || isSafe || isAwaitingRelease || isReleased -> 0.dp
         else -> 16.dp
     }
     val animatedBlur by animateDpAsState(
@@ -145,6 +158,19 @@ fun MediaTransferBubble(
         animationSpec = tween(durationMillis = 600),
         label = "blur_reveal_anim"
     )
+
+    // Media visibility OFF for this chat OR Spoiler Media marker: blur until explicitly tapped.
+    val isSpoilerMedia = remember(transfer.transferId, transfer.caption) {
+        com.nexa.app.core.group.power.SpoilerTextParser.isSpoilerMediaCaption(transfer.caption)
+    }
+    val cleanMediaCaption = remember(transfer.transferId, transfer.caption) {
+        com.nexa.app.core.group.power.SpoilerTextParser.stripMediaSpoilerMarker(transfer.caption)
+    }
+    val previewRevealed = remember(transfer.transferId, hiddenPreview, isSpoilerMedia) {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+    val previewHidden = (hiddenPreview || isSpoilerMedia) && !previewRevealed.value
+    val effectiveBlur = if (previewHidden) 26.dp else animatedBlur
 
     val infiniteTransition = rememberInfiniteTransition(label = "scanner_rotation")
     val scannerRotation by infiniteTransition.animateFloat(
@@ -192,7 +218,9 @@ fun MediaTransferBubble(
                 .widthIn(min = 260.dp, max = 320.dp)
                 .combinedClickable(
                     onClick = {
-                        if (isReleased) {
+                        if (previewHidden) {
+                            previewRevealed.value = true
+                        } else if (isReleased || isQueuedOffline) {
                             onOpenOrSave()
                         }
                     },
@@ -245,7 +273,7 @@ fun MediaTransferBubble(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(150.dp)
-                                .blur(animatedBlur),
+                                .blur(effectiveBlur),
                             contentScale = androidx.compose.ui.layout.ContentScale.Crop
                         )
                     } else {
@@ -253,7 +281,7 @@ fun MediaTransferBubble(
                         Box(
                             modifier = Modifier
                                 .size(72.dp)
-                                .blur(animatedBlur)
+                                .blur(effectiveBlur)
                                 .background(
                                     when {
                                         isRejected -> MaterialTheme.colorScheme.error.copy(alpha = 0.2f)
@@ -280,6 +308,31 @@ fun MediaTransferBubble(
                     }
 
                     // Overlay State Badge in center of visual box
+                    if (previewHidden) {
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0xB30F172A), RoundedCornerShape(20.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_nexa_lock),
+                                    contentDescription = "Media hidden",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isSpoilerMedia && !hiddenPreview) "Spoiler · tap to reveal" else "Media hidden · tap to show",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
                     when {
                         isQueuedInFifo -> {
                             Box(
@@ -349,7 +402,7 @@ fun MediaTransferBubble(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Threat Blocked • Locked",
+                                        text = "Blocked by Sandbox Security",
                                         color = Color.White,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
@@ -465,10 +518,10 @@ fun MediaTransferBubble(
                 }
 
                 // Optional Media / File Caption
-                if (!transfer.caption.isNullOrBlank()) {
+                if (cleanMediaCaption.isNotBlank()) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = transfer.caption,
+                        text = cleanMediaCaption,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Normal,
                         color = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B),
@@ -572,8 +625,47 @@ fun MediaTransferBubble(
                                 )
                             }
 
+                            // Partial download preserved: resumes from this byte instead of restarting at 0%.
+                            isIncoming && secState == "PARTIAL_DOWNLOAD" -> {
+                                Text(
+                                    text = "Paused at $percent% · Tap or wait for network to resume",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFFBBF24),
+                                    lineHeight = 14.sp
+                                )
+                            }
+
                             isTransferring -> {
                                 val actionPrefix = if (isIncoming) "Receiving" else "Sending"
+                                if (status == "RECONNECTING_DOWNLOAD") {
+                                    Text(
+                                        text = if (isIncoming) {
+                                            "Network changed · Resuming from $percent%..."
+                                        } else {
+                                            "Network changed · Retrying from $percent%..."
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFFBBF24),
+                                        lineHeight = 14.sp
+                                    )
+                                }
+                                val isWeakLink = (speedMBps ?: 0.0) * 1024.0 * 1024.0 <
+                                    AdaptiveTransferController.WEAK_UI_THRESHOLD_BYTES_PER_SEC
+                                if (isWeakLink) {
+                                    Text(
+                                        text = if (isIncoming) {
+                                            "Weak network · Downloading slowly (Auto-resumes)"
+                                        } else {
+                                            "Weak network · Sending slowly (Auto-resumes)"
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color(0xFFFBBF24),
+                                        lineHeight = 14.sp
+                                    )
+                                }
                                 val transferredFormatted = remember(resolvedState.transferredBytes) {
                                     formatBytes(resolvedState.transferredBytes)
                                 }
@@ -644,9 +736,87 @@ fun MediaTransferBubble(
 
                 // 4. Action Buttons based on User Consent Gate
                 when {
-                    // Receiver Consent Gate 1: Offer received -> [Download & Scan] vs [Decline]
+                    // 30-day buffer expired or the CEK was lost: no manual re-request to the sender.
+                    // The file is silently pulled from the sender's vault over P2P when their device is online.
+                    isIncoming && secState == "WAITING_FOR_SENDER_SYNC" -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xD90F172A))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Waiting for sender's device to come online to sync…",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFE2E8F0),
+                                lineHeight = 14.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onAccept,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                            ) {
+                                Text("Retry", fontSize = 11.sp)
+                            }
+                        }
+                    }
+
+                    // No validated internet: honest state instead of a fake "Downloading…" spinner.
+                    isIncoming && secState == "PARTIAL_DOWNLOAD_OFFLINE" -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Paused at $percent% · Waiting for network",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFFBBF24),
+                            lineHeight = 14.sp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(
+                            onClick = onAccept,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                        ) {
+                            Text("Retry now", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // Interrupted download -> resume from the exact staged byte (45% -> 46% -> 100%).
+                    isIncoming && secState == "PARTIAL_DOWNLOAD" -> {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = onAccept,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                        ) {
+                            Text("Resume from $percent%", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // Receiver Consent Gate 1: Offer received -> [Download] vs [Decline].
+                    // Nothing is downloaded, and 0 MB of device storage is used, before this tap.
                     isIncoming && isOffered -> {
                         Spacer(modifier = Modifier.height(10.dp))
+                        if (transfer.expiryTimestamp > 0L) {
+                            val remainingHours = com.nexa.app.core.transfer.EphemeralBufferPolicy
+                                .remainingHours(transfer.expiryTimestamp)
+                            val remainingLabel = if (remainingHours >= 24L) "${remainingHours / 24L}d" else "${remainingHours}h"
+                            Text(
+                                text = "Ephemeral · auto-deletes in $remainingLabel unless downloaded",
+                                fontSize = 10.sp,
+                                color = Color(0xFF94A3B8),
+                                lineHeight = 13.sp
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -669,7 +839,7 @@ fun MediaTransferBubble(
                                     containerColor = MaterialTheme.colorScheme.primary
                                 )
                             ) {
-                                Text("Download & Scan", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text("⬇️ Download", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -693,6 +863,64 @@ fun MediaTransferBubble(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Save & Open File", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // Queued locally because recipient is offline -> Verified & Stored Locally, Waiting for recipient
+                    isQueuedOffline -> {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val waitTarget = recipientName?.takeIf { it.isNotBlank() } ?: "recipient"
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xD90F172A))
+                                .border(
+                                    width = 0.8.dp,
+                                    color = NexaVerifiedGreen.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable { onOpenOrSave() }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_nexa_clock_fading),
+                                    contentDescription = "Queued Offline",
+                                    tint = NexaVerifiedGreen,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "✓ Verified locally · Waiting for $waitTarget to come online",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFE2E8F0),
+                                    lineHeight = 14.sp
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Verified & Stored Locally",
+                                    fontSize = 10.sp,
+                                    color = NexaVerifiedGreen,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.weight(1f))
+                                Text(
+                                    text = "Open →",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
 
@@ -796,14 +1024,17 @@ fun MediaTransferBubble(
                     )
                     if (!isIncoming) {
                         Spacer(modifier = Modifier.width(4.dp))
+                        val normalizedStatus = status.uppercase()
                         val tickIconRes = when {
-                            isReleased || status == "COMPLETED" || status == "READ" || status == "DELIVERED" -> R.drawable.ic_nexa_mark_read
-                            status == "TRANSFERRING" || status == "CONNECTING" || status == "SENT" || status == "PENDING" -> R.drawable.ic_nexa_check
+                            isRejected || isFailed -> R.drawable.ic_nexa_error
+                            isQueuedOffline || normalizedStatus == "PENDING" || normalizedStatus == "CREATED" || normalizedStatus == "QUEUED" || normalizedStatus == "PREPARING" -> R.drawable.ic_nexa_clock_fading
+                            normalizedStatus == "READ" || normalizedStatus == "SEEN" || normalizedStatus == "DELIVERED" || normalizedStatus == "COMPLETED" -> R.drawable.ic_nexa_mark_read
+                            normalizedStatus == "SENT" || normalizedStatus == "RELAYED" || normalizedStatus == "TRANSFERRING" || normalizedStatus == "CONNECTING" -> R.drawable.ic_nexa_check
                             else -> R.drawable.ic_nexa_clock_fading
                         }
                         val tickTint = when {
-                            isReleased || status == "COMPLETED" || status == "READ" -> Color(0xFF38BDF8)
                             isFailed || isRejected -> MaterialTheme.colorScheme.error
+                            normalizedStatus == "READ" || normalizedStatus == "SEEN" -> Color(0xFF38BDF8)
                             else -> if (isDark) Color(0x99FFFFFF) else Color(0x99000000)
                         }
                         Icon(

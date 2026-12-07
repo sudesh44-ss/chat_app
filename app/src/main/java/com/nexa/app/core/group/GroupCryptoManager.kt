@@ -270,13 +270,18 @@ class GroupCryptoManager(
             // Content type filters
             val type = msg.messageType.uppercase()
             when {
-                type == "TEXT" && !options.contentFilters.includeText -> false
-                (type == "IMAGE" || type == "PHOTO") && !options.contentFilters.includeImages -> false
-                type == "VIDEO" && !options.contentFilters.includeVideos -> false
-                type == "DOCUMENT" && !options.contentFilters.includeDocuments -> false
-                (type == "GIF" || type == "STICKER") && !options.contentFilters.includeGifsMemes -> false
-                (type == "AUDIO" || type == "VOICE") && !options.contentFilters.includeVoice -> false
-                else -> true
+                type == "TEXT" || type == "SYSTEM" -> options.contentFilters.includeText
+                (type == "IMAGE" || type == "PHOTO") -> options.contentFilters.includeImages
+                type == "VIDEO" -> options.contentFilters.includeVideos
+                (type == "DOCUMENT" || type == "FILE" || type == "PDF") -> options.contentFilters.includeDocuments
+                (type == "GIF" || type == "STICKER" || type == "MEME") -> options.contentFilters.includeGifsMemes
+                (type == "AUDIO" || type == "VOICE") -> options.contentFilters.includeVoice
+                // Unknown custom media type: fail closed unless the admin explicitly allowed media.
+                else -> options.contentFilters.includeDocuments ||
+                    options.contentFilters.includeImages ||
+                    options.contentFilters.includeVideos ||
+                    options.contentFilters.includeGifsMemes ||
+                    options.contentFilters.includeVoice
             }
         }.sortedBy { it.timestamp }
 

@@ -16,7 +16,8 @@ import com.nexa.app.core.qr.QrPeerPayload
  */
 class CameraXScannerFallback(
     private val onPeerScanned: (QrPeerPayload) -> Unit,
-    private val onError: (Exception) -> Unit = {}
+    private val onError: (Exception) -> Unit = {},
+    private val onRawCodeScanned: ((String) -> Unit)? = null
 ) : ImageAnalysis.Analyzer {
 
     private val reader = MultiFormatReader()
@@ -63,6 +64,9 @@ class CameraXScannerFallback(
             if (payload != null) {
                 isScanComplete = true
                 onPeerScanned(payload)
+            } else if (onRawCodeScanned != null && QrPayloadCodec.extractNxIdFromQrText(decodedText) != null) {
+                isScanComplete = true
+                onRawCodeScanned.invoke(decodedText)
             }
         } catch (ignored: Exception) {
             // Expected while scanning frames before QR code enters bounding box

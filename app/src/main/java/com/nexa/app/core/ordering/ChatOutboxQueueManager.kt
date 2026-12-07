@@ -110,6 +110,72 @@ class ChatOutboxQueueManager(
     }
 
     /**
+     * Handle for a two-phase pre-reserved outbox slot (used when video/media compression
+     * runs after Send is tapped, before the compressed artifact is ready to dispatch).
+     *
+     * Holding the single-lane FIFO task on `readySignal.await()` guarantees any message sent
+     * afterwards (`clientSeq = N+1`) stays queued behind this item throughout compression and transfer.
+     */
+    class DeferredOutboxSlot internal constructor(
+        val conversationId: String,
+        val transferId: Long,
+        val messageId: String,
+        val allocatedSequence: AllocatedSequence,
+        private val readySignal: CompletableDeferred<Result<suspend (AllocatedSequence) -> Any?>>,
+        private val laneCompletion: CompletableDeferred<Any?>
+    ) {
+        suspend fun completeAndAwaitDispatch(dispatchBlock: suspend (AllocatedSequence) -> Any?): Any? {
+            readySignal.complete(Result.success(dispatchBlock))
+            return laneCompletion.await()
+        }
+
+        fun cancelOrFail(error: Throwable) {
+            readySignal.complete(Result.failure(error))
+        }
+    }
+
+    /**
+     * Reserves `(clientSeq, prevMessageId)` and occupies a head slot on [conversationId]'s FIFO lane
+     * immediately, before heavy pre-dispatch compression starts.
+     */
+    suspend fun reserveDeferredEnqueue(
+        conversationId: String,
+        transferId: Long,
+        messageId: String,
+        onReserved: suspend (AllocatedSequence) -> Unit = {}
+    ): DeferredOutboxSlot {
+        val seqMutex = seqLocks.computeIfAbsent(conversationId) { Mutex() }
+        val readySignal = CompletableDeferred<Result<suspend (AllocatedSequence) -> Any?>>()
+        val completion = CompletableDeferred<Any?>()
+        val allocated = seqMutex.withLock {
+            val allocatedSeq = allocateNextLocked(conversationId, messageId)
+            onReserved(allocatedSeq)
+            val lane = lanes.computeIfAbsent(conversationId) { OutboxLane(it) }
+            lane.pendingOrActiveCount.incrementAndGet()
+            lane.channel.trySend(
+                OutboxTask(
+                    clientSeq = allocatedSeq.clientSeq,
+                    block = {
+                        val readyResult = readySignal.await()
+                        val dispatchBlock = readyResult.getOrElse { err -> throw err }
+                        dispatchBlock(allocatedSeq)
+                    },
+                    completion = completion
+                )
+            )
+            allocatedSeq
+        }
+        return DeferredOutboxSlot(
+            conversationId = conversationId,
+            transferId = transferId,
+            messageId = messageId,
+            allocatedSequence = allocated,
+            readySignal = readySignal,
+            laneCompletion = completion
+        )
+    }
+
+    /**
      * Atomically reserves `(clientSeq, prevMessageId)` for [conversationId], runs [onReserved] while
      * holding the per-chat sequence lock (to insert the `PENDING` row cleanly), and enqueues [onDispatch]
      * into the single-lane FIFO actor in the exact `clientSeq` order before releasing the lock.

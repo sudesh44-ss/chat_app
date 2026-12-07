@@ -45,7 +45,9 @@ class RobustTransferRepositoryImpl(
     private val activeStreamers = ConcurrentHashMap<Long, ResilientDataStreamer>()
 
     companion object {
-        const val MAX_CONCURRENT_TRANSFERS = 2 // Scenario 8: Token-Bucket Cap
+        // Scenario 17: one active file stream only, so a 10-photo album never chokes the socket and
+        // text messages keep dispatching immediately.
+        const val MAX_CONCURRENT_TRANSFERS = 1
         const val HIGH_PRIORITY_THRESHOLD_BYTES = 5 * 1024 * 1024L // Scenario 11: 5 MB
         const val CHUNK_SIZE_BYTES = 64 * 1024 // 64 KB
         const val HYSTERESIS_QUIET_WINDOW_MS = 5000L // Scenario 5: 5-second stabilization

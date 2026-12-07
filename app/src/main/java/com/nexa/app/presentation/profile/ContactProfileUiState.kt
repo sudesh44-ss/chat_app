@@ -5,9 +5,12 @@ import com.nexa.app.data.local.entity.TransferEntity
 import com.nexa.app.data.local.preferences.OfflinePresenceMode
 import com.nexa.app.data.local.preferences.OnlinePrivacyMode
 import com.nexa.app.data.local.preferences.TypingPrivacyMode
+import com.nexa.app.data.remote.dto.FollowUserProfileDto
 import com.nexa.app.domain.model.ConversationBackupPolicy
 import com.nexa.app.domain.model.ConversationCustomCategories
 import com.nexa.app.domain.model.StatusItem
+import com.nexa.app.domain.repository.PeerFollowSummary
+import com.nexa.app.presentation.profile.components.FollowSheetMode
 
 data class ContactProfileUiState(
     val nxId: String = "",
@@ -57,5 +60,15 @@ data class ContactProfileUiState(
     val customBackupCategories: ConversationCustomCategories? = null,
     val showBackupPolicyDialog: Boolean = false,
     val isLoading: Boolean = false,
-    val snackbarMessage: String? = null
+    val snackbarMessage: String? = null,
+    val myNxId: String = "",
+    val isSelfProfile: Boolean = false,
+    val followSummary: PeerFollowSummary = PeerFollowSummary(targetNxId = ""),
+    val isFollowMutating: Boolean = false,
+    val showUnfollowDialog: Boolean = false,
+    val followSheetMode: FollowSheetMode? = null,
+    val followSheetUsers: List<FollowUserProfileDto> = emptyList(),
+    val isFollowSheetLoading: Boolean = false,
+    val followSheetBusyIds: Set<String> = emptySet(),
+    val didUnfollowHardReset: Boolean = false
 )

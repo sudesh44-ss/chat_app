@@ -11,6 +11,10 @@ data class QrUiState(
     val isLoading: Boolean = false,
     val isScanning: Boolean = false,
     val scannedPeer: QrPeerPayload? = null,
+    val scannedProfilePreview: QrScannedProfilePreview? = null,
+    val isLoadingScannedProfile: Boolean = false,
+    val isFollowMutating: Boolean = false,
+    val followActionError: String? = null,
     val error: String? = null,
     val successNotice: String? = null
 )

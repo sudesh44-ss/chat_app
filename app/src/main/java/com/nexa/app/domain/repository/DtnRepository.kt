@@ -15,7 +15,8 @@ interface DtnRepository {
     suspend fun createAndCacheEnvelope(
         recipientNxId: String,
         recipientPublicKeyHex: String,
-        plainText: String
+        plainText: String,
+        packetId: String = java.util.UUID.randomUUID().toString()
     ): Result<DtnEnvelope>
 
     suspend fun ingestInboundEnvelope(envelope: DtnEnvelope): Boolean

@@ -31,6 +31,9 @@ class SignalingClient(
 
     private var activeWebSocket: WebSocket? = null
     private var myNxId: String? = null
+    private val isSocketOpen = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun isConnected(): Boolean = activeWebSocket != null && isSocketOpen.get()
 
     fun connect(nxId: String, sessionToken: String? = null) {
         myNxId = nxId
@@ -46,25 +49,36 @@ class SignalingClient(
 
         activeWebSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                isSocketOpen.set(true)
                 Log.i(TAG, "Signaling WebSocket connected for NX-ID: $nxId")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                val msg = SignalingMessage.fromJson(text)
-                if (msg != null) {
-                    scope.launch {
-                        _incomingMessages.emit(msg)
+                for (line in text.lineSequence()) {
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    val msg = SignalingMessage.fromJson(trimmed)
+                    if (msg != null) {
+                        scope.launch {
+                            _incomingMessages.emit(msg)
+                        }
+                    } else {
+                        Log.w(TAG, "Unrecognized signaling payload: $trimmed")
                     }
-                } else {
-                    Log.w(TAG, "Unrecognized signaling payload: $text")
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                isSocketOpen.set(false)
                 Log.d(TAG, "Signaling WebSocket closing: $code / $reason")
             }
 
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                isSocketOpen.set(false)
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                isSocketOpen.set(false)
                 Log.w(TAG, "Signaling WebSocket failure: ${t.localizedMessage}")
             }
         })
@@ -77,6 +91,7 @@ class SignalingClient(
     }
 
     fun disconnect() {
+        isSocketOpen.set(false)
         activeWebSocket?.close(1000, "Normal closure")
         activeWebSocket = null
     }

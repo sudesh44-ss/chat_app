@@ -285,6 +285,69 @@ class GroupSenderKeyEngine {
         return senderKeyStore.containsKey("$groupId:$senderNxId")
     }
 
+    /** Current epoch of a stored sender key, or null when the key is unknown. */
+    @Synchronized
+    fun epochOf(groupId: String, senderNxId: String): Long? =
+        senderKeyStore["$groupId:$senderNxId"]?.epoch
+
+    /** Current sending iteration (chain position) of a stored sender key. */
+    @Synchronized
+    fun iterationOf(groupId: String, senderNxId: String): Int? =
+        senderKeyStore["$groupId:$senderNxId"]?.iteration
+
+    /** Defensive copy of a stored sender key so it can be persisted durably. */
+    @Synchronized
+    fun exportRecord(groupId: String, senderNxId: String): SenderKeyRecord? {
+        val record = senderKeyStore["$groupId:$senderNxId"] ?: return null
+        return SenderKeyRecord(
+            epoch = record.epoch,
+            iteration = record.iteration,
+            chainKey = record.chainKey.copyOf(),
+            signingPrivateKey = record.signingPrivateKey?.copyOf(),
+            signingPublicKey = record.signingPublicKey.copyOf()
+        )
+    }
+
+    /**
+     * Hydrates a previously persisted sender key. The restored record keeps its exact epoch and
+     * iteration so a process restart can never reuse a chain key (which would break forward secrecy).
+     */
+    @Synchronized
+    fun importRecord(groupId: String, senderNxId: String, record: SenderKeyRecord) {
+        senderKeyStore["$groupId:$senderNxId"] = SenderKeyRecord(
+            epoch = record.epoch,
+            iteration = record.iteration,
+            chainKey = record.chainKey.copyOf(),
+            signingPrivateKey = record.signingPrivateKey?.copyOf(),
+            signingPublicKey = record.signingPublicKey.copyOf()
+        )
+    }
+
+    /** Forgets one member's sender key (used when that member leaves or is removed). */
+    @Synchronized
+    fun removeSenderKey(groupId: String, senderNxId: String) {
+        senderKeyStore.remove("$groupId:$senderNxId")
+        val prefix = "$groupId:$senderNxId:"
+        val iterator = skippedMessageKeys.keys.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().startsWith(prefix)) iterator.remove()
+        }
+    }
+
+    /** Wipes every sender key (and skipped-key cache) belonging to a group. */
+    @Synchronized
+    fun clearGroup(groupId: String) {
+        val prefix = "$groupId:"
+        val keyIterator = senderKeyStore.keys.iterator()
+        while (keyIterator.hasNext()) {
+            if (keyIterator.next().startsWith(prefix)) keyIterator.remove()
+        }
+        val skippedIterator = skippedMessageKeys.keys.iterator()
+        while (skippedIterator.hasNext()) {
+            if (skippedIterator.next().startsWith(prefix)) skippedIterator.remove()
+        }
+    }
+
     fun clear() {
         senderKeyStore.clear()
         skippedMessageKeys.clear()

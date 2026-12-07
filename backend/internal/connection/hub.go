@@ -3,6 +3,7 @@ package connection
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -86,6 +87,9 @@ type Hub struct {
 	// Connection & blocklist validator for wire authorization
 	connValidator ConnectionValidator
 
+	// Optional group anonymous admin resolver for live typing indicators
+	typingMaskProvider func(groupId, nxId string) (bool, string)
+
 	// Authoritative zero-knowledge idempotency tracking (RAM-cached, 7-day TTL)
 	idempotency              sync.Map
 	duplicateSuppressedCount uint64
@@ -136,6 +140,23 @@ func (h *Hub) SetPresenceManager(pm *PresenceManager) {
 
 func (h *Hub) SetGroupProvider(gp GroupMembershipProvider) {
 	h.groupProvider = gp
+}
+
+func (h *Hub) SetTypingMaskProvider(fn func(groupId, nxId string) (bool, string)) {
+	h.typingMaskProvider = fn
+}
+
+func (h *Hub) SetTypingPrivacy(nxId string, enabled bool) {
+	if h != nil && h.presenceManager != nil {
+		h.presenceManager.SetTypingIndicatorsEnabled(nxId, enabled)
+	}
+}
+
+func (h *Hub) GetTypingPrivacy(nxId string) bool {
+	if h == nil || h.presenceManager == nil {
+		return true
+	}
+	return h.presenceManager.IsTypingIndicatorsEnabled(nxId)
 }
 
 func (h *Hub) purgeGhostPending(recipientId string, targetPacketId string) {
@@ -205,6 +226,8 @@ func (h *Hub) Register(session *ClientSession) {
 
 	// User connected: Flush all pending offline messages from ephemeral Redis
 	go h.flushPendingQueue(session.NxId, session)
+	// Broadcast presence ONLINE to mutual connected peers and sync active peers back to this session
+	go h.syncPresenceOnConnect(session)
 }
 
 func (h *Hub) RegisterBlindToken(tokenHex string, session *ClientSession) {
@@ -294,6 +317,10 @@ func (h *Hub) Unregister(session *ClientSession) {
 }
 
 func (h *Hub) broadcastOfflinePresence(nxId string, offlineMode int32) {
+	h.broadcastPresenceToMutualPeers(nxId, wire.PresenceStatus_PRESENCE_OFFLINE, offlineMode)
+}
+
+func (h *Hub) broadcastPresenceToMutualPeers(nxId string, status wire.PresenceStatus, offlineMode int32) {
 	if h.connValidator == nil {
 		return
 	}
@@ -316,20 +343,43 @@ func (h *Hub) broadcastOfflinePresence(nxId string, offlineMode int32) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		blocked, err := h.connValidator.IsBlocked(ctx, nxId, peerNxId)
 		connected, connErr := h.connValidator.IsConnected(ctx, nxId, peerNxId)
+		allowOnline := true
+		allowLastSeen := true
+		lastSeenMs := now
+		if h.presenceManager != nil {
+			allowOnline, allowLastSeen = h.presenceManager.CanViewWithReciprocity(ctx, peerNxId, nxId, true, true)
+			if recorded := h.presenceManager.GetLastSeenMs(ctx, nxId); recorded > 0 {
+				lastSeenMs = recorded
+			}
+		}
 		cancel()
 		if (err == nil && blocked) || connErr != nil || !connected {
 			continue
 		}
+		effectiveStatus := status
+		if !allowOnline && effectiveStatus == wire.PresenceStatus_PRESENCE_ONLINE {
+			effectiveStatus = wire.PresenceStatus_PRESENCE_HIDDEN
+		}
+		effectiveOnline := effectiveStatus == wire.PresenceStatus_PRESENCE_ONLINE && allowOnline
+		effectiveStr := "OFFLINE"
+		if effectiveOnline {
+			effectiveStr = "ONLINE"
+		} else if effectiveStatus == wire.PresenceStatus_PRESENCE_HIDDEN || !allowOnline {
+			effectiveStr = "HIDDEN"
+		}
+		if !allowLastSeen {
+			lastSeenMs = 0
+		}
 		pkt := &wire.NexaWirePacket{
-			PacketId:      fmt.Sprintf("presence_off_%s_%d", nxId, now),
+			PacketId:      fmt.Sprintf("presence_%s_%d", nxId, now),
 			Type:          wire.PacketType_PACKET_PRESENCE,
 			SenderNxId:    nxId,
 			RecipientNxId: peerNxId,
 			Timestamp:     now,
 			Presence: &wire.PresencePayload{
 				NxId:        nxId,
-				Status:      wire.PresenceStatus_PRESENCE_OFFLINE,
-				Timestamp:   now,
+				Status:      effectiveStatus,
+				Timestamp:   lastSeenMs,
 				OfflineMode: offlineMode,
 			},
 		}
@@ -338,6 +388,105 @@ func (h *Hub) broadcastOfflinePresence(nxId string, offlineMode int32) {
 				s.SafeSend(encoded)
 			}
 		}
+		h.broadcastLocal(peerNxId, "PACKET_PRESENCE_UPDATE", map[string]interface{}{
+			"nx_id":        nxId,
+			"status":       effectiveStr,
+			"is_online":    effectiveOnline,
+			"offline_mode": offlineMode,
+			"last_seen_ms": lastSeenMs,
+		})
+	}
+}
+
+func (h *Hub) syncPresenceOnConnect(session *ClientSession) {
+	if h == nil || session == nil || session.NxId == "" || h.connValidator == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	status := wire.PresenceStatus_PRESENCE_ONLINE
+	var offlineMode int32
+	if h.presenceManager != nil {
+		if cur, err := h.presenceManager.GetPresence(ctx, session.NxId); err == nil && cur == wire.PresenceStatus_PRESENCE_HIDDEN {
+			status = wire.PresenceStatus_PRESENCE_HIDDEN
+		} else {
+			_ = h.presenceManager.SetPresenceWithOfflineMode(ctx, session.NxId, wire.PresenceStatus_PRESENCE_ONLINE, 0, DefaultPresenceTTL)
+		}
+		offlineMode, _ = h.presenceManager.GetOfflineMode(ctx, session.NxId)
+	}
+	cancel()
+
+	// 1. Broadcast freshly connected user's status to mutually connected peers (subject to reciprocity)
+	if status != wire.PresenceStatus_PRESENCE_HIDDEN {
+		h.broadcastPresenceToMutualPeers(session.NxId, wire.PresenceStatus_PRESENCE_ONLINE, offlineMode)
+	}
+
+	// 2. Push currently online mutual friends' presence back to this newly connected session
+	h.sessionsMu.RLock()
+	onlinePeers := make([]string, 0, len(h.sessions))
+	for peerNxId, devices := range h.sessions {
+		if peerNxId != "" && peerNxId != session.NxId && len(devices) > 0 {
+			onlinePeers = append(onlinePeers, peerNxId)
+		}
+	}
+	h.sessionsMu.RUnlock()
+
+	now := time.Now().UnixMilli()
+	for _, peerNxId := range onlinePeers {
+		c, cancelPeer := context.WithTimeout(context.Background(), time.Second)
+		blocked, bErr := h.connValidator.IsBlocked(c, session.NxId, peerNxId)
+		connected, cErr := h.connValidator.IsConnected(c, session.NxId, peerNxId)
+		peerHidden := false
+		allowOnline := true
+		allowLastSeen := true
+		lastSeenMs := now
+		var peerOfflineMode int32
+		if h.presenceManager != nil {
+			if pStatus, pErr := h.presenceManager.GetPresence(c, peerNxId); pErr == nil && pStatus == wire.PresenceStatus_PRESENCE_HIDDEN {
+				peerHidden = true
+			}
+			allowOnline, allowLastSeen = h.presenceManager.CanViewWithReciprocity(c, session.NxId, peerNxId, true, true)
+			peerOfflineMode, _ = h.presenceManager.GetOfflineMode(c, peerNxId)
+			if recorded := h.presenceManager.GetLastSeenMs(c, peerNxId); recorded > 0 {
+				lastSeenMs = recorded
+			}
+		}
+		cancelPeer()
+		if (bErr == nil && blocked) || cErr != nil || !connected {
+			continue
+		}
+		effectiveOnline := !peerHidden && allowOnline
+		outStatus := wire.PresenceStatus_PRESENCE_ONLINE
+		outStr := "ONLINE"
+		if !effectiveOnline {
+			outStatus = wire.PresenceStatus_PRESENCE_HIDDEN
+			outStr = "HIDDEN"
+		}
+		if !allowLastSeen {
+			lastSeenMs = 0
+		}
+		pkt := &wire.NexaWirePacket{
+			PacketId:      fmt.Sprintf("presence_sync_%s_%d", peerNxId, now),
+			Type:          wire.PacketType_PACKET_PRESENCE,
+			SenderNxId:    peerNxId,
+			RecipientNxId: session.NxId,
+			Timestamp:     now,
+			Presence: &wire.PresencePayload{
+				NxId:        peerNxId,
+				Status:      outStatus,
+				Timestamp:   lastSeenMs,
+				OfflineMode: peerOfflineMode,
+			},
+		}
+		if encoded, err := pkt.Encode(); err == nil {
+			session.SafeSend(encoded)
+		}
+		h.broadcastLocal(session.NxId, "PACKET_PRESENCE_UPDATE", map[string]interface{}{
+			"nx_id":        peerNxId,
+			"status":       outStr,
+			"is_online":    effectiveOnline,
+			"offline_mode": peerOfflineMode,
+			"last_seen_ms": lastSeenMs,
+		})
 	}
 }
 
@@ -372,6 +521,105 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		return
 	}
 
+	// Sealed Sender Group Metadata Protection: route without logging or exposing sender NX-ID
+	if packet.Type == wire.PacketType_PACKET_GROUP_SEALED_TEXT {
+		groupId := packet.GroupId
+		if groupId == "" {
+			groupId = packet.RecipientNxId
+		}
+		h.routeSealedGroupPacket(sender, groupId, packet)
+		return
+	}
+
+	// NEXA Group Differentiator Live Sync Packets: Expense Settle, Task Toggle, Ed25519 Consensus Sign-Off
+	if packet.Type == wire.PacketType_PACKET_GROUP_EXPENSE_SETTLE ||
+		packet.Type == wire.PacketType_PACKET_GROUP_TASK_TOGGLE ||
+		packet.Type == wire.PacketType_PACKET_GROUP_CONSENSUS_SIGN {
+		groupId := packet.GroupId
+		if groupId == "" {
+			groupId = packet.RecipientNxId
+		}
+		h.routeGroupPacket(sender, groupId, packet, rawBytes)
+		return
+	}
+
+	// 24-Hour Personal & Group Status View ACK & Instant Revoke
+	if packet.Type == wire.PacketType_PACKET_STATUS_VIEWED_ACK ||
+		packet.Type == wire.PacketType_PACKET_STATUS_REVOKE {
+		if packet.GroupId != "" || isGroupIdentifier(packet.RecipientNxId) {
+			gid := packet.GroupId
+			if gid == "" {
+				gid = packet.RecipientNxId
+			}
+			h.routeGroupPacket(sender, gid, packet, rawBytes)
+			return
+		}
+		if packet.RecipientNxId != "" {
+			h.sessionsMu.RLock()
+			targets := make([]*ClientSession, 0)
+			for _, s := range h.sessions[packet.RecipientNxId] {
+				targets = append(targets, s)
+			}
+			h.sessionsMu.RUnlock()
+			for _, s := range targets {
+				s.SafeSend(rawBytes)
+			}
+		}
+		return
+	}
+
+	// Handle Presence Queries (PACKET_PRESENCE_QUERY) when opening 1-on-1 ChatScreen
+	if packet.Type == wire.PacketType_PACKET_PRESENCE_QUERY {
+		targetNxId := packet.RecipientNxId
+		if targetNxId == "" || targetNxId == "SERVER" {
+			if packet.Presence != nil {
+				targetNxId = packet.Presence.NxId
+			}
+		}
+		if sender.Authenticated && targetNxId != "" && targetNxId != "SERVER" {
+			isOnline, resolvedStatus, offlineMode, allowed := h.QueryPeerPresenceHTTP(context.Background(), sender.NxId, targetNxId)
+			if !allowed {
+				resolvedStatus = wire.PresenceStatus_PRESENCE_HIDDEN
+				isOnline = false
+			}
+			now := time.Now().UnixMilli()
+			lastSeenMs := h.QueryPeerLastSeenMs(context.Background(), sender.NxId, targetNxId)
+			if lastSeenMs <= 0 && allowed && isOnline {
+				lastSeenMs = now
+			}
+			respPkt := &wire.NexaWirePacket{
+				PacketId:      fmt.Sprintf("presence_q_%s_%d", targetNxId, now),
+				Type:          wire.PacketType_PACKET_PRESENCE,
+				SenderNxId:    targetNxId,
+				RecipientNxId: sender.NxId,
+				Timestamp:     now,
+				Presence: &wire.PresencePayload{
+					NxId:        targetNxId,
+					Status:      resolvedStatus,
+					Timestamp:   lastSeenMs,
+					OfflineMode: offlineMode,
+				},
+			}
+			if encoded, err := respPkt.Encode(); err == nil {
+				sender.SafeSend(encoded)
+			}
+			statusStr := "OFFLINE"
+			if resolvedStatus == wire.PresenceStatus_PRESENCE_ONLINE {
+				statusStr = "ONLINE"
+			} else if resolvedStatus == wire.PresenceStatus_PRESENCE_HIDDEN {
+				statusStr = "HIDDEN"
+			}
+			h.broadcastLocal(sender.NxId, "PACKET_PRESENCE_UPDATE", map[string]interface{}{
+				"nx_id":        targetNxId,
+				"status":       statusStr,
+				"is_online":    isOnline,
+				"offline_mode": offlineMode,
+				"last_seen_ms": lastSeenMs,
+			})
+		}
+		return
+	}
+
 	// Handle Presence Updates (PACKET_PRESENCE)
 	if packet.Type == wire.PacketType_PACKET_PRESENCE && packet.Presence != nil {
 		if sender.Authenticated && sender.NxId == packet.SenderNxId {
@@ -381,7 +629,9 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 				_ = h.presenceManager.SetPresenceWithOfflineMode(ctx, sender.NxId, status, packet.Presence.OfflineMode, DefaultPresenceTTL)
 				cancel()
 			}
-			if packet.RecipientNxId != "" && packet.RecipientNxId != "SERVER" {
+			if packet.RecipientNxId == "" || packet.RecipientNxId == "SERVER" {
+				go h.broadcastPresenceToMutualPeers(sender.NxId, status, packet.Presence.OfflineMode)
+			} else {
 				if h.connValidator != nil {
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 					blocked, err := h.connValidator.IsBlocked(ctx, sender.NxId, packet.RecipientNxId)
@@ -454,7 +704,7 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		}
 
 		// Forward to group or recipient
-		if packet.GroupId != "" || strings.HasPrefix(packet.RecipientNxId, "GRP-") {
+		if packet.GroupId != "" || isGroupIdentifier(packet.RecipientNxId) {
 			groupId := packet.GroupId
 			if groupId == "" {
 				groupId = packet.RecipientNxId
@@ -519,10 +769,21 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		}
 
 		// B. Mutual Connection Check: Reject messages, typing, or peer sync between unverified strangers
-		if packet.Type == wire.PacketType_PACKET_MESSAGE || packet.Type == wire.PacketType_PACKET_TYPING || packet.Type == wire.PacketType_PACKET_PEER_SYNC {
+		// (Group typing packets are validated via active group membership in routeGroupTyping)
+		isGroupTyping := packet.Type == wire.PacketType_PACKET_TYPING &&
+			(packet.GroupId != "" || isGroupIdentifier(packet.RecipientNxId) || (packet.Typing != nil && packet.Typing.IsGroup))
+		if !isGroupTyping && (packet.Type == wire.PacketType_PACKET_MESSAGE || packet.Type == wire.PacketType_PACKET_TYPING || packet.Type == wire.PacketType_PACKET_PEER_SYNC) {
 			connected, err := h.connValidator.IsConnected(ctx, sender.NxId, packet.RecipientNxId)
 			if err != nil || !connected {
-				log.Printf("[Hub] Wire Policy: Packet %s dropped (%s is not actively connected with %s)", packet.PacketId, sender.NxId, packet.RecipientNxId)
+				log.Printf("[Hub] Wire Policy: Packet %s rejected ERR_CONNECTION_PENDING (%s is not actively connected with %s)", packet.PacketId, sender.NxId, packet.RecipientNxId)
+				if packet.Type == wire.PacketType_PACKET_MESSAGE && packet.PacketId != "" {
+					h.broadcastLocal(sender.NxId, "ERR_CONNECTION_PENDING", map[string]string{
+						"code":            "ERR_CONNECTION_PENDING",
+						"packet_id":       packet.PacketId,
+						"recipient_nx_id": packet.RecipientNxId,
+						"reason":          "Connection request awaiting acceptance",
+					})
+				}
 				return
 			}
 		}
@@ -631,7 +892,7 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 	}
 
 	// Group message routing (validates membership BEFORE dispatching server ACK)
-	if packet.GroupId != "" || strings.HasPrefix(packet.RecipientNxId, "GRP-") {
+	if packet.GroupId != "" || isGroupIdentifier(packet.RecipientNxId) {
 		groupId := packet.GroupId
 		if groupId == "" {
 			groupId = packet.RecipientNxId
@@ -764,7 +1025,7 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		h.sessionsMu.RUnlock()
 	}
 
-	// 3. Transient packets (Typing Indicators) are RAM-only and NEVER buffered offline
+	// 3. Transient packets (Typing & Voice Recording Indicators) are RAM-only and NEVER buffered offline
 	if packet.Type == wire.PacketType_PACKET_TYPING {
 		// Rate limiting: max 5 typing packets per second per session
 		h.typingRateMu.Lock()
@@ -781,14 +1042,28 @@ func (h *Hub) RouteDecodedPacket(sender *ClientSession, packet *wire.NexaWirePac
 		}
 		h.typingRateMu.Unlock()
 
+		// Reciprocity: sender who disabled Typing Indicators cannot emit or view typing states
+		if h.presenceManager != nil && !h.presenceManager.IsTypingIndicatorsEnabled(sender.NxId) {
+			return
+		}
+
 		atomic.AddUint64(&h.relayedTypingCount, 1)
 
-		if packet.GroupId != "" || strings.HasPrefix(packet.RecipientNxId, "GRP-") {
+		isGroupTarget := packet.GroupId != "" || isGroupIdentifier(packet.RecipientNxId) || (packet.Typing != nil && packet.Typing.IsGroup)
+		if isGroupTarget {
 			groupId := packet.GroupId
-			if groupId == "" {
+			if groupId == "" && isGroupIdentifier(packet.RecipientNxId) {
 				groupId = packet.RecipientNxId
+			} else if groupId == "" && packet.Typing != nil {
+				groupId = packet.Typing.ConversationId
 			}
-			h.routeGroupPacket(sender, groupId, packet, rawBytes)
+			if groupId != "" {
+				h.routeGroupTyping(sender, groupId, packet, rawBytes)
+			}
+			return
+		}
+
+		if h.presenceManager != nil && !h.presenceManager.CanExchangeTyping(context.Background(), sender.NxId, packet.RecipientNxId) {
 			return
 		}
 
@@ -1211,6 +1486,79 @@ func (h *Hub) flushPendingQueue(recipientId string, session *ClientSession) {
 	}
 }
 
+// routeGroupTyping fans out RAM-only typing/recording packets to active online group members
+// who have typing indicators enabled, masking sender identity if Anonymous Admin is enabled.
+func (h *Hub) routeGroupTyping(sender *ClientSession, groupId string, packet *wire.NexaWirePacket, rawBytes []byte) {
+	if groupId == "" || packet == nil || sender == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if h.groupProvider != nil {
+		isMember, err := h.groupProvider.IsMember(ctx, groupId, sender.NxId)
+		if err != nil || !isMember {
+			return
+		}
+	}
+
+	sendBytes := rawBytes
+	if h.typingMaskProvider != nil {
+		if isAnon, groupTitle := h.typingMaskProvider(groupId, sender.NxId); isAnon {
+			masked := *packet
+			masked.SenderNxId = "ANON_ADMIN"
+			if packet.Typing != nil {
+				tCopy := *packet.Typing
+				tCopy.IsGroup = true
+				if groupTitle != "" {
+					tCopy.SenderDisplayName = groupTitle
+				} else if tCopy.SenderDisplayName == "" {
+					tCopy.SenderDisplayName = "Anonymous Admin"
+				}
+				masked.Typing = &tCopy
+			}
+			if encoded, err := masked.Encode(); err == nil {
+				sendBytes = encoded
+			}
+		}
+	}
+
+	var members []string
+	if h.groupProvider != nil {
+		var err error
+		members, err = h.groupProvider.GetGroupMembers(ctx, groupId)
+		if err != nil {
+			return
+		}
+	}
+
+	for _, memberNxId := range members {
+		if memberNxId == sender.NxId {
+			continue
+		}
+		if h.presenceManager != nil && !h.presenceManager.IsTypingIndicatorsEnabled(memberNxId) {
+			continue
+		}
+		if h.connValidator != nil {
+			if blocked, bErr := h.connValidator.IsBlocked(ctx, sender.NxId, memberNxId); bErr == nil && blocked {
+				continue
+			}
+		}
+
+		h.sessionsMu.RLock()
+		devices := h.sessions[memberNxId]
+		targets := make([]*ClientSession, 0, len(devices))
+		for _, s := range devices {
+			targets = append(targets, s)
+		}
+		h.sessionsMu.RUnlock()
+
+		for _, s := range targets {
+			s.SafeSend(sendBytes)
+		}
+	}
+}
+
 func (h *Hub) routeGroupPacket(sender *ClientSession, groupId string, packet *wire.NexaWirePacket, rawBytes []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -1223,16 +1571,36 @@ func (h *Hub) routeGroupPacket(sender *ClientSession, groupId string, packet *wi
 			return
 		}
 
-		// 1b. Enforce Group Permissions (PART 3): send_permission vs reply_permission
+		// 1b. Enforce Group Permissions (PART 3): send_permission & per-member text restrictions
 		if packet.Type == wire.PacketType_PACKET_MESSAGE {
 			role, _ := h.groupProvider.GetMemberRole(ctx, groupId, sender.NxId)
 			if role != "ADMIN" {
-				sendPerm, replyPerm, _ := h.groupProvider.GetGroupPermissions(ctx, groupId)
-				if sendPerm == "ADMINS_ONLY" && replyPerm == "ADMINS_ONLY" {
+				sendPerm, _, _ := h.groupProvider.GetGroupPermissions(ctx, groupId)
+				if sendPerm == "ADMINS_ONLY" {
 					log.Printf("[Hub] Group permission rejection: non-admin sender %s cannot post in admins-only group %s", sender.NxId, groupId)
 					return
 				}
+				if checker, ok := h.groupProvider.(GroupRestrictionChecker); ok {
+					if !checker.CanMemberSendText(ctx, groupId, sender.NxId, time.Now().UnixMilli()) {
+						log.Printf("[Hub] Group restriction rejection: member %s is text-restricted in group %s", sender.NxId, groupId)
+						return
+					}
+				}
 			}
+		}
+	}
+
+	// Targeted pairwise E2EE group delivery: when sender pre-encrypted a packet for one specific
+	// verified group member (RecipientNxId != groupId), verify target membership and deliver only to them.
+	hasExplicitPeerTarget := packet.RecipientNxId != "" && packet.RecipientNxId != groupId && !isGroupIdentifier(packet.RecipientNxId)
+	if hasExplicitPeerTarget && packet.RecipientNxId == sender.NxId {
+		return
+	}
+	if hasExplicitPeerTarget && h.groupProvider != nil {
+		targetIsMember, tErr := h.groupProvider.IsMember(ctx, groupId, packet.RecipientNxId)
+		if tErr != nil || !targetIsMember {
+			log.Printf("[Hub] Group targeted rejection: target %s is not a member of group %s", packet.RecipientNxId, groupId)
+			return
 		}
 	}
 
@@ -1254,19 +1622,21 @@ func (h *Hub) routeGroupPacket(sender *ClientSession, groupId string, packet *wi
 		}
 	}
 
-	// 3. Look up group members
-	var members []string
-	if h.groupProvider != nil {
-		var err error
-		members, err = h.groupProvider.GetGroupMembers(ctx, groupId)
+	// 3. Determine delivery targets: single explicit peer (pairwise E2EE fan-out) or all group members
+	var targetsList []string
+	if hasExplicitPeerTarget {
+		targetsList = []string{packet.RecipientNxId}
+	} else if h.groupProvider != nil {
+		members, err := h.groupProvider.GetGroupMembers(ctx, groupId)
 		if err != nil {
 			log.Printf("[Hub] Error fetching members for group %s: %v", groupId, err)
 			return
 		}
+		targetsList = members
 	}
 
 	// 4. Server-side fan-out (up to 400 members)
-	for _, memberNxId := range members {
+	for _, memberNxId := range targetsList {
 		if memberNxId == sender.NxId {
 			continue // Do not reflect back to sender
 		}
@@ -1297,7 +1667,94 @@ func (h *Hub) routeGroupPacket(sender *ClientSession, groupId string, packet *wi
 			h.bufferOffline(memberNxId, rawBytes)
 		}
 	}
-	log.Printf("[Hub] Group fan-out completed for %s in %s (total targets: %d)", packet.PacketId, groupId, len(members)-1)
+	log.Printf("[Hub] Group fan-out completed for %s in %s (target entries: %d)", packet.PacketId, groupId, len(targetsList))
+}
+
+// routeSealedGroupPacket routes PACKET_GROUP_SEALED_TEXT using only an opaque groupRoutingToken
+// while stripping and never logging which member authored the encrypted envelope.
+func (h *Hub) routeSealedGroupPacket(sender *ClientSession, groupId string, packet *wire.NexaWirePacket) {
+	if groupId == "" || packet == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if h.groupProvider != nil {
+		isMember, err := h.groupProvider.IsMember(ctx, groupId, sender.NxId)
+		if err != nil || !isMember {
+			return
+		}
+		role, _ := h.groupProvider.GetMemberRole(ctx, groupId, sender.NxId)
+		if role != "ADMIN" {
+			sendPerm, _, _ := h.groupProvider.GetGroupPermissions(ctx, groupId)
+			if sendPerm == "ADMINS_ONLY" {
+				return
+			}
+			if checker, ok := h.groupProvider.(GroupRestrictionChecker); ok {
+				if !checker.CanMemberSendText(ctx, groupId, sender.NxId, time.Now().UnixMilli()) {
+					return
+				}
+			}
+		}
+	}
+
+	tokenSum := sha256.Sum256([]byte("NXG_ROUTE_V1:" + groupId))
+	groupRoutingToken := hex.EncodeToString(tokenSum[:8])
+
+	// Strip transport-level SenderNxId so neither relay logs nor fanned-out transport headers reveal author
+	sealedPacket := *packet
+	sealedPacket.SenderNxId = "SEALED"
+	sealedBytes, err := sealedPacket.Encode()
+	if err != nil {
+		return
+	}
+
+	serverAck := &wire.NexaWirePacket{
+		PacketId:      packet.PacketId + "_srv_ack",
+		Type:          wire.PacketType_PACKET_ACK,
+		SenderNxId:    "SERVER",
+		RecipientNxId: sender.NxId,
+		Timestamp:     time.Now().UnixMilli(),
+		Ack: &wire.DeliveryAckPayload{
+			OriginalPacketId: packet.PacketId,
+			Status:           wire.AckStatus_ACK_SERVER_RECEIVED,
+		},
+	}
+	if ackBytes, ackErr := serverAck.Encode(); ackErr == nil {
+		sender.SafeSend(ackBytes)
+	}
+
+	if h.groupProvider == nil {
+		return
+	}
+	members, err := h.groupProvider.GetGroupMembers(ctx, groupId)
+	if err != nil {
+		return
+	}
+	for _, memberNxId := range members {
+		if memberNxId == "" || memberNxId == sender.NxId {
+			continue
+		}
+		h.sessionsMu.RLock()
+		devices := h.sessions[memberNxId]
+		targets := make([]*ClientSession, 0, len(devices))
+		for _, s := range devices {
+			targets = append(targets, s)
+		}
+		h.sessionsMu.RUnlock()
+
+		delivered := 0
+		for _, s := range targets {
+			if s.SafeSend(sealedBytes) {
+				delivered++
+				atomic.AddUint64(&h.relayedMessagesCount, 1)
+			}
+		}
+		if delivered == 0 {
+			h.bufferOffline(memberNxId, sealedBytes)
+		}
+	}
+	log.Printf("[Hub] Sealed sender fan-out token=%s packet=%s targets=%d (author redacted)", groupRoutingToken, packet.PacketId, len(members))
 }
 
 // FlushTokensQueue flushes any buffered DTN envelopes for the specified routing tokens from ephemeral Redis.
@@ -1442,6 +1899,11 @@ func (h *Hub) GetCallStatus(callId string) string {
 	return val
 }
 
+func isGroupIdentifier(id string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(id))
+	return strings.HasPrefix(upper, "GRP-") || strings.HasPrefix(upper, "GRP_")
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
@@ -1507,5 +1969,201 @@ func (h *Hub) broadcastLocal(nxId string, eventType string, payload interface{})
 				log.Printf("[Hub] Warning: session buffer full for %s, dropped event %s", nxId, eventType)
 			}
 		}
+	}
+}
+
+// HTTPPendingPacket represents an encrypted wire packet claimed over HTTPS while catching up in background.
+type HTTPPendingPacket struct {
+	ID         string `json:"id"`
+	PayloadB64 string `json:"payload_b64"`
+	EnqueuedAt int64  `json:"enqueued_at"`
+}
+
+// ClaimPendingForHTTP claims up to [limit] offline queued packets with a 30s lease for background pull sync.
+func (h *Hub) ClaimPendingForHTTP(ctx context.Context, nxId string, limit int) ([]HTTPPendingPacket, error) {
+	if h == nil || h.buffer == nil || nxId == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	entries, err := h.buffer.ClaimPending(ctx, nxId, limit, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]HTTPPendingPacket, 0, len(entries))
+	for _, entry := range entries {
+		if entry == nil || len(entry.Payload) == 0 {
+			continue
+		}
+		out = append(out, HTTPPendingPacket{
+			ID:         entry.MessageID,
+			PayloadB64: base64.StdEncoding.EncodeToString(entry.Payload),
+			EnqueuedAt: entry.EnqueuedAt,
+		})
+	}
+	if len(out) == 0 {
+		legacyPackets, lErr := h.buffer.PopAllPending(ctx, nxId)
+		if lErr == nil {
+			for _, raw := range legacyPackets {
+				if len(raw) == 0 {
+					continue
+				}
+				// Legacy list entries are drained by PopAllPending, so a client crash between pull
+				// and ingest would lose them. Re-enqueue into the reliable queue first, then hand
+				// out the durable id so the client's ACK deletes it.
+				id := queue.ExtractMessageID(raw)
+				if err := h.buffer.Enqueue(ctx, nxId, id, raw, 0); err != nil {
+					log.Printf("[Hub] Failed to requeue legacy pending packet for %s: %v", nxId, err)
+				}
+				out = append(out, HTTPPendingPacket{
+					ID:         id,
+					PayloadB64: base64.StdEncoding.EncodeToString(raw),
+					EnqueuedAt: time.Now().Unix(),
+				})
+			}
+		}
+	}
+	return out, nil
+}
+
+// AckPendingForHTTP permanently deletes claimed offline mailbox packets after the client ingests them.
+func (h *Hub) AckPendingForHTTP(ctx context.Context, nxId string, packetIDs []string) (int, error) {
+	if h == nil || h.buffer == nil || nxId == "" {
+		return 0, nil
+	}
+	acked := 0
+	for _, pid := range packetIDs {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			continue
+		}
+		ok, err := h.buffer.Acknowledge(ctx, nxId, pid)
+		if err == nil && ok {
+			acked++
+		}
+	}
+	return acked, nil
+}
+
+// QueryPeerPresenceHTTP checks live session state, Redis presence, relationship authorization, and privacy reciprocity.
+func (h *Hub) QueryPeerPresenceHTTP(ctx context.Context, viewerNxId, peerNxId string) (isOnline bool, status wire.PresenceStatus, offlineMode int32, allowed bool) {
+	if h == nil || viewerNxId == "" || peerNxId == "" {
+		return false, wire.PresenceStatus_PRESENCE_OFFLINE, 0, false
+	}
+	if h.connValidator != nil {
+		c, cancel := context.WithTimeout(ctx, time.Second)
+		blocked, bErr := h.connValidator.IsBlocked(c, viewerNxId, peerNxId)
+		connected, cErr := h.connValidator.IsConnected(c, viewerNxId, peerNxId)
+		cancel()
+		if (bErr == nil && blocked) || cErr != nil || !connected {
+			return false, wire.PresenceStatus_PRESENCE_OFFLINE, 0, false
+		}
+	}
+
+	c, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	if h.presenceManager != nil {
+		allowOnline, _ := h.presenceManager.CanViewWithReciprocity(c, viewerNxId, peerNxId, true, true)
+		if !allowOnline {
+			return false, wire.PresenceStatus_PRESENCE_HIDDEN, 0, false
+		}
+		offlineMode, _ = h.presenceManager.GetOfflineMode(c, peerNxId)
+		peerStatus, _ := h.presenceManager.GetPresence(c, peerNxId)
+		if peerStatus == wire.PresenceStatus_PRESENCE_HIDDEN {
+			return false, wire.PresenceStatus_PRESENCE_HIDDEN, offlineMode, true
+		}
+	}
+
+	h.sessionsMu.RLock()
+	devices := h.sessions[peerNxId]
+	hasLiveSession := false
+	for _, s := range devices {
+		if s.Authenticated {
+			hasLiveSession = true
+			break
+		}
+	}
+	h.sessionsMu.RUnlock()
+
+	if hasLiveSession {
+		return true, wire.PresenceStatus_PRESENCE_ONLINE, offlineMode, true
+	}
+	if h.presenceManager != nil {
+		if peerStatus, err := h.presenceManager.GetPresence(c, peerNxId); err == nil && peerStatus == wire.PresenceStatus_PRESENCE_ONLINE {
+			return true, wire.PresenceStatus_PRESENCE_ONLINE, offlineMode, true
+		}
+	}
+	return false, wire.PresenceStatus_PRESENCE_OFFLINE, offlineMode, true
+}
+
+func (h *Hub) QueryPeerLastSeenMs(ctx context.Context, viewerNxId, peerNxId string) int64 {
+	if h == nil || h.presenceManager == nil || viewerNxId == "" || peerNxId == "" {
+		return 0
+	}
+	if h.connValidator != nil {
+		blocked, bErr := h.connValidator.IsBlocked(ctx, viewerNxId, peerNxId)
+		connected, cErr := h.connValidator.IsConnected(ctx, viewerNxId, peerNxId)
+		if (bErr == nil && blocked) || cErr != nil || !connected {
+			return 0
+		}
+	}
+	_, allowLastSeen := h.presenceManager.CanViewWithReciprocity(ctx, viewerNxId, peerNxId, true, true)
+	if !allowLastSeen {
+		return 0
+	}
+	return h.presenceManager.GetLastSeenMs(ctx, peerNxId)
+}
+
+func (h *Hub) SetPresencePrivacyPolicy(nxId string, policy PresencePrivacyPolicy) {
+	if h == nil || h.presenceManager == nil {
+		return
+	}
+	h.presenceManager.SetPrivacyPolicy(nxId, policy)
+	if policy.LastSeenMode == LastSeenNobody && policy.OnlineMode == OnlineSameAsLastSeen {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = h.presenceManager.SetPresenceWithOfflineMode(ctx, nxId, wire.PresenceStatus_PRESENCE_HIDDEN, 0, DefaultPresenceTTL)
+		cancel()
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if cur, err := h.presenceManager.GetPresence(ctx, nxId); err == nil && cur == wire.PresenceStatus_PRESENCE_HIDDEN {
+			h.sessionsMu.RLock()
+			isOnline := len(h.sessions[nxId]) > 0
+			h.sessionsMu.RUnlock()
+			if isOnline {
+				_ = h.presenceManager.SetPresenceWithOfflineMode(ctx, nxId, wire.PresenceStatus_PRESENCE_ONLINE, 0, DefaultPresenceTTL)
+			}
+		}
+		cancel()
+	}
+}
+
+func (h *Hub) GetPresencePrivacyPolicy(nxId string) PresencePrivacyPolicy {
+	if h == nil || h.presenceManager == nil {
+		return PresencePrivacyPolicy{LastSeenMode: LastSeenAllConnections, OnlineMode: OnlineAllConnections}
+	}
+	return h.presenceManager.GetPrivacyPolicy(nxId)
+}
+
+func (h *Hub) RebroadcastPrivacyUpdate(nxId string) {
+	if h == nil || h.presenceManager == nil || nxId == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	status, _ := h.presenceManager.GetPresence(ctx, nxId)
+	offlineMode, _ := h.presenceManager.GetOfflineMode(ctx, nxId)
+	cancel()
+	go h.broadcastPresenceToMutualPeers(nxId, status, offlineMode)
+
+	// Re-sync connected sessions of nxId so reciprocity takes effect immediately on their own UI too
+	h.sessionsMu.RLock()
+	mySessions := make([]*ClientSession, 0, len(h.sessions[nxId]))
+	for _, s := range h.sessions[nxId] {
+		mySessions = append(mySessions, s)
+	}
+	h.sessionsMu.RUnlock()
+	for _, s := range mySessions {
+		go h.syncPresenceOnConnect(s)
 	}
 }

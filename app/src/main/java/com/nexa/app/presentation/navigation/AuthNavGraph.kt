@@ -31,6 +31,7 @@ import com.nexa.app.presentation.activity.ActivityCenterViewModel
 import com.nexa.app.presentation.contacts.ContactListScreen
 import com.nexa.app.presentation.contacts.ContactViewModel
 import com.nexa.app.presentation.contacts.PendingRequestsScreen
+import com.nexa.app.presentation.contacts.details.DeviceContactProfileScreen
 import com.nexa.app.presentation.dashboard.MainChatDashboardScreen
 import com.nexa.app.presentation.otp.OtpVerificationScreen
 import com.nexa.app.presentation.otp.OtpViewModel
@@ -309,6 +310,18 @@ sealed class Screen(val route: String) {
     data object ProfileImageViewer : Screen("profile_image_viewer?imageUri={imageUri}") {
         fun createRoute(imageUri: String): String {
             return "profile_image_viewer?imageUri=${Uri.encode(imageUri)}"
+        }
+    }
+    data object DeviceContactProfile : Screen(
+        "device_contact_profile?contactKey={contactKey}&displayName={displayName}&phoneNumber={phoneNumber}&photoUri={photoUri}"
+    ) {
+        fun createRoute(
+            contactKey: String,
+            displayName: String,
+            phoneNumber: String,
+            photoUri: String?
+        ): String {
+            return "device_contact_profile?contactKey=${Uri.encode(contactKey)}&displayName=${Uri.encode(displayName)}&phoneNumber=${Uri.encode(phoneNumber)}&photoUri=${Uri.encode(photoUri.orEmpty())}"
         }
     }
     data object BackupSettings : Screen("backup_settings")
@@ -841,6 +854,7 @@ fun AuthNavGraph(
                 },
                 onOpenContactProfile = { nxId, conversationId ->
                     val isGroup = conversationId.contains("group", ignoreCase = true) ||
+                                  nxId.startsWith("GRP-", ignoreCase = true) ||
                                   nxId.contains("group", ignoreCase = true)
                     if (isGroup) {
                         val groupId = conversationId.ifBlank { nxId }
@@ -1005,11 +1019,23 @@ fun AuthNavGraph(
                     userDao = app.database.userDao(),
                     messageStatusDao = app.database.messageStatusDao(),
                     p2pTransferRepository = p2pTransferRepository,
-                    pendingForwardStateStore = app.pendingForwardStateStore
+                    pendingForwardStateStore = app.pendingForwardStateStore,
+                    dtnRepository = app.dtnRepository,
+                    followRepository = app.followRepository,
+                    unifiedConnectionRequestManager = app.unifiedConnectionRequestManager,
+                    networkMonitor = app.networkMonitor,
+                    smsCapabilityProvider = { com.nexa.app.data.transport.TransportRouter.probeAndroidSmsCapability(app) },
+                    groupPowerStore = app.groupPowerStore
                 )
             }
             val transferViewModel = remember(conversationId) { TransferViewModel(p2pTransferRepository) }
 
+            // Chat Lock: locked chats open behind the device biometric prompt.
+            val chatLockRevision by app.conversationPrefs.chatLockRevision.collectAsState()
+            val chatLocked = androidx.compose.runtime.remember(conversationId, chatLockRevision) {
+                app.conversationPrefs.isChatLocked(conversationId)
+            }
+            val chatContent: @androidx.compose.runtime.Composable () -> Unit = {
             ChatScreen(
                 viewModel = chatViewModel,
                 transferViewModel = transferViewModel,
@@ -1019,6 +1045,7 @@ fun AuthNavGraph(
                 onBack = { navController.popBackStack() },
                 onNavigateToProfile = { nxId, convId ->
                     val isGroup = convId.contains("group", ignoreCase = true) ||
+                                  nxId.startsWith("GRP-", ignoreCase = true) ||
                                   nxId.contains("group", ignoreCase = true)
                     if (isGroup) {
                         val groupId = convId.ifBlank { nxId }
@@ -1035,14 +1062,51 @@ fun AuthNavGraph(
                 },
                 onNavigateToPinnedMessages = { convId ->
                     navController.navigate(Screen.PinnedMessages.createRoute(convId))
+                },
+                onReplyPrivately = { nxId, name, quoted ->
+                    coroutineScope.launch {
+                        val chat = chatRepository.createOrGetConversation(nxId, name)
+                        com.nexa.app.presentation.chat.ReplyPrivatelyHandoff.set(chat.conversationId, quoted)
+                        navController.navigate(
+                            Screen.Chat.createRoute(
+                                chat.conversationId,
+                                chat.participantNxId,
+                                chat.participantName
+                            )
+                        ) {
+                            launchSingleTop = true
+                        }
+                    }
                 }
             )
+            }
+            if (chatLocked) {
+                com.nexa.app.presentation.security.ChatLockGate(
+                    chatTitle = participantName.ifBlank { "this chat" },
+                    onBack = { navController.popBackStack() }
+                ) {
+                    chatContent()
+                }
+            } else {
+                chatContent()
+            }
         }
 
         // 10. Instant Cryptographic QR Identity Handshake Screen
         composable(route = Screen.QrDisplay.route) {
             val app = LocalContext.current.applicationContext as NexaApplication
-            val qrViewModel = remember { QrViewModel(app.qrHandshakeRepository, app.googleCodeScannerEngine) }
+            val qrViewModel = remember {
+                QrViewModel(
+                    qrRepository = app.qrHandshakeRepository,
+                    scannerEngine = app.googleCodeScannerEngine,
+                    authApiService = app.apiService,
+                    followRepository = app.followRepository,
+                    contactRepository = app.contactRepository,
+                    secureStorage = app.secureStorage,
+                    contactMatchingRepository = com.nexa.app.core.contacts.ContactMatchingRepository(app),
+                    unifiedRequestManager = app.unifiedConnectionRequestManager
+                )
+            }
 
             QrDisplayScreen(
                 viewModel = qrViewModel,
@@ -1071,7 +1135,18 @@ fun AuthNavGraph(
         // 11. CameraX Scanner Fallback Screen (for de-Googled ROMs)
         composable(route = Screen.QrScanner.route) {
             val app = LocalContext.current.applicationContext as NexaApplication
-            val qrViewModel = remember { QrViewModel(app.qrHandshakeRepository, app.googleCodeScannerEngine) }
+            val qrViewModel = remember {
+                QrViewModel(
+                    qrRepository = app.qrHandshakeRepository,
+                    scannerEngine = app.googleCodeScannerEngine,
+                    authApiService = app.apiService,
+                    followRepository = app.followRepository,
+                    contactRepository = app.contactRepository,
+                    secureStorage = app.secureStorage,
+                    contactMatchingRepository = com.nexa.app.core.contacts.ContactMatchingRepository(app),
+                    unifiedRequestManager = app.unifiedConnectionRequestManager
+                )
+            }
 
             QrScannerScreen(
                 viewModel = qrViewModel,
@@ -1107,6 +1182,22 @@ fun AuthNavGraph(
                 },
                 onNavigateToPending = {
                     navController.navigate(Screen.PendingRequests.route)
+                },
+                onStartCall = { nxId, isVideo ->
+                    app.callManager.startCall(peerNxId = nxId, isVideo = isVideo)
+                },
+                onOpenPeerProfile = { nxId, _ ->
+                    navController.navigate(Screen.ContactProfile.createRoute(nxId, ""))
+                },
+                onOpenDeviceContactProfile = { devContact ->
+                    navController.navigate(
+                        Screen.DeviceContactProfile.createRoute(
+                            contactKey = devContact.contactId ?: devContact.id,
+                            displayName = devContact.displayName,
+                            phoneNumber = devContact.phoneNumber,
+                            photoUri = devContact.avatarUri
+                        )
+                    )
                 }
             )
         }
@@ -1129,7 +1220,8 @@ fun AuthNavGraph(
             val viewModel = remember {
                 SoundSettingsViewModel(
                     soundPreferences = app.soundPreferences,
-                    soundManager = app.soundManager
+                    soundManager = app.soundManager,
+                    notificationPreferencesRepository = app.notificationPreferencesRepository
                 )
             }
             SoundSettingsScreen(
@@ -1149,6 +1241,33 @@ fun AuthNavGraph(
             ProfileImageViewerScreen(
                 imageModel = imageUri,
                 onCloseClick = { navController.popBackStack() }
+            )
+        }
+
+        // 14b. Dedicated Non-NEXA Local Device Contact Profile & System Contacts Editor
+        composable(
+            route = Screen.DeviceContactProfile.route,
+            arguments = listOf(
+                navArgument("contactKey") { type = NavType.StringType; defaultValue = "" },
+                navArgument("displayName") { type = NavType.StringType; defaultValue = "" },
+                navArgument("phoneNumber") { type = NavType.StringType; defaultValue = "" },
+                navArgument("photoUri") { type = NavType.StringType; defaultValue = "" }
+            )
+        ) { backStackEntry ->
+            val app = LocalContext.current.applicationContext as NexaApplication
+            val contactKey = backStackEntry.arguments?.getString("contactKey").orEmpty()
+            val displayName = backStackEntry.arguments?.getString("displayName").orEmpty()
+            val phoneNumber = backStackEntry.arguments?.getString("phoneNumber").orEmpty()
+            val photoUri = backStackEntry.arguments?.getString("photoUri")?.takeIf { it.isNotBlank() }
+            DeviceContactProfileScreen(
+                contactKey = contactKey,
+                initialDisplayName = displayName,
+                initialPhoneNumber = phoneNumber,
+                initialPhotoUri = photoUri,
+                onBack = { navController.popBackStack() },
+                onContactUpdated = {
+                    runCatching { app.contactRepository.loadDeviceContacts() }
+                }
             )
         }
 
@@ -1211,6 +1330,7 @@ fun AuthNavGraph(
 
         // 17. Account Management Screen (3 Sections)
         composable(route = Screen.Account.route) {
+            val app = LocalContext.current.applicationContext as NexaApplication
             AccountScreen(
                 authRepository = authRepository,
                 onNavigateBack = { navController.popBackStack() },
@@ -1233,7 +1353,11 @@ fun AuthNavGraph(
                 },
                 onNavigateChangePhone = { navController.navigate(Screen.ChangePhoneNumber.route) },
                 onNavigateSecurity = { navController.navigate(Screen.Security.route) },
-                onNavigateAccountStatus = { navController.navigate(Screen.AccountStatus.route) }
+                onNavigateAccountStatus = { navController.navigate(Screen.AccountStatus.route) },
+                followRepository = app.followRepository,
+                onOpenPeerProfile = { peerNxId ->
+                    navController.navigate(Screen.ContactProfile.createRoute(peerNxId, ""))
+                }
             )
         }
 
@@ -1293,7 +1417,14 @@ fun AuthNavGraph(
             val app = LocalContext.current.applicationContext as NexaApplication
             AppearanceSettingsScreen(
                 appearancePrefs = app.appearancePrefs,
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.popBackStack() },
+                onOpenGlobalWallpaper = {
+                    navController.navigate(
+                        Screen.ChatWallpaper.createRoute(
+                            com.nexa.app.data.local.preferences.ConversationPreferences.GLOBAL_WALLPAPER_ID
+                        )
+                    )
+                }
             )
         }
 
@@ -1304,6 +1435,7 @@ fun AuthNavGraph(
                 chatPrivacyPrefs = app.chatPrivacyPrefs,
                 chatRepository = app.chatRepository,
                 contactRepository = app.contactRepository,
+                followRepository = app.followRepository,
                 onNavigateBack = { navController.popBackStack() }
             )
         }
@@ -1377,7 +1509,20 @@ fun AuthNavGraph(
                 context = app,
                 mediaAutoReceivePreferences = app.mediaAutoReceivePrefs,
                 storageManager = app.nexaStorageManager,
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.popBackStack() },
+                storageAndDataPreferences = app.storageAndDataPrefs,
+                onDeleteAllDrafts = {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        app.database.chatDraftDao().clearAllDrafts()
+                    }
+                },
+                onClearLocalDatabase = {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            app.database.openHelper.writableDatabase.execSQL("VACUUM")
+                        }
+                    }
+                }
             )
         }
 
@@ -1447,6 +1592,7 @@ fun AuthNavGraph(
 
             // Guard against groups opening 1-to-1 contact profile
             val isGroupTarget = conversationId.contains("group", ignoreCase = true) ||
+                                participantNxId.startsWith("GRP-", ignoreCase = true) ||
                                 participantNxId.contains("group", ignoreCase = true)
             if (isGroupTarget) {
                 androidx.compose.runtime.LaunchedEffect(participantNxId, conversationId) {
@@ -1471,13 +1617,22 @@ fun AuthNavGraph(
                     userDao = app.database.userDao(),
                     chatPrivacyPrefs = app.chatPrivacyPrefs,
                     conversationPreferences = app.conversationPrefs,
-                    statusRepository = app.statusRepository
+                    statusRepository = app.statusRepository,
+                    followRepository = app.followRepository,
+                    unfollowResetManager = app.unfollowResetManager
                 )
             }
 
             ContactProfileScreen(
                 viewModel = profileViewModel,
                 onBack = { navController.popBackStack() },
+                onNavigateHomeAfterUnfollow = {
+                    if (!navController.popBackStack(Screen.Dashboard.route, inclusive = false)) {
+                        navController.navigate(Screen.Dashboard.route) {
+                            launchSingleTop = true
+                        }
+                    }
+                },
                 onOpenChat = { _, participantNxId, participantName ->
                     coroutineScope.launch {
                         val chat = chatRepository.createOrGetConversation(participantNxId, participantName)
@@ -1521,7 +1676,11 @@ fun AuthNavGraph(
                     contactDao = app.database.contactDao(),
                     userDao = app.database.userDao(),
                     messageDao = app.database.messageDao(),
-                    fileTransferDao = app.database.fileTransferDao()
+                    fileTransferDao = app.database.fileTransferDao(),
+                    activityNotificationDao = app.database.activityNotificationDao(),
+                    groupSyncRepository = app.groupSyncRepository,
+                    conversationPreferences = app.conversationPrefs,
+                    groupPowerStore = app.groupPowerStore
                 )
             }
             val uiState by groupViewModel.uiState.collectAsState()
@@ -1546,8 +1705,8 @@ fun AuthNavGraph(
                 onUpdateTitleAndAbout = { newTitle, newAbout ->
                     groupViewModel.updateTitleAndAbout(newTitle, newAbout)
                 },
-                onUpdatePermissions = { sendPerm, replyPerm ->
-                    groupViewModel.updatePermissions(sendPerm, replyPerm)
+                onUpdatePermissions = { sendPerm, replyPerm, historyMode ->
+                    groupViewModel.updatePermissions(sendPerm, replyPerm, historyMode)
                 },
                 onAddMemberWithHistory = { userNxId, options ->
                     groupViewModel.addMemberWithHistory(userNxId, options)
@@ -1570,6 +1729,45 @@ fun AuthNavGraph(
                 },
                 onPostAnnouncement = { text ->
                     groupViewModel.postAnnouncement(text)
+                },
+                onSetApproveNewMembers = { enabled ->
+                    groupViewModel.setApproveNewMembers(enabled)
+                },
+                onApproveJoinRequests = { memberNxIds ->
+                    groupViewModel.approveJoinRequests(memberNxIds)
+                },
+                onDeclineJoinRequests = { memberNxIds ->
+                    groupViewModel.declineJoinRequests(memberNxIds)
+                },
+                onSetMediaVisible = { visible ->
+                    groupViewModel.setMediaVisible(visible)
+                },
+                onSetChatLocked = { locked ->
+                    groupViewModel.setChatLocked(locked)
+                },
+                onSetSlowMode = { seconds ->
+                    groupViewModel.setSlowMode(seconds)
+                },
+                onSetTopicsEnabled = { enabled ->
+                    groupViewModel.setTopicsEnabled(enabled)
+                },
+                onCreateTopic = { title, emoji ->
+                    groupViewModel.createTopic(title, emoji)
+                },
+                onSetHideServiceMessages = { hide ->
+                    groupViewModel.setHideServiceMessages(hide)
+                },
+                onSetRulesText = { rules ->
+                    groupViewModel.setRulesText(rules)
+                },
+                onSetRemainAnonymous = { anon ->
+                    groupViewModel.setRemainAnonymous(anon)
+                },
+                onSetCustomAdminTitle = { targetNxId, customTitle ->
+                    groupViewModel.setCustomAdminTitle(targetNxId, customTitle)
+                },
+                onRestrictMember = { targetNxId, canText, canMedia, canLinks, canPolls, duration ->
+                    groupViewModel.restrictMember(targetNxId, canText, canMedia, canLinks, canPolls, duration)
                 }
             )
         }
@@ -1710,7 +1908,8 @@ fun AuthNavGraph(
             val activityViewModel: ActivityCenterViewModel = viewModel(
                 factory = ActivityCenterViewModel.Factory(
                     notificationRepository = app.activityNotificationRepository,
-                    contactViewModel = contactViewModel
+                    contactViewModel = contactViewModel,
+                    followRepository = app.followRepository
                 )
             )
 

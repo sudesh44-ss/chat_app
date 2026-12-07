@@ -33,14 +33,15 @@ class ChatScreenRedesignUnitTests {
     @Test
     fun testContextMenu_exactSixItemsInExactOrder() {
         val actions = ContextMenuAction.values()
-        assertEquals(7, actions.size)
+        assertEquals(8, actions.size)
         assertEquals(ContextMenuAction.REPLY, actions[0])
-        assertEquals(ContextMenuAction.COPY, actions[1])
-        assertEquals(ContextMenuAction.EDIT, actions[2])
-        assertEquals(ContextMenuAction.FORWARD, actions[3])
-        assertEquals(ContextMenuAction.PIN, actions[4])
-        assertEquals(ContextMenuAction.MESSAGE_INFO, actions[5])
-        assertEquals(ContextMenuAction.DELETE, actions[6])
+        assertEquals(ContextMenuAction.REPLY_PRIVATELY, actions[1])
+        assertEquals(ContextMenuAction.COPY, actions[2])
+        assertEquals(ContextMenuAction.EDIT, actions[3])
+        assertEquals(ContextMenuAction.FORWARD, actions[4])
+        assertEquals(ContextMenuAction.PIN, actions[5])
+        assertEquals(ContextMenuAction.MESSAGE_INFO, actions[6])
+        assertEquals(ContextMenuAction.DELETE, actions[7])
     }
 
     // ==========================================
@@ -100,7 +101,7 @@ class ChatScreenRedesignUnitTests {
     @Test
     fun testChatOverflowMenu_exactEightItemsInExactOrder() {
         val items = ChatOverflowAction.values()
-        assertEquals(13, items.size)
+        assertEquals(16, items.size)
         assertEquals(ChatOverflowAction.VIEW_PROFILE, items[0])
         assertEquals(ChatOverflowAction.SEARCH_CHAT, items[1])
         assertEquals(ChatOverflowAction.BACKUP_POLICY, items[2])
@@ -114,6 +115,9 @@ class ChatScreenRedesignUnitTests {
         assertEquals(ChatOverflowAction.UNBLOCK_CONTACT, items[10])
         assertEquals(ChatOverflowAction.ENTER_GHOST_CHAT, items[11])
         assertEquals(ChatOverflowAction.LEAVE_GHOST_CHAT, items[12])
+        assertEquals(ChatOverflowAction.GROUP_INFO, items[13])
+        assertEquals(ChatOverflowAction.EXIT_GROUP, items[14])
+        assertEquals(ChatOverflowAction.DISAPPEARING_MESSAGES, items[15])
     }
 
     // ==========================================

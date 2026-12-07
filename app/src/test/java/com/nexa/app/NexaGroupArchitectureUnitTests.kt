@@ -24,7 +24,7 @@ class NexaGroupArchitectureUnitTests {
     @Test
     fun testConfigurableCeilingAndMultipleAdmins() {
         // Ceiling is defined in central GroupConfig, not hardcoded
-        assertEquals(20, GroupConfig.MAX_GROUP_MEMBERS)
+        assertEquals(256, GroupConfig.MAX_GROUP_MEMBERS)
 
         // Multi-admin support: multiple members can have ROLE_ADMIN
         val memberRoles = mutableMapOf(

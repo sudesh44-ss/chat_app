@@ -78,6 +78,9 @@ class CallManager(
     private val soundManager: NexaSoundManager,
     private val callDao: CallDao? = null
 ) {
+    @Volatile
+    var audioBitrateProvider: (() -> Int)? = null
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -202,7 +205,8 @@ class CallManager(
             val offerResult = webRtcClient.createOffer(peerConnection!!, constraints)
             if (offerResult.isSuccess) {
                 val rawOffer = offerResult.getOrThrow()
-                val optimizedSdp = webRtcClient.optimizeOpusSdp(rawOffer.description)
+                val targetBitrate = audioBitrateProvider?.invoke() ?: 32000
+                val optimizedSdp = webRtcClient.optimizeOpusSdp(rawOffer.description, targetBitrate)
                 val optimizedOffer = SessionDescription(rawOffer.type, optimizedSdp)
                 webRtcClient.setLocalDescription(peerConnection!!, optimizedOffer)
 
@@ -267,7 +271,8 @@ class CallManager(
                 val answerResult = webRtcClient.createAnswer(peerConnection!!, constraints)
                 if (answerResult.isSuccess) {
                     val rawAnswer = answerResult.getOrThrow()
-                    val optimizedSdp = webRtcClient.optimizeOpusSdp(rawAnswer.description)
+                    val targetBitrate = audioBitrateProvider?.invoke() ?: 32000
+                    val optimizedSdp = webRtcClient.optimizeOpusSdp(rawAnswer.description, targetBitrate)
                     val optimizedAnswer = SessionDescription(rawAnswer.type, optimizedSdp)
                     webRtcClient.setLocalDescription(peerConnection!!, optimizedAnswer)
 
@@ -494,7 +499,8 @@ class CallManager(
         val offerResult = webRtcClient.createOffer(pc, constraints)
         if (offerResult.isSuccess) {
             val offer = offerResult.getOrThrow()
-            val optimizedSdp = webRtcClient.optimizeOpusSdp(offer.description)
+            val targetBitrate = audioBitrateProvider?.invoke() ?: 32000
+            val optimizedSdp = webRtcClient.optimizeOpusSdp(offer.description, targetBitrate)
             webRtcClient.setLocalDescription(pc, SessionDescription(offer.type, optimizedSdp))
 
             val packet = NexaWirePacket(
@@ -671,7 +677,8 @@ class CallManager(
                     val answerResult = webRtcClient.createAnswer(pc, constraints)
                     if (answerResult.isSuccess) {
                         val answer = answerResult.getOrThrow()
-                        val optimizedSdp = webRtcClient.optimizeOpusSdp(answer.description)
+                        val targetBitrate = audioBitrateProvider?.invoke() ?: 32000
+                        val optimizedSdp = webRtcClient.optimizeOpusSdp(answer.description, targetBitrate)
                         webRtcClient.setLocalDescription(pc, SessionDescription(answer.type, optimizedSdp))
 
                         val packet = NexaWirePacket(

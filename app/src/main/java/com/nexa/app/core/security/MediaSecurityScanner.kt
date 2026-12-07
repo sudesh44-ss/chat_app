@@ -43,7 +43,7 @@ object MediaSecurityScanner {
 
     fun scanMediaStream(stream: InputStream, declaredExt: String, totalLength: Long): MediaScanVerdict {
         return when (declaredExt) {
-            "mp4", "m4v" -> scanMp4Container(stream, totalLength)
+            "mp4", "m4v", "mov" -> scanMp4Container(stream, totalLength)
             "mkv", "webm" -> scanMatroskaContainer(stream, totalLength)
             "mp3" -> scanMp3(stream, totalLength)
             "flac" -> scanFlac(stream, totalLength)

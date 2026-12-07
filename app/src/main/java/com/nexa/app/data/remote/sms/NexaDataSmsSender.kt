@@ -18,8 +18,52 @@ import com.nexa.app.core.sms.SmsPayloadCodec
  * Strictly ensures packets do not exceed 133 bytes so they never fragment at the telecom layer.
  */
 class NexaDataSmsSender(
-    private val context: Context
+    private val context: Context,
+    /** Scenario 24: active SIM subscription ids; empty on builds without READ_PHONE_STATE. */
+    private val subscriptionIdsProvider: () -> List<Int> = { emptyList() },
+    private val preferredSubscriptionIdProvider: () -> Int? = { null }
 ) {
+
+    /**
+     * Scenario 24 — dual-SIM failover: try the preferred SIM first, then the remaining active SIMs.
+     * Returns the subscription id that dispatched, or null when the system default was used.
+     */
+    private fun dispatchWithSimFailover(description: String, block: (SmsManager) -> Unit): Int? {
+        val candidates = buildList {
+            preferredSubscriptionIdProvider()?.let(::add)
+            addAll(subscriptionIdsProvider())
+        }.distinct()
+        if (candidates.isEmpty()) {
+            block(getSmsManager())
+            return null
+        }
+        var lastError: Exception? = null
+        val tried = mutableSetOf<Int>()
+        while (true) {
+            val subscriptionId = com.nexa.app.core.sms.SmsSendFailover.nextSubscription(
+                availableSubscriptionIds = candidates,
+                triedSubscriptionIds = tried
+            ) ?: break
+            tried.add(subscriptionId)
+            try {
+                block(getSmsManagerForSubscriptionId(subscriptionId))
+                return subscriptionId
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "$description failed on SIM $subscriptionId, trying next SIM", e)
+            }
+        }
+        throw lastError ?: IllegalStateException("No SIM available for $description")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getSmsManagerForSubscriptionId(subscriptionId: Int): SmsManager {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java).createForSubscriptionId(subscriptionId)
+        } else {
+            SmsManager.getDefault()
+        }
+    }
 
     /**
      * Determines whether binary Data SMS on Port 8901 is operational on this device.
@@ -95,7 +139,7 @@ class NexaDataSmsSender(
                     SmsConstants.DATA_SMS_PORT,
                     chunkBytes,
                     sentPendingIntent,
-                    null
+                    buildDeliveryPendingIntent(cleanedPhone, packetId, index, chunks.size)
                 )
             }
 
@@ -104,6 +148,101 @@ class NexaDataSmsSender(
             Log.e(TAG, "Failed to dispatch Data SMS to $cleanedPhone", e)
             Result.failure(e)
         }
+    }
+
+    /**
+     * Dispatches compact `NX1:` E2EE text SMS segments via Android `SmsManager`
+     * with `SENT` and `DELIVERED` `PendingIntent` status callbacks that advance bubble ticks (`🕒 -> ✓ -> ✓✓`).
+     */
+    fun sendEncryptedTextSms(
+        destinationPhone: String,
+        nx1Segments: List<String>,
+        packetId: String
+    ): Result<Int> {
+        if (!isSupported()) {
+            return Result.failure(
+                UnsupportedOperationException("SEND_SMS runtime permission is required to dispatch SMS")
+            )
+        }
+        val cleanedPhone = destinationPhone.trim()
+        if (cleanedPhone.isBlank() || nx1Segments.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Destination phone and SMS payload cannot be blank"))
+        }
+
+        return try {
+            val total = nx1Segments.size
+            // Scenario 24: if the default SIM has no balance/service, retry on the other active SIM.
+            val usedSubscription = dispatchWithSimFailover("NX1 text SMS") { smsManager ->
+                if (total == 1) {
+                    smsManager.sendTextMessage(
+                        cleanedPhone,
+                        null,
+                        nx1Segments[0],
+                        buildSentPendingIntent(packetId, 0, 1),
+                        buildDeliveryPendingIntent(cleanedPhone, packetId, 0, 1)
+                    )
+                } else {
+                    val sentIntents = ArrayList<PendingIntent>(total)
+                    val deliveryIntents = ArrayList<PendingIntent>(total)
+                    for (i in 0 until total) {
+                        buildSentPendingIntent(packetId, i, total)?.let { sentIntents.add(it) }
+                        buildDeliveryPendingIntent(cleanedPhone, packetId, i, total)?.let { deliveryIntents.add(it) }
+                    }
+                    smsManager.sendMultipartTextMessage(
+                        cleanedPhone,
+                        null,
+                        ArrayList(nx1Segments),
+                        sentIntents,
+                        deliveryIntents
+                    )
+                }
+            }
+            Log.d(TAG, "Dispatched $total NX1 E2EE SMS part(s) to $cleanedPhone (packet=$packetId, sim=${usedSubscription ?: "default"})")
+            Result.success(total)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to dispatch encrypted text SMS to $cleanedPhone", e)
+            Result.failure(e)
+        }
+    }
+
+    private fun buildSentPendingIntent(packetId: String?, index: Int, total: Int): PendingIntent? {
+        val pid = packetId ?: return null
+        val intent = Intent(context, NexaSmsStatusReceiver::class.java).apply {
+            action = ACTION_DATA_SMS_SENT
+            putExtra(EXTRA_PACKET_ID, pid)
+            putExtra(EXTRA_CHUNK_INDEX, index)
+            putExtra(EXTRA_TOTAL_CHUNKS, total)
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val reqCode = ((pid.hashCode().toLong() shl 8) xor index.toLong()).toInt()
+        return PendingIntent.getBroadcast(context, reqCode, intent, flags)
+    }
+
+    private fun buildDeliveryPendingIntent(
+        phone: String,
+        packetId: String?,
+        index: Int,
+        total: Int
+    ): PendingIntent? {
+        val pid = packetId ?: return null
+        val intent = Intent(context, NexaSmsStatusReceiver::class.java).apply {
+            action = ACTION_SMS_DELIVERED
+            putExtra(EXTRA_PACKET_ID, pid)
+            putExtra(EXTRA_DESTINATION_PHONE, phone)
+            putExtra(EXTRA_CHUNK_INDEX, index)
+            putExtra(EXTRA_TOTAL_CHUNKS, total)
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val reqCode = ((pid.hashCode().toLong() shl 8) xor index.toLong() xor 0x5555L).toInt()
+        return PendingIntent.getBroadcast(context, reqCode, intent, flags)
     }
 
     @Suppress("DEPRECATION")
@@ -118,7 +257,9 @@ class NexaDataSmsSender(
     companion object {
         private const val TAG = "NexaDataSmsSender"
         const val ACTION_DATA_SMS_SENT = "com.nexa.app.action.DATA_SMS_SENT"
+        const val ACTION_SMS_DELIVERED = "com.nexa.app.action.SMS_DELIVERED"
         const val EXTRA_PACKET_ID = "extra_packet_id"
+        const val EXTRA_DESTINATION_PHONE = "extra_destination_phone"
         const val EXTRA_CHUNK_INDEX = "extra_chunk_index"
         const val EXTRA_TOTAL_CHUNKS = "extra_total_chunks"
     }

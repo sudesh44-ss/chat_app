@@ -31,6 +31,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.R
+import com.nexa.app.core.group.GroupHistoryPrivacyManager
+import com.nexa.app.core.group.power.GroupPoll
+import com.nexa.app.core.group.power.GroupPowerWireCodec
 import com.nexa.app.core.theme.NexaBadgeMonospace
 import com.nexa.app.core.theme.NexaWarningOrange
 import com.nexa.app.domain.model.Message
@@ -57,7 +60,15 @@ fun NexaMessageBubble(
     isLastInGroup: Boolean = true,
     reactions: List<String> = emptyList(),
     isHighlighted: Boolean = false,
+    /** Group chats: sender display name shown above an incoming bubble (null for 1-to-1). */
+    senderLabel: String? = null,
+    senderBadgeTitle: String? = null,
+    onSenderHeaderClick: (() -> Unit)? = null,
+    groupPoll: GroupPoll? = null,
+    myNxId: String = "",
+    onVotePoll: ((pollId: String, optionIndex: Int) -> Unit)? = null,
     originalQuotedMessage: Message? = null,
+    originalQuotedTransfer: com.nexa.app.data.local.entity.TransferEntity? = null,
     onQuotedMessageClick: ((String) -> Unit)? = null,
     onFailedClick: ((Message) -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
@@ -72,6 +83,26 @@ fun NexaMessageBubble(
     val activeFontFamily = com.nexa.app.core.theme.LocalNexaFontFamily.current
 
     val scale = textScale.coerceIn(0.8f, 1.5f)
+
+    // Strip E2EE group topic/anonymous envelope metadata cleanly without altering storage.
+    val wireMeta = remember(message.packetId, message.plainTextContent) {
+        GroupPowerWireCodec.unwrapMessage(message.plainTextContent)
+    }
+    val decodedPoll = remember(message.packetId, message.plainTextContent) {
+        groupPoll ?: GroupPowerWireCodec.decodePoll(message.plainTextContent, message.conversationId)
+    }
+    val displayBodyText = wireMeta.cleanBody
+    val effectiveBadgeTitle = senderBadgeTitle ?: wireMeta.customAdminTitle
+
+    // Pre-join media arrives as a sanitized <= 4 KB stub. Detect it up-front so the bubble never
+    // renders the stub's wire payload as plain text; tapping it only shows an "expired" dialog.
+    val expiredStub = remember(message.packetId, displayBodyText, message.mediaStage) {
+        if (message.mediaStage == GroupHistoryPrivacyManager.MEDIA_STAGE_PRE_JOIN) {
+            GroupHistoryPrivacyManager.parseStub(displayBodyText)
+        } else {
+            null
+        }
+    }
 
     // Tailored corner radii for message grouping
     val bubbleShape = if (isOutgoing) {
@@ -122,6 +153,30 @@ fun NexaMessageBubble(
 
     val verticalPadding = if (isLastInGroup) 4.dp else 1.5.dp
 
+    if (message.messageType == MessageType.SYSTEM) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            NexaGlassSurface(
+                shape = RoundedCornerShape(16.dp),
+                surfaceColor = if (isDark) Color(0xEE1E2228) else Color(0xEEF1F3F4),
+                elevation = 1.dp
+            ) {
+                Text(
+                    text = message.plainTextContent,
+                    fontSize = (12f * scale).sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isDark) Color(0xFFE2E8F0) else Color(0xFF334155),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+        return
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -148,6 +203,50 @@ fun NexaMessageBubble(
                 Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
+                    // Group sender eyebrow: makes multi-sender conversations readable & clickable for filtering.
+                    if (!isOutgoing && senderLabel != null) {
+                        val senderAccent = remember(senderLabel) {
+                            val palette = listOf(
+                                Color(0xFF34D399), Color(0xFF38BDF8), Color(0xFFF472B6),
+                                Color(0xFFFBBF24), Color(0xFFA78BFA), Color(0xFFFB7185)
+                            )
+                            palette[(senderLabel.hashCode() and 0x7FFFFFFF) % palette.size]
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .padding(bottom = 3.dp)
+                                .then(
+                                    if (onSenderHeaderClick != null) {
+                                        Modifier.clickable(onClick = onSenderHeaderClick)
+                                    } else Modifier
+                                )
+                        ) {
+                            Text(
+                                text = senderLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = senderAccent
+                            )
+                            if (!effectiveBadgeTitle.isNullOrBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(senderAccent.copy(alpha = 0.18f))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = effectiveBadgeTitle,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = senderAccent
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Forwarded Eyebrow Tag
                     if (message.isForwarded) {
                         Text(
@@ -190,11 +289,12 @@ fun NexaMessageBubble(
                             TransportType.INTERNET -> MaterialTheme.colorScheme.primary
                         }
 
-                        val displayInfo = remember(originalQuotedMessage, message.replyToSenderNxId, message.replyToSnippet) {
+                        val displayInfo = remember(originalQuotedMessage, originalQuotedTransfer, message.replyToSenderNxId, message.replyToSnippet) {
                             QuotedMessageHelper.resolveDisplayInfo(
                                 originalMessage = originalQuotedMessage,
                                 fallbackSenderName = message.replyToSenderNxId,
-                                fallbackSnippet = message.replyToSnippet
+                                fallbackSnippet = message.replyToSnippet,
+                                originalTransfer = originalQuotedTransfer
                             )
                         }
 
@@ -216,8 +316,21 @@ fun NexaMessageBubble(
                             fontStyle = FontStyle.Italic,
                             fontSize = (14f * scale).sp
                         )
+                    } else if (expiredStub != null) {
+                        ExpiredMediaStubCard(
+                            stub = expiredStub,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else if (decodedPoll != null) {
+                        GroupPollCard(
+                            poll = decodedPoll,
+                            myNxId = myNxId,
+                            textColor = textColor,
+                            subColor = timeColor,
+                            onVote = { optIdx -> onVotePoll?.invoke(decodedPoll.pollId, optIdx) }
+                        )
                     } else if (message.messageType == MessageType.GIF || message.messageType == MessageType.MEME) {
-                        val mediaUri = message.plainTextContent.takeIf { it.startsWith("/") || it.startsWith("content://") || it.startsWith("file://") }
+                        val mediaUri = displayBodyText.takeIf { it.startsWith("/") || it.startsWith("content://") || it.startsWith("file://") }
                         if (mediaUri != null) {
                             AsyncImage(
                                 model = mediaUri,
@@ -235,22 +348,21 @@ fun NexaMessageBubble(
                                 fontSize = (15f * scale).sp,
                                 color = MaterialTheme.colorScheme.primary
                             )
-                            if (message.plainTextContent.isNotBlank() && !message.plainTextContent.startsWith("[")) {
+                            if (displayBodyText.isNotBlank() && !displayBodyText.startsWith("[")) {
                                 Spacer(modifier = Modifier.size(2.dp))
                                 Text(
-                                    text = message.plainTextContent,
+                                    text = displayBodyText,
                                     color = textColor,
                                     fontSize = (14f * scale).sp
                                 )
                             }
                         }
                     } else {
-                        Text(
-                            text = message.plainTextContent,
-                            color = textColor,
+                        SpoilerAwareMessageText(
+                            rawText = displayBodyText,
+                            textColor = textColor,
                             fontFamily = activeFontFamily,
-                            fontSize = (15f * scale).sp,
-                            lineHeight = (20f * scale).sp
+                            scale = scale
                         )
                     }
 
@@ -285,6 +397,16 @@ fun NexaMessageBubble(
                         if (isOutgoing) {
                             DeliveryStatusIndicator(status = message.status)
                         }
+                    }
+
+                    if (isOutgoing && message.status == MessageStatus.PENDING_ACCEPTANCE) {
+                        Spacer(modifier = Modifier.size(3.dp))
+                        Text(
+                            text = "Queued · Will deliver once accepted",
+                            fontSize = 10.sp,
+                            color = Color(0xFFF59E0B),
+                            modifier = Modifier.align(Alignment.End)
+                        )
                     }
                 }
             }
@@ -327,7 +449,8 @@ private fun DeliveryStatusIndicator(status: MessageStatus) {
     when (status) {
         MessageStatus.CREATED,
         MessageStatus.PENDING,
-        MessageStatus.QUEUED -> {
+        MessageStatus.QUEUED,
+        MessageStatus.PENDING_ACCEPTANCE -> {
             Icon(
                 painter = painterResource(id = R.drawable.ic_nexa_clock),
                 contentDescription = "Pending",

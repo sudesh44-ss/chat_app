@@ -60,6 +60,43 @@ data class StorageCategoryBreakdown(
 }
 
 /**
+ * Granular cache subcategories for Telegram-style selective Storage Usage cleanup.
+ * Does not delete user-accessible media in NEXA/ or encrypted databases.
+ */
+enum class SelectiveCacheCategory(val displayName: String, val colorHex: Long) {
+    DOCUMENTS("Documents", 0xFF10B981L),
+    STICKERS_EMOJI("Stickers & Emoji", 0xFFF59E0BL),
+    VIDEOS("Videos", 0xFFA855F7L),
+    MISCELLANEOUS("Miscellaneous", 0xFF38BDF8L),
+    OTHER("Other", 0xFFEC4899L)
+}
+
+/**
+ * Breakdown of cache bytes across the 5 selectable cleanup categories.
+ */
+data class SelectiveCacheBreakdown(
+    val categoryBytes: Map<SelectiveCacheCategory, Long> = SelectiveCacheCategory.entries.associateWith { 0L }
+) {
+    val totalCacheBytes: Long
+        get() = categoryBytes.values.sum()
+
+    fun bytesFor(category: SelectiveCacheCategory): Long = categoryBytes[category] ?: 0L
+
+    fun selectedTotalBytes(selected: Set<SelectiveCacheCategory>): Long =
+        selected.sumOf { categoryBytes[it] ?: 0L }
+}
+
+/**
+ * Result of non-destructive SQLCipher index cleanup / VACUUM operation.
+ */
+data class DatabaseVacuumResult(
+    val success: Boolean,
+    val bytesBefore: Long,
+    val bytesAfter: Long,
+    val bytesReclaimed: Long
+)
+
+/**
  * Result of a cache clear operation.
  */
 data class CacheClearResult(
@@ -299,6 +336,198 @@ class NexaStorageManager(
             totalAppBytes = totalBytes,
             nexaRootPath = nexaRootDir.absolutePath,
             isFolderAccessible = nexaRootDir.exists() && nexaRootDir.canWrite()
+        )
+    }
+
+    /**
+     * Resolves active cache directories (supporting customCacheDir for tests).
+     */
+    private fun resolveCacheDirs(): List<File> =
+        if (customCacheDir != null) {
+            listOf(customCacheDir)
+        } else {
+            listOfNotNull(context?.cacheDir, context?.externalCacheDir)
+        }
+
+    /**
+     * Resolves internal encrypted databases directory.
+     */
+    private fun resolveDatabasesDir(): File =
+        if (customDataDir != null) {
+            File(customDataDir, "databases")
+        } else {
+            File(context?.applicationInfo?.dataDir ?: "", "databases")
+        }
+
+    /**
+     * Classifies a file inside a cache directory into one of the 5 selective cleanup categories.
+     */
+    fun classifyCacheFile(file: File, cacheRoot: File): SelectiveCacheCategory {
+        val relPath = runCatching {
+            file.relativeTo(cacheRoot).path.lowercase(Locale.US)
+        }.getOrDefault(file.name.lowercase(Locale.US))
+        val ext = file.extension.lowercase(Locale.US)
+
+        return when {
+            relPath.startsWith("stickers") ||
+                relPath.contains("/stickers/") ||
+                relPath.contains("emoji") ||
+                ext in setOf("webp", "tgs", "lottie") -> SelectiveCacheCategory.STICKERS_EMOJI
+
+            relPath.startsWith("videos") ||
+                relPath.contains("/video") ||
+                ext in setOf("mp4", "mkv", "mov", "webm", "3gp", "avi") -> SelectiveCacheCategory.VIDEOS
+
+            relPath.startsWith("documents") ||
+                relPath.startsWith("docs") ||
+                relPath.contains("/doc") ||
+                ext in setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "zip", "apk") -> SelectiveCacheCategory.DOCUMENTS
+
+            relPath.startsWith("misc") ||
+                relPath.startsWith("thumbs") ||
+                relPath.startsWith("image_cache") ||
+                relPath.startsWith("coil") ||
+                relPath.startsWith("exo") ||
+                ext in setOf("tmp", "thumb", "jpg", "jpeg", "png", "gif") -> SelectiveCacheCategory.MISCELLANEOUS
+
+            else -> SelectiveCacheCategory.OTHER
+        }
+    }
+
+    /**
+     * Calculates byte sizes across Documents, Stickers & Emoji, Videos, Miscellaneous, and Other
+     * in the temporary cache directories.
+     */
+    suspend fun calculateSelectiveCacheBreakdown(): SelectiveCacheBreakdown = withContext(Dispatchers.IO) {
+        val counts = SelectiveCacheCategory.entries.associateWith { 0L }.toMutableMap()
+        for (dir in resolveCacheDirs()) {
+            if (!dir.exists()) continue
+            dir.walkTopDown().filter { it.isFile }.forEach { file ->
+                val cat = classifyCacheFile(file, dir)
+                counts[cat] = (counts[cat] ?: 0L) + file.length()
+            }
+        }
+        SelectiveCacheBreakdown(categoryBytes = counts.toMap())
+    }
+
+    /**
+     * Deletes ONLY cached files matching the checked categories. Never touches user media or databases.
+     */
+    suspend fun clearSelectedCacheCategories(
+        selectedCategories: Set<SelectiveCacheCategory>
+    ): CacheClearResult = withContext(Dispatchers.IO) {
+        if (selectedCategories.isEmpty()) {
+            return@withContext CacheClearResult(bytesCleared = 0L, filesDeletedCount = 0, success = true)
+        }
+        var deletedBytes = 0L
+        var deletedFiles = 0
+        for (dir in resolveCacheDirs()) {
+            if (!dir.exists()) continue
+            dir.walkTopDown()
+                .filter { it.isFile }
+                .toList()
+                .forEach { file ->
+                    val cat = classifyCacheFile(file, dir)
+                    if (cat in selectedCategories) {
+                        val size = file.length()
+                        if (file.delete()) {
+                            deletedBytes += size
+                            deletedFiles++
+                        }
+                    }
+                }
+            // Remove any leftover empty subdirectories under cacheDir
+            dir.walkBottomUp()
+                .filter { it.isDirectory && it != dir && (it.listFiles()?.isEmpty() == true) }
+                .forEach { it.delete() }
+        }
+        CacheClearResult(bytesCleared = deletedBytes, filesDeletedCount = deletedFiles, success = true)
+    }
+
+    /**
+     * Enforces Maximum Cache Size cap by evicting oldest temporary cache files (LRU by lastModified)
+     * until cache size is at or below maxBytes. Never deletes user media or SQLCipher DB files.
+     */
+    suspend fun trimCacheToMaxSize(maxBytes: Long): CacheClearResult = withContext(Dispatchers.IO) {
+        if (maxBytes <= 0L || maxBytes == Long.MAX_VALUE) {
+            return@withContext CacheClearResult(bytesCleared = 0L, filesDeletedCount = 0, success = true)
+        }
+        val allCacheFiles = resolveCacheDirs()
+            .filter { it.exists() }
+            .flatMap { dir -> dir.walkTopDown().filter { it.isFile }.toList() }
+            .sortedBy { it.lastModified() }
+
+        var totalBytes = allCacheFiles.sumOf { it.length() }
+        var deletedBytes = 0L
+        var deletedFiles = 0
+
+        for (file in allCacheFiles) {
+            if (totalBytes <= maxBytes) break
+            val size = file.length()
+            if (file.delete()) {
+                totalBytes -= size
+                deletedBytes += size
+                deletedFiles++
+            }
+        }
+        CacheClearResult(bytesCleared = deletedBytes, filesDeletedCount = deletedFiles, success = true)
+    }
+
+    /**
+     * Prunes temporary cache files older than retentionDurationMs (when >= 0).
+     */
+    suspend fun pruneExpiredCache(
+        retentionDurationMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): CacheClearResult = withContext(Dispatchers.IO) {
+        if (retentionDurationMs < 0L) {
+            return@withContext CacheClearResult(bytesCleared = 0L, filesDeletedCount = 0, success = true)
+        }
+        val cutoffMs = nowMs - retentionDurationMs
+        var deletedBytes = 0L
+        var deletedFiles = 0
+        for (dir in resolveCacheDirs()) {
+            if (!dir.exists()) continue
+            dir.walkTopDown().filter { it.isFile && it.lastModified() in 1L..cutoffMs }.toList().forEach { file ->
+                val size = file.length()
+                if (file.delete()) {
+                    deletedBytes += size
+                    deletedFiles++
+                }
+            }
+        }
+        CacheClearResult(bytesCleared = deletedBytes, filesDeletedCount = deletedFiles, success = true)
+    }
+
+    /**
+     * Compacts local database index/WAL overhead and runs optional SQLCipher VACUUM callback,
+     * preserving E2EE identity keys, contacts, and all encrypted messages.
+     */
+    suspend fun clearLocalDatabaseCache(
+        vacuumRunner: (() -> Unit)? = null
+    ): DatabaseVacuumResult = withContext(Dispatchers.IO) {
+        val dbDir = resolveDatabasesDir()
+        fun measureDbDir(): Long = if (dbDir.exists()) {
+            dbDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        } else 0L
+
+        val before = measureDbDir()
+        val success = runCatching {
+            vacuumRunner?.invoke()
+            // Clear safe temporary database journal/search index cache artifacts if present in cacheDir
+            for (dir in resolveCacheDirs()) {
+                val indexCache = File(dir, "db_search_index")
+                if (indexCache.exists()) {
+                    indexCache.deleteRecursively()
+                }
+            }
+        }.isSuccess
+        val after = measureDbDir()
+        DatabaseVacuumResult(
+            success = success,
+            bytesBefore = before,
+            bytesAfter = after,
+            bytesReclaimed = (before - after).coerceAtLeast(0L)
         )
     }
 

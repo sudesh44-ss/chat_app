@@ -37,7 +37,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nexa.app.data.remote.dto.DiscoveredUserDto
+import com.nexa.app.domain.repository.FollowRelationshipState
 import com.nexa.app.presentation.common.avatar.NexaAvatar
+import com.nexa.app.presentation.profile.components.NexaFollowActionButton
 
 /**
  * Modal dialog for discovering a NEXA user by exact NX-ID and initiating a connection request.
@@ -47,6 +49,9 @@ fun AddContactDialog(
     isPoWComputing: Boolean,
     isSearching: Boolean = false,
     discoveredUser: DiscoveredUserDto? = null,
+    followState: FollowRelationshipState? = null,
+    isFollowBusy: Boolean = false,
+    onFollowClick: ((DiscoveredUserDto) -> Unit)? = null,
     onDismiss: () -> Unit,
     onSearch: ((String) -> Unit)? = null,
     onSendRequest: (targetNxId: String, introMessage: String?) -> Unit
@@ -141,6 +146,15 @@ fun AddContactDialog(
                                         maxLines = 1
                                     )
                                 }
+                            }
+                            if (followState != null && onFollowClick != null) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                NexaFollowActionButton(
+                                    state = followState,
+                                    isBusy = isFollowBusy,
+                                    compact = true,
+                                    onClick = { onFollowClick(discoveredUser) }
+                                )
                             }
                         }
                     }

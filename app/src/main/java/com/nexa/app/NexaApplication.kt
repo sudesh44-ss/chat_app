@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import com.nexa.app.core.crypto.DoubleRatchetEngine
 import com.nexa.app.core.keystore.HardwareKeystoreVault
 import com.nexa.app.core.network.NetworkMonitor
+import com.nexa.app.core.transfer.NetworkHandoffPolicy
 import com.nexa.app.core.network.WebSocketManager
 import com.nexa.app.core.security.CryptoKeystoreManager
 import com.nexa.app.core.security.SecureStorage
@@ -75,6 +76,9 @@ class NexaApplication : Application() {
     lateinit var networkMonitor: NetworkMonitor
         private set
 
+    var networkReconnectFlushObserver: com.nexa.app.core.network.NetworkReconnectFlushObserver? = null
+        private set
+
     lateinit var dataSmsSender: NexaDataSmsSender
         private set
 
@@ -85,6 +89,12 @@ class NexaApplication : Application() {
         private set
 
     lateinit var chatRepository: ChatRepository
+
+    lateinit var groupApiService: com.nexa.app.data.remote.api.GroupApiService
+        private set
+
+    lateinit var groupSyncRepository: com.nexa.app.data.repository.GroupSyncRepository
+        private set
 
     /** Module 3: encrypted SMS fallback (independent transport, zero SMS permissions). */
     lateinit var smsFallbackRepository: com.nexa.app.domain.repository.SmsFallbackRepository
@@ -150,6 +160,9 @@ class NexaApplication : Application() {
     lateinit var pushManager: com.nexa.app.data.remote.push.NexaPushManager
         private set
 
+    lateinit var backgroundSyncManager: com.nexa.app.core.sync.NexaBackgroundSyncManager
+        private set
+
     lateinit var secureMessageRepository: SecureMessageRepository
         private set
 
@@ -183,6 +196,15 @@ class NexaApplication : Application() {
     lateinit var statusRepository: com.nexa.app.domain.repository.StatusRepository
         private set
 
+    lateinit var followRepository: com.nexa.app.domain.repository.FollowRepository
+        private set
+
+    lateinit var unfollowResetManager: com.nexa.app.data.repository.UnfollowResetManager
+        private set
+
+    lateinit var unifiedConnectionRequestManager: com.nexa.app.domain.manager.UnifiedConnectionRequestManager
+        private set
+
     lateinit var googleCodeScannerEngine: com.nexa.app.data.remote.scanner.GoogleCodeScannerEngine
         private set
 
@@ -201,11 +223,43 @@ class NexaApplication : Application() {
     lateinit var mediaAutoReceivePrefs: com.nexa.app.data.local.preferences.MediaAutoReceivePreferences
         private set
 
+    lateinit var storageAndDataPrefs: com.nexa.app.data.local.preferences.StorageAndDataPreferences
+        private set
+
     lateinit var chatPrivacyPrefs: com.nexa.app.data.local.preferences.ChatPrivacyPrefs
         private set
 
     lateinit var conversationPrefs: com.nexa.app.data.local.preferences.ConversationPreferences
         private set
+
+    /** Local storage for WhatsApp-style group event cards and their RSVP tallies. */
+    lateinit var groupEventStore: com.nexa.app.core.group.events.GroupEventStore
+        private set
+
+    lateinit var groupPowerStore: com.nexa.app.core.group.power.GroupPowerStore
+        private set
+
+    lateinit var groupInviteRequestStore: com.nexa.app.core.group.privacy.GroupInviteRequestStore
+        private set
+
+    lateinit var status24hVaultManager: com.nexa.app.core.status.Status24hVaultManager
+        private set
+
+    lateinit var groupExpenseLedger: com.nexa.app.core.group.nexa.GroupExpenseLedger
+        private set
+
+    lateinit var groupChecklistStore: com.nexa.app.core.group.nexa.GroupChecklistStore
+        private set
+
+    lateinit var groupDataCap: com.nexa.app.core.group.nexa.GroupDataCapStore
+        private set
+
+    lateinit var groupBurnTracker: com.nexa.app.core.group.nexa.GroupBurnAfterReadingTracker
+        private set
+
+    val groupPersonaOverrides = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    val groupConsensusSignatures = java.util.concurrent.ConcurrentHashMap<String, MutableList<com.nexa.app.core.group.nexa.ConsensusSignature>>()
 
     lateinit var mediaProcessingRepository: com.nexa.app.domain.repository.MediaProcessingRepository
         private set
@@ -268,6 +322,9 @@ class NexaApplication : Application() {
         private set
 
     lateinit var soundManager: com.nexa.app.core.sound.NexaSoundManager
+        private set
+
+    lateinit var notificationPreferencesRepository: com.nexa.app.data.repository.NotificationPreferencesRepository
         private set
 
     lateinit var appearancePrefs: com.nexa.app.data.local.preferences.AppearancePreferences
@@ -368,8 +425,33 @@ class NexaApplication : Application() {
         }
         networkMonitor = NetworkMonitor(this)
 
+        // 5b. IP / interface handover (Wi-Fi <-> 5G, tower switch, VPN toggle): the old socket is pinned
+        // to a dead local IP, so drop it instantly and re-authenticate by permanent NX-ID + signed token.
+        CoroutineScope(Dispatchers.IO).launch {
+            networkMonitor.networkChangeEvents.collect { event ->
+                if (NetworkHandoffPolicy.isHandover(event.linkChange) && ::webSocketManager.isInitialized) {
+                    Log.i(
+                        "NexaApp",
+                        "Network handover ${event.linkChange} (iface=${event.linkSnapshot?.interfaceName}, " +
+                            "addresses=${event.linkSnapshot?.ipAddresses?.size ?: 0}) - rebinding WebSocket"
+                    )
+                    runCatching { webSocketManager.handleNetworkHandover(event.linkChange.name.lowercase()) }
+                }
+            }
+        }
+
         // 6. Initialize Data SMS Sender for Port 8901 binary transmission
-        dataSmsSender = NexaDataSmsSender(this)
+        dataSmsSender = NexaDataSmsSender(
+            this,
+            // Scenario 24: honoured only when READ_PHONE_STATE is granted; otherwise empty -> the
+            // sender keeps using the system default SIM (zero-permission design preserved).
+            subscriptionIdsProvider = {
+                com.nexa.app.core.sms.SmsSimEnumerator.activeSubscriptionIds(this)
+            },
+            preferredSubscriptionIdProvider = {
+                com.nexa.app.core.sms.SmsSimEnumerator.defaultSmsSubscriptionId(this)
+            }
+        )
 
         // 7. Initialize DTN Opportunistic Cloud Bridge & Mesh Repository
         dtnRelayApi = DtnRelayApiImpl()
@@ -389,32 +471,68 @@ class NexaApplication : Application() {
         doubleRatchetEngine = DoubleRatchetEngine(
             ratchetDao = database.ratchetDao(),
             identityKeyPairProvider = {
-                val prefs = getSharedPreferences("nexa_handshake_keys", android.content.Context.MODE_PRIVATE)
-                val privEncHex = prefs.getString("dh_priv_enc", null)
-                val privIvHex = prefs.getString("dh_priv_iv", null)
-                val pubHex = prefs.getString("dh_pub", null)
-                if (!privEncHex.isNullOrBlank() && !privIvHex.isNullOrBlank() && !pubHex.isNullOrBlank()) {
-                    try {
-                        val decryptedPriv = keystoreManager.decryptWithMasterKey(
-                            hexToBytes(privIvHex),
-                            hexToBytes(privEncHex)
-                        )
-                        Pair(decryptedPriv, hexToBytes(pubHex))
-                    } catch (e: Exception) {
+                try {
+                    val dhKeys = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
+                    val decryptedPriv = keystoreManager.decryptWithMasterKey(
+                        dhKeys.iv,
+                        dhKeys.encryptedPrivateKey
+                    )
+                    Pair(decryptedPriv, hexToBytes(dhKeys.publicKeyHex))
+                } catch (e: Exception) {
+                    val prefs = getSharedPreferences("nexa_handshake_keys", android.content.Context.MODE_PRIVATE)
+                    val privEncHex = prefs.getString("dh_priv_enc", null)
+                    val privIvHex = prefs.getString("dh_priv_iv", null)
+                    val pubHex = prefs.getString("dh_pub", null)
+                    if (!privEncHex.isNullOrBlank() && !privIvHex.isNullOrBlank() && !pubHex.isNullOrBlank()) {
+                        runCatching {
+                            val decryptedPriv = keystoreManager.decryptWithMasterKey(
+                                hexToBytes(privIvHex),
+                                hexToBytes(privEncHex)
+                            )
+                            Pair(decryptedPriv, hexToBytes(pubHex))
+                        }.getOrNull()
+                    } else {
                         null
                     }
-                } else {
-                    null
                 }
             }
         )
 
-        // 8b. Register active pairwise rotating routing tokens upon WebSocket authentication (Phase C)
+        // 8b. Register active pairwise rotating routing tokens & 25s presence heartbeat upon WS auth
+        webSocketManager.presenceHeartbeatFactory = {
+            val myNxId = secureStorage.getActiveNxId()
+            if (myNxId.isNullOrBlank()) null
+            else {
+                val allowed = chatPrivacyPrefs.isReciprocityAllowedForOnlineAndLastSeen
+                val st = if (allowed) com.nexa.app.core.proto.PresenceStatus.PRESENCE_ONLINE else com.nexa.app.core.proto.PresenceStatus.PRESENCE_HIDDEN
+                val now = System.currentTimeMillis()
+                com.nexa.app.core.proto.NexaWirePacket(
+                    packetId = "hb_${java.util.UUID.randomUUID()}",
+                    type = com.nexa.app.core.proto.PacketType.PACKET_PRESENCE,
+                    senderNxId = myNxId,
+                    recipientNxId = "SERVER",
+                    timestamp = now,
+                    presence = com.nexa.app.core.proto.PresencePayload(
+                        nxId = myNxId,
+                        status = st,
+                        timestamp = now,
+                        offlineMode = chatPrivacyPrefs.offlineStatusMode.wireValue
+                    )
+                )
+            }
+        }
         webSocketManager.setOnAuthenticatedListener {
             CoroutineScope(Dispatchers.IO).launch {
                 val user = database.userDao().getLocalProfile() ?: return@launch
                 val myNxId = user.nxId
                 val contacts = database.contactDao().getAllContacts().firstOrNull() ?: emptyList()
+                // Immediately refresh live green-dot presence for accepted peers on WS connect
+                contacts.filter {
+                    it.status == com.nexa.app.data.local.entity.ContactStatus.MUTUAL_FRIEND ||
+                        it.status == com.nexa.app.data.local.entity.ContactStatus.CONTACT_VERIFIED
+                }.forEach { c ->
+                    runCatching { chatRepository.queryPeerPresence(c.nxId) }
+                }
                 if (contacts.isNotEmpty()) {
                     try {
                         val dhKeys = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
@@ -445,8 +563,21 @@ class NexaApplication : Application() {
         notificationPrefs = com.nexa.app.data.local.preferences.NotificationPrefs(this)
         com.nexa.app.core.notification.NexaNotificationChannelManager.createAllNotificationChannels(this)
         soundPreferences = com.nexa.app.data.local.preferences.SoundPreferences(this)
-        soundManager = com.nexa.app.core.sound.NexaSoundManager(this, soundPreferences)
+        notificationPreferencesRepository = com.nexa.app.data.repository.NotificationPreferencesRepository(
+            notificationPrefs = notificationPrefs,
+            soundPreferences = soundPreferences
+        )
+        soundManager = com.nexa.app.core.sound.NexaSoundManager(this, soundPreferences, notificationPrefs)
         conversationPrefs = com.nexa.app.data.local.preferences.ConversationPreferences(this)
+        groupEventStore = com.nexa.app.core.group.events.GroupEventStore(this)
+        groupPowerStore = com.nexa.app.core.group.power.GroupPowerStore.getInstance(this)
+        groupInviteRequestStore = com.nexa.app.core.group.privacy.GroupInviteRequestStore.getInstance(this)
+        status24hVaultManager = com.nexa.app.core.status.Status24hVaultManager(this)
+        groupExpenseLedger = com.nexa.app.core.group.nexa.GroupExpenseLedger()
+        groupChecklistStore = com.nexa.app.core.group.nexa.GroupChecklistStore()
+        groupDataCap = com.nexa.app.core.group.nexa.GroupDataCapStore()
+        groupBurnTracker = com.nexa.app.core.group.nexa.GroupBurnAfterReadingTracker()
+        com.nexa.app.core.status.StatusExpiryCleanupWorker.schedule(this)
         notificationDispatcher = com.nexa.app.core.notification.NexaNotificationDispatcher(
             this,
             notificationPrefs,
@@ -461,6 +592,10 @@ class NexaApplication : Application() {
         pendingForwardStateStore = com.nexa.app.core.forwarding.PendingForwardStateStore(this)
 
         chatPrivacyPrefs = com.nexa.app.data.local.preferences.ChatPrivacyPrefs(this)
+        val clearChatUseCase = com.nexa.app.domain.usecase.ClearChatUseCase(
+            purgeDao = database.unfollowPurgeDao(),
+            chatDao = database.chatDao()
+        )
         chatRepository = ChatRepositoryImpl(
             messageDao = database.messageDao(),
             chatDao = database.chatDao(),
@@ -480,8 +615,13 @@ class NexaApplication : Application() {
             messageAttachmentDao = database.messageAttachmentDao(),
             conversationPreferences = conversationPrefs,
             outboxQueueManager = chatOutboxQueueManager,
-            incomingReorderBuffer = incomingSequenceReorderBuffer
+            incomingReorderBuffer = incomingSequenceReorderBuffer,
+            fileTransferDao = database.fileTransferDao(),
+            clearChatUseCase = clearChatUseCase
         )
+        (chatRepository as? ChatRepositoryImpl)?.onOutboxEnqueuedOffline = {
+            com.nexa.app.core.network.OutboxReconnectFlushWorker.schedule(this)
+        }
 
         // 10b. Initialize Universal Multi-Transport Ingestion Pipeline
         universalTransportIngest = NexaUniversalTransportIngest(
@@ -553,7 +693,16 @@ class NexaApplication : Application() {
             incomingReorderBuffer = incomingSequenceReorderBuffer
         )
         universalTransportIngest.outboxQueueManager = chatOutboxQueueManager
-        (chatRepository as? ChatRepositoryImpl)?.universalTransportIngest = universalTransportIngest
+        universalTransportIngest.messageStatusDao = database.messageStatusDao()
+        universalTransportIngest.fileTransferDao = database.fileTransferDao()
+        (chatRepository as? ChatRepositoryImpl)?.apply {
+            this.universalTransportIngest = this@NexaApplication.universalTransportIngest
+            this.chatMemberDao = database.chatMemberDao()
+            // Automatic key resync on MAC failure (peer reinstall / new device).
+            this.universalTransportIngest?.onDecryptionFailure = { peerNxId ->
+                handleDecryptionFailure(peerNxId)
+            }
+        }
 
         // 10c. Module 3 — Encrypted SMS fallback transport
         // Independent SMS session keys (Keystore-wrapped), NX1 protocol, SQLCipher persistence.
@@ -583,7 +732,12 @@ class NexaApplication : Application() {
             assembler = com.nexa.app.core.sms.nx1.SmsMultipartAssembler(smsPartStore),
             internetAvailable = { networkMonitor.isOnline.value },
             meshAvailable = { false },
-            smsCapable = { com.nexa.app.data.remote.sms.SmsComposerLauncher.isSmsCapable(this) }
+            smsCapable = { com.nexa.app.data.remote.sms.SmsComposerLauncher.isSmsCapable(this) },
+            // Privacy gate: SMS is only allowed when the number is saved in the device address
+            // book or explicitly shared by the peer (never when it is hidden behind QR / NX-ID).
+            deviceContactsProvider = {
+                contactRepository.loadDeviceContacts().getOrNull().orEmpty()
+            }
         )
         smsFallbackRepository = smsFallbackRepo
         universalTransportIngest.smsProvisioningHandler = { peerNxId, peerPublicKeyHex ->
@@ -592,6 +746,7 @@ class NexaApplication : Application() {
         (chatRepository as? ChatRepositoryImpl)?.smsProvisioningPublicKeyProvider = {
             smsFallbackRepo.localProvisioningPublicKey()
         }
+        (chatRepository as? ChatRepositoryImpl)?.smsFallbackRepository = smsFallbackRepo
         scheduledMessageManager = com.nexa.app.data.manager.ScheduledMessageManagerImpl(
             context = this,
             scheduledMessageDao = database.scheduledMessageDao(),
@@ -625,8 +780,58 @@ class NexaApplication : Application() {
             networkMonitor = networkMonitor,
             r2FallbackService = r2MediaFallbackService,
             outboxQueueManager = chatOutboxQueueManager,
-            incomingReorderBuffer = incomingSequenceReorderBuffer
-        )
+            incomingReorderBuffer = incomingSequenceReorderBuffer,
+            presenceRepository = com.nexa.app.core.presence.DefaultPresenceRepository.getInstance(),
+            dtnRepository = dtnRepository
+        ).also { repo ->
+            repo.onOfflineTransferQueued = {
+                com.nexa.app.core.network.OutboxReconnectFlushWorker.schedule(this)
+            }
+            repo.deliveryAckSender = { transferId, peerNxId ->
+                val myNxId = secureStorage.getActiveNxId() ?: "NX-ANONYMOUS"
+                val ackPacket = com.nexa.app.core.proto.NexaWirePacket(
+                    packetId = java.util.UUID.randomUUID().toString(),
+                    type = com.nexa.app.core.proto.PacketType.PACKET_ACK,
+                    senderNxId = myNxId,
+                    recipientNxId = peerNxId,
+                    timestamp = System.currentTimeMillis(),
+                    ack = com.nexa.app.core.proto.DeliveryAckPayload(
+                        originalPacketId = "transfer_$transferId",
+                        recipientNxId = myNxId,
+                        timestamp = System.currentTimeMillis(),
+                        status = com.nexa.app.core.proto.AckStatus.ACK_DEVICE_DELIVERED
+                    )
+                )
+                webSocketManager.sendPacket(ackPacket)
+            }
+            repo.r2RelayPacketSender = { peerNxId, payloadJson ->
+                val myNxId = secureStorage.getActiveNxId() ?: "NX-ANONYMOUS"
+                val contact = database.contactDao().getContact(peerNxId)
+                val pubBytes = contact?.publicKeyHex?.takeIf { it.length == 64 }?.let { hexToBytes(it) }
+                val env = doubleRatchetEngine.ratchetEncrypt(peerNxId, payloadJson.toByteArray(Charsets.UTF_8), pubBytes)
+                val wirePacket = com.nexa.app.core.proto.NexaWirePacket(
+                    packetId = java.util.UUID.randomUUID().toString(),
+                    type = com.nexa.app.core.proto.PacketType.PACKET_MESSAGE,
+                    senderNxId = myNxId,
+                    recipientNxId = peerNxId,
+                    timestamp = System.currentTimeMillis(),
+                    message = env.toProtobufPayload()
+                )
+                webSocketManager.sendPacket(wirePacket)
+            }
+            universalTransportIngest.r2FallbackPayloadHandler = { senderNxId, payloadJson ->
+                repo.handleIncomingR2FallbackPayload(payloadJson, senderNxId)
+            }
+        }
+
+        // Start unified offline-to-online FIFO reconnect flush observer
+        networkReconnectFlushObserver = com.nexa.app.core.network.NetworkReconnectFlushObserver(
+            context = this,
+            webSocketManager = webSocketManager,
+            flushMessages = { chatRepository.drainOutboxQueue() },
+            flushMediaTransfers = { (p2pTransferRepository as? P2PTransferRepositoryImpl)?.flushQueuedOfflineTransfers() ?: 0 },
+            scheduleBackgroundFallback = { com.nexa.app.core.network.OutboxReconnectFlushWorker.schedule(this) }
+        ).also { it.start() }
 
         // Initialize E2EE Audio & Video Call Manager
         callManager = com.nexa.app.core.calling.CallManager(
@@ -708,6 +913,9 @@ class NexaApplication : Application() {
 
         // 13. Initialize Contact Discovery & Anti-Spam Handshake Subsystem
         handshakeApi = com.nexa.app.data.remote.api.HandshakeApiImpl()
+        activityNotificationRepository = com.nexa.app.data.repository.ActivityNotificationRepositoryImpl(
+            dao = database.activityNotificationDao()
+        )
         contactRepository = com.nexa.app.data.repository.ContactRepositoryImpl(
             context = this,
             contactDao = database.contactDao(),
@@ -715,22 +923,233 @@ class NexaApplication : Application() {
             handshakeApi = handshakeApi,
             secureStorage = secureStorage,
             keystoreManager = keystoreManager,
-            doubleRatchetEngine = doubleRatchetEngine
+            doubleRatchetEngine = doubleRatchetEngine,
+            userDao = database.userDao(),
+            notificationDispatcher = notificationDispatcher,
+            activityNotificationRepository = activityNotificationRepository
+        )
+        (chatRepository as? com.nexa.app.data.repository.ChatRepositoryImpl)?.peerKeyRefresher = { peerNxId ->
+            contactRepository.refreshPeerPublicKey(peerNxId)
+        }
+        followRepository = com.nexa.app.data.repository.FollowRepositoryImpl(
+            followDao = database.followDao(),
+            secureStorage = secureStorage,
+            chatPrivacyPrefs = chatPrivacyPrefs,
+            activityNotificationDao = database.activityNotificationDao()
+        )
+        unifiedConnectionRequestManager = com.nexa.app.domain.manager.UnifiedConnectionRequestManager(
+            contactRepository = contactRepository,
+            followRepository = followRepository,
+            activityNotificationRepository = activityNotificationRepository,
+            ioDispatcher = Dispatchers.IO,
+            chatRepository = chatRepository
+        )
+        (contactRepository as? com.nexa.app.data.repository.ContactRepositoryImpl)?.onConnectionAcceptedEvent = { peerNxId, peerName, isSelfAccepting ->
+            unifiedConnectionRequestManager.recordAcceptedEvent(
+                peerNxId = peerNxId,
+                peerDisplayName = peerName,
+                isSelfAccepting = isSelfAccepting
+            )
+        }
+        (contactRepository as? com.nexa.app.data.repository.ContactRepositoryImpl)?.onPeerAcceptedDrainOutbox = {
+            chatRepository.drainOutboxQueue()
+        }
+        unfollowResetManager = com.nexa.app.data.repository.UnfollowResetManager(
+            purgeDao = database.unfollowPurgeDao(),
+            followRepository = followRepository,
+            clearChatUseCase = com.nexa.app.domain.usecase.ClearChatUseCase(
+                purgeDao = database.unfollowPurgeDao(),
+                chatDao = null
+            )
         )
         statusRepository = com.nexa.app.data.repository.StatusRepositoryImpl(
             statusUpdateDao = database.statusUpdateDao(),
             statusViewDao = database.statusViewDao(),
             userDao = database.userDao(),
-            contactDao = database.contactDao()
+            contactDao = database.contactDao(),
+            followDao = database.followDao(),
+            statusVaultManager = status24hVaultManager
         )
-        activityNotificationRepository = com.nexa.app.data.repository.ActivityNotificationRepositoryImpl(
-            dao = database.activityNotificationDao()
+        groupApiService = com.nexa.app.data.remote.api.GroupApiServiceImpl()
+        // Group read watermarks: receivers report their high-watermark so senders see X/N counts.
+        (chatRepository as? ChatRepositoryImpl)?.groupApiService = groupApiService
+        groupSyncRepository = com.nexa.app.data.repository.GroupSyncRepository(
+            groupApiService = groupApiService,
+            chatDao = database.chatDao(),
+            chatMemberDao = database.chatMemberDao(),
+            contactDao = database.contactDao(),
+            userDao = database.userDao(),
+            messageDao = database.messageDao(),
+            secureStorage = secureStorage,
+            activityNotificationRepository = activityNotificationRepository,
+            groupPowerStore = groupPowerStore,
+            groupInviteRequestStore = groupInviteRequestStore
         )
+
+        // Single-upload group media: register the R2 object once so the backend can enforce the
+        // 20-day TTL and delete it after the last active member has downloaded it.
+        (p2pTransferRepository as? com.nexa.app.data.repository.P2PTransferRepositoryImpl)?.apply {
+            groupMediaRegistrar = { groupId, objectId, sha256, category, sentAt ->
+                groupSyncRepository.registerGroupMediaRemote(
+                    groupId = groupId,
+                    objectId = objectId,
+                    sha256 = sha256,
+                    mediaCategory = com.nexa.app.core.group.GroupMediaCategory.fromWire(category),
+                    sentAt = sentAt
+                )
+            }
+            groupMediaDownloadConfirmer = { groupId, objectId ->
+                groupSyncRepository.confirmGroupMediaDownloadRemote(groupId, objectId)
+            }
+            // Scenario 35: a blocked peer is never used as a group P2P seeder.
+            isPeerBlocked = { nxId -> contactRepository.isUserBlocked(nxId) }
+            // Scenario 3: after the 20-day buffer, pull from any online member that already has it.
+            groupMediaSeederLookup = { groupId, transferId ->
+                groupSyncRepository
+                    .resolveGroupMediaSeeders(groupId = groupId, transferId = transferId)
+                    .getOrNull()
+                    ?.seeders
+                    .orEmpty()
+            }
+        }
+        backgroundSyncManager = com.nexa.app.core.sync.NexaBackgroundSyncManager(
+            secureStorage = secureStorage,
+            webSocketManager = webSocketManager,
+            chatRepository = chatRepository,
+            universalTransportIngest = universalTransportIngest,
+            contactRepository = contactRepository,
+            extraSyncHook = { runCatching { groupSyncRepository.syncMyGroupsFromBackend() } }
+        )
+        networkReconnectFlushObserver?.onValidatedNetworkHook = { reason ->
+            backgroundSyncManager.onValidatedNetworkAvailable(reason)
+        }
+
+        // Real-time WebSocket JSON event ingestion (connections + groups) & post-auth pull sync
+        CoroutineScope(Dispatchers.IO).launch {
+            webSocketManager.realtimeEvents.collect { evt ->
+                runCatching {
+                    when (evt.type) {
+                        "CONNECTION_REQUEST_RECEIVED",
+                        "PACKET_CONNECTION_REQUEST",
+                        "CONNECTION_REQUEST_ACCEPTED",
+                        "PACKET_CONNECTION_ACCEPTED",
+                        "CONNECTION_REQUEST_REJECTED",
+                        "CONNECTION_REQUEST_CANCELLED",
+                        "PACKET_CONNECTION_CANCELLED",
+                        "CONNECTION_ESTABLISHED" -> {
+                            (contactRepository as? com.nexa.app.data.repository.ContactRepositoryImpl)
+                                ?.handleRealtimeConnectionEvent(evt.type, evt.payloadJson)
+                        }
+                        "GROUP_CREATED", "ADDED_TO_GROUP", "GROUP_UPDATED",
+                        "GROUP_MEMBER_REMOVED", "GROUP_MEMBER_LEFT", "GROUP_LEFT",
+                        "GROUP_MEMBERS_APPROVED", "GROUP_ROLE_CHANGED",
+                        "GROUP_INVITE_REQUEST", "GROUP_PERSONA_UPDATED" -> {
+                            groupSyncRepository.handleRealtimeEvent(evt.type, evt.payloadJson)
+                        }
+                        "PACKET_STATUS_VIEWED_ACK" -> {
+                            val json = runCatching { org.json.JSONObject(evt.payloadJson) }.getOrNull()
+                            val sid = json?.optString("status_id").orEmpty()
+                            val viewer = json?.optString("viewer_nx_id").orEmpty()
+                            if (sid.isNotBlank() && viewer.isNotBlank()) {
+                                statusRepository.recordPeerStatusView(sid, viewer)
+                            }
+                        }
+                        "PACKET_STATUS_REVOKE" -> {
+                            val json = runCatching { org.json.JSONObject(evt.payloadJson) }.getOrNull()
+                            val sid = json?.optString("status_id").orEmpty()
+                            val gid = json?.optString("group_id").orEmpty()
+                            if (sid.isNotBlank()) {
+                                statusRepository.deleteStatus(sid)
+                                if (gid.isNotBlank()) {
+                                    com.nexa.app.core.group.GroupStatusManager.getInstance()
+                                        .revokeGroupStatus(gid, sid, "", isAdmin = true)
+                                }
+                            }
+                        }
+                        "FOLLOW_CREATED",
+                        "FOLLOW_REQUEST_RECEIVED",
+                        "FOLLOW_REQUEST_ACCEPTED",
+                        "FOLLOW_REMOVED" -> {
+                            followRepository.handleRealtimeFollowEvent(evt.type, evt.payloadJson)
+                        }
+                        "ERR_CONNECTION_PENDING" -> {
+                            val json = runCatching { org.json.JSONObject(evt.payloadJson) }.getOrNull()
+                            val packetId = json?.optString("packet_id").orEmpty()
+                            val recipientNxId = json?.optString("recipient_nx_id").orEmpty()
+                            (chatRepository as? com.nexa.app.data.repository.ChatRepositoryImpl)
+                                ?.handleConnectionPendingRejection(packetId, recipientNxId)
+                        }
+                        "PACKET_PRESENCE_UPDATE" -> {
+                            val json = runCatching { org.json.JSONObject(evt.payloadJson) }.getOrNull()
+                            val peerNxId = json?.optString("nx_id").orEmpty()
+                            if (peerNxId.isNotBlank()) {
+                                val statusStr = json?.optString("status").orEmpty()
+                                val isHidden = statusStr.equals("HIDDEN", ignoreCase = true)
+                                val isOnline = !isHidden && (json?.optBoolean("is_online", false) == true || statusStr.equals("ONLINE", ignoreCase = true))
+                                val offlineMode = com.nexa.app.core.presence.OfflineStatusMode.fromWireValue(json?.optInt("offline_mode", 0) ?: 0)
+                                val hasLastSeenMs = json?.has("last_seen_ms") == true
+                                val ts = when {
+                                    isHidden -> 0L
+                                    hasLastSeenMs -> json?.optLong("last_seen_ms", 0L) ?: 0L
+                                    isOnline -> System.currentTimeMillis()
+                                    else -> 0L
+                                }
+                                com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().updatePeerPresence(
+                                    peerNxId = peerNxId,
+                                    isOnline = isOnline,
+                                    offlineMode = offlineMode,
+                                    showOnlineStatus = !isHidden,
+                                    timestamp = ts
+                                )
+                                (chatRepository as? com.nexa.app.data.repository.ChatRepositoryImpl)
+                                    ?.notifyPresenceUpdate(peerNxId, isOnline)
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Error handling realtime event ${evt.type}: ${err.message}")
+                }
+            }
+        }
+        webSocketManager.addOnAuthenticatedListener {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    val myNxId = secureStorage.getActiveNxId() ?: database.userDao().getLocalProfile()?.nxId
+                    if (!myNxId.isNullOrBlank()) {
+                        val signKeys = keystoreManager.getOrCreateIdentityKeyPair(secureStorage)
+                        val dhKeys = keystoreManager.getOrCreateDhIdentityKeyPair(secureStorage)
+                        val spkSigHex = keystoreManager.withDecryptedPrivateKey(signKeys) { signPriv ->
+                            com.nexa.app.core.crypto.Ed25519Signer.sign(
+                                hexToBytes(dhKeys.publicKeyHex),
+                                signPriv
+                            ).joinToString("") { "%02x".format(it) }
+                        }
+                        handshakeApi.registerPrekeyBundle(
+                            com.nexa.app.core.crypto.PrekeyBundle(
+                                nxId = myNxId,
+                                deviceId = secureStorage.getOrCreateDeviceId(),
+                                identityKeyHex = dhKeys.publicKeyHex,
+                                signingKeyHex = signKeys.publicKeyHex,
+                                signedPrekeyHex = dhKeys.publicKeyHex,
+                                signedPrekeySignatureHex = spkSigHex
+                            )
+                        )
+                    }
+                }
+                runCatching { unifiedConnectionRequestManager.flushOfflineQueue() }
+                runCatching { contactRepository.syncPendingRequests() }
+                runCatching { groupSyncRepository.syncMyGroupsFromBackend() }
+                runCatching { followRepository.syncMyFollowGraph() }
+                runCatching { followRepository.syncMyFollowPolicy() }
+                runCatching { backgroundSyncManager.syncNow("ws_authenticated") }
+            }
+        }
 
         try {
             com.nexa.app.data.remote.worker.RequestSyncWorker.schedulePeriodicSync(this)
+            com.nexa.app.core.sync.NexaMailboxSyncWorker.schedulePeriodicSync(this)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to schedule request sync worker", e)
+            Log.w(TAG, "Failed to schedule sync workers", e)
         }
 
         // 14. Initialize Instant Cryptographic QR Contact Exchange & Day-0 Handshake Subsystem
@@ -751,6 +1170,14 @@ class NexaApplication : Application() {
         videoCompressionEngine = com.nexa.app.core.media.VideoCompressionEngine(this)
         mediaPrefs = com.nexa.app.data.local.preferences.MediaPrefs(this)
         mediaAutoReceivePrefs = com.nexa.app.data.local.preferences.MediaAutoReceivePreferences(this)
+        storageAndDataPrefs = com.nexa.app.data.local.preferences.StorageAndDataPreferences(this)
+        callManager.audioBitrateProvider = {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val isCellular = caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
+            val isRoaming = caps != null && !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+            storageAndDataPrefs.resolveCurrentOpusBitrate(isCellular = isCellular, isRoaming = isRoaming)
+        }
         mediaProcessingRepository = com.nexa.app.data.repository.MediaProcessingRepositoryImpl(
             context = this,
             compressionEngine = videoCompressionEngine
@@ -860,6 +1287,39 @@ class NexaApplication : Application() {
         )
 
         instance = this
+
+        // Keep WebSocket & offline mailbox sync alive across backgrounding & Recents transitions
+        var startedActivityCount = 0
+        registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
+            override fun onActivityStarted(activity: android.app.Activity) {
+                if (startedActivityCount == 0) {
+                    if (!secureStorage.getActiveNxId().isNullOrBlank()) {
+                        runCatching { chatRepository.startConnection() }
+                        backgroundSyncManager.onAppForegrounded()
+                        runCatching {
+                            startService(android.content.Intent(this@NexaApplication, com.nexa.app.core.sync.NexaSyncService::class.java))
+                        }
+                    }
+                }
+                startedActivityCount++
+            }
+            override fun onActivityResumed(activity: android.app.Activity) {}
+            override fun onActivityPaused(activity: android.app.Activity) {}
+            override fun onActivityStopped(activity: android.app.Activity) {
+                startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
+            }
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
+
+        if (!activeNxId.isNullOrBlank()) {
+            runCatching { chatRepository.startConnection() }
+            runCatching {
+                startService(android.content.Intent(this, com.nexa.app.core.sync.NexaSyncService::class.java))
+            }
+            backgroundSyncManager.onAppForegrounded()
+        }
 
         // Apply Nearby Discovery opt-in across process restarts. Discovery stays OFF by default.
         if (nearbyMeshPrefs.state.value.nearbyDiscoveryEnabled) {

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -625,14 +626,30 @@ func TestWireMessageRoutingAuthorization(t *testing.T) {
 	}
 	rawMsg, _ := msgPacket.Encode()
 
-	// 1. When NOT connected: packet must be dropped (Bob receives nothing, Alice receives no server ack)
+	// 1. When NOT connected: Bob receives nothing, Alice receives ERR_CONNECTION_PENDING (never ACK_SERVER_RECEIVED)
 	hub.RouteDecodedPacket(aliceSession, msgPacket, rawMsg)
 
 	select {
 	case <-bobSession.Send:
 		t.Fatal("Bob should NOT receive message when not connected with Alice")
 	default:
-		// Passed: dropped
+		// Passed: blocked from delivery
+	}
+
+	select {
+	case rawNotice := <-aliceSession.Send:
+		var notice struct {
+			Type    string            `json:"type"`
+			Payload map[string]string `json:"payload"`
+		}
+		if jsonErr := json.Unmarshal(rawNotice, &notice); jsonErr != nil || notice.Type != "ERR_CONNECTION_PENDING" {
+			t.Fatalf("Alice should receive ERR_CONNECTION_PENDING instead of ACK, got: %s", string(rawNotice))
+		}
+		if notice.Payload["packet_id"] != msgPacket.PacketId {
+			t.Fatalf("Expected packet_id %s in ERR_CONNECTION_PENDING, got %+v", msgPacket.PacketId, notice.Payload)
+		}
+	default:
+		t.Fatal("Alice should receive ERR_CONNECTION_PENDING when peer has not accepted yet")
 	}
 
 	// 2. When MUTUALLY CONNECTED: packet must be routed to Bob, and Alice receives ACK_SERVER_RECEIVED

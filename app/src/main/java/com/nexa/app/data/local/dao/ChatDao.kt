@@ -116,6 +116,15 @@ interface ChatDao {
         lastSenderNxId: String?
     ): Int
 
+    @Query("UPDATE chats SET disappearingSeconds = :seconds WHERE conversationId = :conversationId")
+    suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int
+
+    @Query("SELECT disappearingSeconds FROM chats WHERE conversationId = :conversationId")
+    suspend fun getDisappearingSeconds(conversationId: String): Long?
+
+    @Query("SELECT conversationId FROM chats WHERE disappearingSeconds > 0")
+    suspend fun getDisappearingConversationIds(): List<String>
+
     @Query("UPDATE chats SET unreadCount = unreadCount + 1 WHERE conversationId = :conversationId")
     suspend fun incrementUnread(conversationId: String): Int
 

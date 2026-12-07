@@ -23,10 +23,31 @@ const (
 	QueueMsgPrefix      = "nexa:q:msg:"
 	QueueListPrefix     = "nexa:q:pending:"
 	QueueFlightPrefix   = "nexa:q:inflight:"
-	DefaultTTL          = 24 * time.Hour // 86400s ephemeral retention
+	// 20-day (480h) ephemeral mailbox retention: an offline recipient can come back weeks later and
+	// still receive the queued E2EE packet; the record is deleted the moment its delivery ACK lands.
+	DefaultTTL          = 20 * 24 * time.Hour
 	DefaultAckTimeout   = 30 * time.Second
+	// Attempts are telemetry only: a message is NEVER purged because it was retried. An offline
+	// receiver can be asleep for the whole 20-day window, so retention is enforced purely by time.
 	MaxDeliveryAttempts = 5
 )
+
+// shouldPurge reports whether a queued message is past its mailbox TTL. Failed delivery attempts
+// never purge a message: the receiver may simply be offline for the entire 20-day window, and the
+// client deduplicates any redelivery.
+func shouldPurge(entry QueueEntry, nowUnix int64) bool {
+	return entry.ExpiresAt > 0 && nowUnix > entry.ExpiresAt
+}
+
+// normaliseExpiry gives every queued message an absolute expiry. Callers that pass 0 (mailbox
+// enqueue) previously produced entries that never expired by timestamp, so only the Redis key TTL
+// bounded them.
+func normaliseExpiry(expiresAt int64) int64 {
+	if expiresAt > 0 {
+		return expiresAt
+	}
+	return time.Now().Add(DefaultTTL).Unix()
+}
 
 type QueueStatus string
 
@@ -251,7 +272,7 @@ func (r *RedisBuffer) Enqueue(ctx context.Context, queueKey, messageID string, p
 			QueueKey:         queueKey,
 			Payload:          payload,
 			EnqueuedAt:       time.Now().Unix(),
-			ExpiresAt:        expiresAt,
+			ExpiresAt:        normaliseExpiry(expiresAt),
 			DeliveryAttempts: 0,
 			LastAttemptAt:    0,
 			Status:           StatusQueued,
@@ -285,7 +306,7 @@ func (r *RedisBuffer) Enqueue(ctx context.Context, queueKey, messageID string, p
 		QueueKey:         queueKey,
 		Payload:          payload,
 		EnqueuedAt:       time.Now().Unix(),
-		ExpiresAt:        expiresAt,
+		ExpiresAt:        normaliseExpiry(expiresAt),
 		DeliveryAttempts: 0,
 		LastAttemptAt:    0,
 		Status:           StatusQueued,
@@ -326,10 +347,13 @@ func (r *RedisBuffer) ClaimPending(ctx context.Context, queueKey string, batchSi
 				if err == nil {
 					var entry QueueEntry
 					if json.Unmarshal([]byte(rawJSON), &entry) == nil {
-						if (entry.ExpiresAt > 0 && now > entry.ExpiresAt) || entry.DeliveryAttempts >= MaxDeliveryAttempts {
-							log.Printf("[Queue] Message %s in %s exceeded max attempts (%d) or expired. Purging.", id, queueKey, entry.DeliveryAttempts)
+						if shouldPurge(entry, now) {
+							log.Printf("[Queue] Message %s in %s exceeded its 20-day mailbox TTL. Purging.", id, queueKey)
 							r.client.HDel(ctx, msgKey, id)
 						} else {
+							if entry.DeliveryAttempts >= MaxDeliveryAttempts {
+								log.Printf("[Queue] Message %s in %s has had %d delivery attempts; keeping until TTL (offline receiver).", id, queueKey, entry.DeliveryAttempts)
+							}
 							log.Printf("[Queue] Reclaiming timed-out message %s in %s (attempt %d). Re-queueing.", id, queueKey, entry.DeliveryAttempts)
 							r.client.LPush(ctx, listKey, id)
 						}
@@ -359,7 +383,7 @@ func (r *RedisBuffer) ClaimPending(ctx context.Context, queueKey string, batchSi
 				continue
 			}
 
-			if entry.ExpiresAt > 0 && now > entry.ExpiresAt {
+			if shouldPurge(entry, now) {
 				log.Printf("[Queue] Dropping expired message %s in %s (expired at %d, now %d)", id, queueKey, entry.ExpiresAt, now)
 				r.client.HDel(ctx, msgKey, id)
 				continue
@@ -394,7 +418,7 @@ func (r *RedisBuffer) ClaimPending(ctx context.Context, queueKey string, batchSi
 			delete(flightMap, id)
 			entry, ok := r.memEntries[queueKey][id]
 			if ok {
-				if (entry.ExpiresAt > 0 && now > entry.ExpiresAt) || entry.DeliveryAttempts >= MaxDeliveryAttempts {
+				if shouldPurge(*entry, now) {
 					delete(r.memEntries[queueKey], id)
 				} else {
 					r.memPending[queueKey] = append([]string{id}, r.memPending[queueKey]...)
@@ -419,7 +443,7 @@ func (r *RedisBuffer) ClaimPending(ctx context.Context, queueKey string, batchSi
 			continue
 		}
 
-		if entry.ExpiresAt > 0 && now > entry.ExpiresAt {
+		if shouldPurge(*entry, now) {
 			delete(r.memEntries[queueKey], id)
 			continue
 		}

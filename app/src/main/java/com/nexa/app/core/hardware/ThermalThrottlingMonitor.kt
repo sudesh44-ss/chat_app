@@ -1,6 +1,7 @@
 package com.nexa.app.core.hardware
 
 import android.content.Context
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 
@@ -37,6 +38,40 @@ class ThermalThrottlingMonitor(context: Context) {
     fun isThrottlingRequired(): Boolean = isThrottled
 
     fun getThermalStatus(): Int = thermalStatus
+
+    // ---- Scenario 27: battery-aware gentle transfer ----
+
+    private val appContext: Context = context.applicationContext
+
+    fun currentSnapshot(): TransferPowerPolicy.Snapshot {
+        var percent = 100
+        var charging = true
+        var powerSave = false
+        try {
+            val batteryManager = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            percent = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 } ?: 100
+            charging = batteryManager?.isCharging ?: true
+            val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            powerSave = powerManager?.isPowerSaveMode ?: false
+        } catch (ignored: Exception) {
+            // unit tests / restricted profiles: assume a healthy device
+        }
+        return TransferPowerPolicy.Snapshot(
+            batteryPercent = percent,
+            isCharging = charging,
+            thermalStatus = thermalStatus,
+            isPowerSaveMode = powerSave
+        )
+    }
+
+    fun isGentleMode(): Boolean = TransferPowerPolicy.isGentleMode(currentSnapshot())
+
+    fun statusPill(): String? = TransferPowerPolicy.statusPill(currentSnapshot())
+
+    fun effectiveChunkSize(requestedChunkSize: Int): Int =
+        TransferPowerPolicy.effectiveChunkSize(requestedChunkSize, currentSnapshot())
+
+    fun interChunkDelayMs(): Long = TransferPowerPolicy.interChunkDelayMs(currentSnapshot())
 
     // Visible for testing
     fun setThrottledForTesting(throttled: Boolean) {

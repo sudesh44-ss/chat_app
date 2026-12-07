@@ -1,5 +1,7 @@
 package identity
 
+import "context"
+
 // IdentityRepository defines the authoritative persistence contract for NEXA identity,
 // accounts, devices, cryptographic keys, and sessions.
 // Both Store (JSON file-backed) and PostgresRepository implement this interface.
@@ -56,6 +58,10 @@ type IdentityRepository interface {
 	// which lets callers issue a replacement token first and then retire older
 	// tokens without racing concurrent rotations. Returns how many were revoked.
 	RevokeSessionsForDevice(nxID string, deviceID string, exceptToken string, createdBefore int64) (int, error)
+
+	// Reactions
+	UpsertReaction(ctx context.Context, reaction MessageReactionEntity) error
+	DeleteReactionsByMessageAndUser(ctx context.Context, messageID string, userNxID string) error
 
 	// System & Health
 	CountAccounts() (int, error)

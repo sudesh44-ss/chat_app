@@ -216,21 +216,18 @@ func (s *SignalingSession) WritePump() {
 				return
 			}
 
-			w, err := s.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
+			if err := s.Conn.WriteMessage(websocket.TextMessage, message); err != nil {
 				return
 			}
-			w.Write(message)
 
-			// Drain any additional buffered envelopes
+			// Drain queued signaling envelopes as individual JSON WebSocket frames
+			// so client JSONObject parsers never truncate concatenated lines.
 			n := len(s.Send)
 			for i := 0; i < n; i++ {
-				w.Write([]byte("\n"))
-				w.Write(<-s.Send)
-			}
-
-			if err := w.Close(); err != nil {
-				return
+				s.Conn.SetWriteDeadline(time.Now().Add(writeWait))
+				if err := s.Conn.WriteMessage(websocket.TextMessage, <-s.Send); err != nil {
+					return
+				}
 			}
 
 		case <-ticker.C:

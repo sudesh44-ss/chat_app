@@ -508,6 +508,9 @@ class StatusAndChatMenuUnitTests {
     // =========================================================================
 
     private class FakeChatDao : ChatDao {
+        override suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int = 0
+        override suspend fun getDisappearingSeconds(conversationId: String): Long? = null
+        override suspend fun getDisappearingConversationIds(): List<String> = emptyList()
         val chats = mutableMapOf<String, ChatEntity>()
 
         override fun getChatsFlow(): Flow<List<ChatEntity>> = kotlinx.coroutines.flow.flowOf(chats.values.toList())
@@ -571,6 +574,8 @@ class StatusAndChatMenuUnitTests {
     }
 
     private class FakeMessageDao : MessageDao {
+        override suspend fun deleteMessagesOlderThan(conversationId: String, cutoff: Long): Int = 0
+        override suspend fun countLinkMessages(conversationId: String): Int = 0
         override suspend fun updateMessageContent(packetId: String, newContent: String, editedAt: Long): Int = 0
         override suspend fun tombstoneMessage(packetId: String, tombstoneText: String): Int = 0
         override suspend fun getUnreadIncomingPacketIds(conversationId: String): List<String> = emptyList()
@@ -597,6 +602,8 @@ class StatusAndChatMenuUnitTests {
             return 1L
         }
         override suspend fun updateMessageStatus(packetId: String, status: String): Int = 1
+        override suspend fun updateMessageStatusMonotonic(packetId: String, targetStatus: String, targetRank: Int): Int = 1
+        override suspend fun getUnreadIncomingMessages(conversationId: String): List<MessageEntity> = emptyList()
         override suspend fun getPendingOutgoingMessages(): List<MessageEntity> = emptyList()
         override suspend fun markMessagesAsRead(conversationId: String): Int = 1
         override suspend fun getMessageByPacketId(packetId: String): MessageEntity? =

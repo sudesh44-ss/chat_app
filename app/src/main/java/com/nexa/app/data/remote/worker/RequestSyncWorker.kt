@@ -25,6 +25,7 @@ class RequestSyncWorker(
         val repository = app.contactRepository
 
         return try {
+            runCatching { app.unifiedConnectionRequestManager.flushOfflineQueue() }
             val processed = repository.syncPendingRequests()
             Result.success()
         } catch (e: Exception) {

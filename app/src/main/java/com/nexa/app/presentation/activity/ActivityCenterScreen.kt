@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.nexa.app.R
+import com.nexa.app.data.local.entity.ActivityActionState
 import com.nexa.app.data.local.entity.ActivityCategory
 import com.nexa.app.data.local.entity.ActivitySubType
 import com.nexa.app.presentation.common.avatar.NexaAvatar
@@ -84,6 +85,7 @@ fun ActivityCenterScreen(
 
     var menuExpanded by remember { mutableStateOf(false) }
     var selectedGhostDetailItem by remember { mutableStateOf<ActivityItemUiModel?>(null) }
+    var pendingCancelOutgoingItem by remember { mutableStateOf<ActivityItemUiModel?>(null) }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -265,7 +267,7 @@ fun ActivityCenterScreen(
             }
 
             // --- SECONDARY TWO-SEGMENT SUB-FILTER TOGGLE (INCOMING / OUTGOING) ---
-            if (selectedTab == ActivityFilterTab.ALL || selectedTab == ActivityFilterTab.REQUESTS) {
+            if (selectedTab == ActivityFilterTab.REQUESTS) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -420,7 +422,7 @@ fun ActivityCenterScreen(
                                     viewModel.declineIncomingRequest(item)
                                 },
                                 onCancelOutgoing = {
-                                    viewModel.cancelOutgoingRequest(item)
+                                    pendingCancelOutgoingItem = item
                                 },
                                 onViewGhostDetails = {
                                     viewModel.markItemRead(item.id)
@@ -455,6 +457,48 @@ fun ActivityCenterScreen(
                 }
             }
         }
+    }
+
+    // --- CANCEL OUTGOING REQUEST CONFIRMATION DIALOG ---
+    pendingCancelOutgoingItem?.let { targetItem ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingCancelOutgoingItem = null },
+            containerColor = Color(0xFF141820),
+            title = {
+                Text(
+                    text = "Cancel Request?",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Are you really sure you want to cancel your request to ${targetItem.title}?",
+                    color = Color(0xFFC8D1DE)
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.Button(
+                    onClick = {
+                        viewModel.cancelOutgoingRequest(targetItem)
+                        pendingCancelOutgoingItem = null
+                    },
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Yes, Cancel Request", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { pendingCancelOutgoingItem = null }
+                ) {
+                    Text("No, Keep Request", color = Color(0xFFB0BAC9))
+                }
+            }
+        )
     }
 
     // --- GHOST CHAT PRIVACY DETAIL MODAL ---
@@ -612,6 +656,10 @@ private fun ActivityNotificationCard(
     val eyebrowText = when (item.subType) {
         ActivitySubType.INCOMING_REQUEST -> "INCOMING REQUEST"
         ActivitySubType.OUTGOING_REQUEST -> "OUTGOING REQUEST"
+        ActivitySubType.FOLLOW_CREATED -> "NEW FOLLOWER"
+        ActivitySubType.FOLLOW_REQUEST_RECEIVED -> "FOLLOW REQUEST"
+        ActivitySubType.FOLLOW_REQUEST_ACCEPTED -> "FOLLOW ACCEPTED"
+        ActivitySubType.CONNECTION_ACCEPTED -> "✓ REQUEST ACCEPTED"
         ActivitySubType.GHOST_SCREENSHOT -> "PRIVACY & GHOST ALERT"
         ActivitySubType.NORMAL_SCREENSHOT -> "SCREENSHOT ALERT"
         ActivitySubType.VISIBILITY_GRANT -> "CONTACT PRIVACY UPDATE"
@@ -720,6 +768,22 @@ private fun ActivityNotificationCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val peerIdLabel = item.peerNxId?.takeIf {
+                        item.category == ActivityCategory.REQUESTS &&
+                            it.isNotBlank() &&
+                            !it.equals(item.title, ignoreCase = true)
+                    }
+                    if (peerIdLabel != null) {
+                        Text(
+                            text = peerIdLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            ),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                            maxLines = 1
+                        )
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = item.body,
@@ -756,6 +820,66 @@ private fun ActivityNotificationCard(
                 // Contextual Action Buttons
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     when (item.subType) {
+                        ActivitySubType.FOLLOW_REQUEST_RECEIVED -> {
+                            if (item.actionState == ActivityActionState.PENDING) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF262A34))
+                                        .clickable(onClick = onDeclineRequest)
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("Reject", color = MaterialTheme.colorScheme.error, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .clickable(onClick = onAcceptRequest)
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("Accept", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                Text(
+                                    text = if (item.actionState == ActivityActionState.ACCEPTED) "✓ Approved" else "Declined",
+                                    color = if (item.actionState == ActivityActionState.ACCEPTED) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        ActivitySubType.CONNECTION_ACCEPTED -> {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .clickable(onClick = onViewChat)
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "💬 Message",
+                                    color = Color.Black,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        ActivitySubType.FOLLOW_CREATED, ActivitySubType.FOLLOW_REQUEST_ACCEPTED -> {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF262A34))
+                                    .clickable(onClick = onViewContact)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("View Profile", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
                         ActivitySubType.INCOMING_REQUEST -> {
                             // Decline Button
                             Box(
@@ -800,6 +924,15 @@ private fun ActivityNotificationCard(
                             }
                         }
                         ActivitySubType.OUTGOING_REQUEST -> {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFFF59E0B).copy(alpha = 0.14f))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("⏳ Request Sent", color = Color(0xFFF59E0B), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))

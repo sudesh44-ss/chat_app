@@ -18,7 +18,12 @@ import com.nexa.app.domain.model.ConversationBackupPolicy
 import com.nexa.app.domain.model.ConversationCustomCategories
 import com.nexa.app.domain.repository.ChatRepository
 import com.nexa.app.domain.repository.ContactRepository
+import com.nexa.app.domain.repository.FollowRelationshipState
+import com.nexa.app.domain.repository.FollowRepository
 import com.nexa.app.domain.repository.StatusRepository
+import com.nexa.app.data.remote.dto.FollowUserProfileDto
+import com.nexa.app.data.repository.UnfollowResetManager
+import com.nexa.app.presentation.profile.components.FollowSheetMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,7 +45,9 @@ class ContactProfileViewModel(
     private val userDao: UserDao,
     private val chatPrivacyPrefs: ChatPrivacyPrefs,
     private val conversationPreferences: ConversationPreferences,
-    private val statusRepository: StatusRepository? = null
+    private val statusRepository: StatusRepository? = null,
+    private val followRepository: FollowRepository? = null,
+    private val unfollowResetManager: UnfollowResetManager? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -59,6 +66,20 @@ class ContactProfileViewModel(
         observePinnedMessages()
         observeMedia()
         observeStatuses()
+        observeFollowSummary()
+    }
+
+    private fun observeFollowSummary() {
+        val repo = followRepository ?: return
+        if (participantNxId.isBlank()) return
+        viewModelScope.launch {
+            repo.refreshFollowStats(participantNxId)
+        }
+        viewModelScope.launch {
+            repo.observeFollowSummary(participantNxId).collect { summary ->
+                _uiState.update { it.copy(followSummary = summary) }
+            }
+        }
     }
 
     private fun loadContactProfile() {
@@ -144,6 +165,8 @@ class ContactProfileViewModel(
 
                 _uiState.update { current ->
                     current.copy(
+                        myNxId = myNxId,
+                        isSelfProfile = isSelf,
                         displayName = effectiveName,
                         customNickname = nickname,
                         originalRegisteredName = originalName,
@@ -380,11 +403,21 @@ class ContactProfileViewModel(
     }
 
     fun clearChatMessages() {
+        val convId = _uiState.value.conversationId.ifBlank { initialConversationId }
+        if (convId.isBlank()) return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                chatRepository.clearChatMessages(initialConversationId)
+            val res = withContext(Dispatchers.IO) {
+                chatRepository.clearChatMessages(convId)
             }
-            _uiState.update { it.copy(snackbarMessage = "Chat cleared") }
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (res.isSuccess) {
+                        "Chat cleared"
+                    } else {
+                        res.exceptionOrNull()?.localizedMessage ?: "Unable to clear chat"
+                    }
+                )
+            }
         }
     }
 
@@ -488,5 +521,149 @@ class ContactProfileViewModel(
 
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun onFollowButtonTapped() {
+        val state = _uiState.value
+        if (state.isSelfProfile || state.isFollowMutating) return
+        when (state.followSummary.state) {
+            FollowRelationshipState.NOT_FOLLOWING -> performFollow()
+            FollowRelationshipState.PENDING_APPROVAL,
+            FollowRelationshipState.FOLLOWING,
+            FollowRelationshipState.MUTUAL -> _uiState.update { it.copy(showUnfollowDialog = true) }
+        }
+    }
+
+    fun dismissUnfollowDialog() {
+        _uiState.update { it.copy(showUnfollowDialog = false) }
+    }
+
+    fun confirmUnfollow() {
+        val repo = followRepository ?: return
+        val convId = _uiState.value.conversationId
+        _uiState.update { it.copy(showUnfollowDialog = false, isFollowMutating = true) }
+        viewModelScope.launch {
+            val res = if (unfollowResetManager != null) {
+                unfollowResetManager.unfollowAndHardReset(participantNxId, convId)
+            } else {
+                repo.unfollowUser(participantNxId).map { Unit }
+            }
+            _uiState.update {
+                if (res.isSuccess) {
+                    it.copy(
+                        isFollowMutating = false,
+                        didUnfollowHardReset = true,
+                        snackbarMessage = "Unfollowed ${it.displayName} & cleared chat"
+                    )
+                } else {
+                    it.copy(
+                        isFollowMutating = false,
+                        snackbarMessage = res.exceptionOrNull()?.localizedMessage ?: "Unable to unfollow"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun performFollow() {
+        val repo = followRepository ?: return
+        val current = _uiState.value
+        _uiState.update { it.copy(isFollowMutating = true) }
+        viewModelScope.launch {
+            val res = repo.followUser(
+                targetNxId = participantNxId,
+                displayName = current.displayName,
+                avatarUrl = current.avatarUrl
+            )
+            _uiState.update {
+                val stats = res.getOrNull()
+                val msg = when {
+                    res.isFailure -> res.exceptionOrNull()?.localizedMessage ?: "Could not follow user"
+                    stats?.isMutual == true -> "Mutual follow active with ${it.displayName}"
+                    stats?.followStatus == com.nexa.app.data.local.entity.FollowEdgeStatus.PENDING_APPROVAL ->
+                        "Follow request sent to ${it.displayName}"
+                    else -> "Following ${it.displayName}"
+                }
+                it.copy(isFollowMutating = false, snackbarMessage = msg)
+            }
+        }
+    }
+
+    fun openFollowersSheet() {
+        val repo = followRepository ?: return
+        _uiState.update {
+            it.copy(followSheetMode = FollowSheetMode.FOLLOWERS, followSheetUsers = emptyList(), isFollowSheetLoading = true)
+        }
+        viewModelScope.launch {
+            val res = repo.fetchFollowers(participantNxId)
+            _uiState.update {
+                it.copy(
+                    isFollowSheetLoading = false,
+                    followSheetUsers = res.getOrDefault(emptyList()),
+                    snackbarMessage = if (res.isFailure) "Unable to load followers" else it.snackbarMessage
+                )
+            }
+        }
+    }
+
+    fun openFollowingSheet() {
+        val repo = followRepository ?: return
+        _uiState.update {
+            it.copy(followSheetMode = FollowSheetMode.FOLLOWING, followSheetUsers = emptyList(), isFollowSheetLoading = true)
+        }
+        viewModelScope.launch {
+            val res = repo.fetchFollowing(participantNxId)
+            _uiState.update {
+                it.copy(
+                    isFollowSheetLoading = false,
+                    followSheetUsers = res.getOrDefault(emptyList()),
+                    snackbarMessage = if (res.isFailure) "Unable to load following list" else it.snackbarMessage
+                )
+            }
+        }
+    }
+
+    fun closeFollowSheet() {
+        _uiState.update { it.copy(followSheetMode = null, followSheetUsers = emptyList(), isFollowSheetLoading = false) }
+    }
+
+    fun toggleFollowForListUser(user: FollowUserProfileDto) {
+        val repo = followRepository ?: return
+        val state = _uiState.value
+        if (state.followSheetBusyIds.contains(user.nxId)) return
+        _uiState.update { it.copy(followSheetBusyIds = it.followSheetBusyIds + user.nxId) }
+        viewModelScope.launch {
+            val result = if (user.isFollowedByMe) {
+                if (unfollowResetManager != null) {
+                    unfollowResetManager.unfollowAndHardReset(user.nxId).map { null }
+                } else {
+                    repo.unfollowUser(user.nxId)
+                }
+            } else {
+                repo.followUser(user.nxId, user.displayName, user.avatarUrl)
+            }
+            _uiState.update { current ->
+                val updatedList = if (result.isSuccess) {
+                    val nowFollowing = !user.isFollowedByMe && result.getOrNull()?.followStatus != com.nexa.app.data.local.entity.FollowEdgeStatus.PENDING_APPROVAL
+                    current.followSheetUsers.map { item ->
+                        if (item.nxId == user.nxId) {
+                            item.copy(
+                                isFollowedByMe = nowFollowing,
+                                isMutual = nowFollowing && item.followsMe
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                } else {
+                    current.followSheetUsers
+                }
+                current.copy(
+                    followSheetBusyIds = current.followSheetBusyIds - user.nxId,
+                    followSheetUsers = updatedList,
+                    snackbarMessage = result.exceptionOrNull()?.localizedMessage ?: current.snackbarMessage
+                )
+            }
+        }
     }
 }

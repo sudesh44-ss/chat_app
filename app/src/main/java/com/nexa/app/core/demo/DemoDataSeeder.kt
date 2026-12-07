@@ -145,12 +145,17 @@ object DemoDataSeeder {
             }
 
             // 1. Seed Contacts (Demo Contact, Rahul, Priya, Amit, Neha, Vikram, Sam)
+            // Note: Sam is intentionally kept without a phone number (QR/NX-ID peer) so SMS (No number) gate can be verified.
             val demoContacts = listOf(
                 ContactEntity(
                     nxId = DEMO_PERSONAL_PARTICIPANT_NX_ID,
                     displayName = DEMO_PERSONAL_PARTICIPANT_NAME,
                     publicKeyHex = "00".repeat(32),
                     customNickname = "Demo",
+                    phoneNumber = "+15550101001",
+                    isPhoneInLocalAddressBook = true,
+                    isPhoneSharedByPeer = true,
+                    connectionSource = "ADDRESS_BOOK",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
@@ -159,6 +164,10 @@ object DemoDataSeeder {
                     displayName = "Rahul Sharma",
                     publicKeyHex = "01".repeat(32),
                     customNickname = "Rahul",
+                    phoneNumber = "+919876543210",
+                    isPhoneInLocalAddressBook = true,
+                    isPhoneSharedByPeer = true,
+                    connectionSource = "ADDRESS_BOOK",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
@@ -167,6 +176,9 @@ object DemoDataSeeder {
                     displayName = "Priya Patel",
                     publicKeyHex = "02".repeat(32),
                     customNickname = "Priya",
+                    phoneNumber = "+919876543211",
+                    isPhoneSharedByPeer = true,
+                    connectionSource = "QR",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
@@ -175,6 +187,10 @@ object DemoDataSeeder {
                     displayName = "Amit Verma",
                     publicKeyHex = "03".repeat(32),
                     customNickname = "Amit",
+                    phoneNumber = "+919876543212",
+                    isPhoneInLocalAddressBook = true,
+                    isPhoneSharedByPeer = true,
+                    connectionSource = "ADDRESS_BOOK",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
@@ -183,6 +199,9 @@ object DemoDataSeeder {
                     displayName = "Neha Gupta",
                     publicKeyHex = "04".repeat(32),
                     customNickname = "Neha",
+                    phoneNumber = "+919876543213",
+                    isPhoneSharedByPeer = true,
+                    connectionSource = "QR",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
@@ -191,6 +210,10 @@ object DemoDataSeeder {
                     displayName = "Vikram Singh",
                     publicKeyHex = "05".repeat(32),
                     customNickname = "Vikram",
+                    phoneNumber = "+919876543214",
+                    isPhoneInLocalAddressBook = true,
+                    isPhoneSharedByPeer = true,
+                    connectionSource = "ADDRESS_BOOK",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 ),
@@ -199,14 +222,28 @@ object DemoDataSeeder {
                     displayName = "Sam",
                     publicKeyHex = "06".repeat(32),
                     customNickname = "Sam",
+                    phoneNumber = null,
+                    isPhoneInLocalAddressBook = false,
+                    isPhoneSharedByPeer = false,
+                    connectionSource = "QR",
                     status = ContactStatus.MUTUAL_FRIEND,
                     createdAtTimestamp = now - 3600_000
                 )
             )
 
             for (contact in demoContacts) {
-                if (contactDao.getContact(contact.nxId) == null) {
+                val existing = contactDao.getContact(contact.nxId)
+                if (existing == null) {
                     contactDao.upsertContact(contact)
+                } else if (existing.phoneNumber.isNullOrBlank() && !contact.phoneNumber.isNullOrBlank()) {
+                    contactDao.upsertContact(
+                        existing.copy(
+                            phoneNumber = contact.phoneNumber,
+                            isPhoneInLocalAddressBook = contact.isPhoneInLocalAddressBook,
+                            isPhoneSharedByPeer = contact.isPhoneSharedByPeer,
+                            connectionSource = contact.connectionSource
+                        )
+                    )
                 }
             }
 

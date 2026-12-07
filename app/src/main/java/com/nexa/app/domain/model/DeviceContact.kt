@@ -15,5 +15,6 @@ data class DeviceContact(
     val isNexaUser: Boolean = false,
     val nexaNxId: String? = null,
     val nexaPublicKeyHex: String? = null,
-    val avatarUri: String? = null
+    val avatarUri: String? = null,
+    val contactId: String? = null
 )

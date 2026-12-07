@@ -42,7 +42,10 @@ enum class ChatOverflowAction {
     BLOCK_CONTACT,
     UNBLOCK_CONTACT,
     ENTER_GHOST_CHAT,
-    LEAVE_GHOST_CHAT
+    LEAVE_GHOST_CHAT,
+    GROUP_INFO,
+    EXIT_GROUP,
+    DISAPPEARING_MESSAGES
 }
 
 /**
@@ -53,6 +56,9 @@ enum class ChatOverflowAction {
 fun NexaChatOverflowMenu(
     isGhostModeActive: Boolean = false,
     isContactBlocked: Boolean = false,
+    isGroup: Boolean = false,
+    /** Current disappearing-messages TTL, e.g. "Off" or "24 hours". */
+    disappearingLabel: String = "Off",
     onActionSelected: (ChatOverflowAction) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -141,11 +147,13 @@ fun NexaChatOverflowMenu(
                 )
 
                 OverflowMenuItem(
-                    title = "View Profile",
+                    title = if (isGroup) "Group Info" else "View Profile",
                     iconRes = R.drawable.ic_nexa_view_contact,
                     tint = contentColor,
                     onClick = {
-                        onActionSelected(ChatOverflowAction.VIEW_PROFILE)
+                        onActionSelected(
+                            if (isGroup) ChatOverflowAction.GROUP_INFO else ChatOverflowAction.VIEW_PROFILE
+                        )
                         onDismiss()
                     }
                 )
@@ -156,6 +164,16 @@ fun NexaChatOverflowMenu(
                     tint = contentColor,
                     onClick = {
                         onActionSelected(ChatOverflowAction.SEARCH_CHAT)
+                        onDismiss()
+                    }
+                )
+
+                OverflowMenuItem(
+                    title = "Disappearing messages · $disappearingLabel",
+                    iconRes = R.drawable.ic_nexa_clock_fading,
+                    tint = contentColor,
+                    onClick = {
+                        onActionSelected(ChatOverflowAction.DISAPPEARING_MESSAGES)
                         onDismiss()
                     }
                 )
@@ -230,7 +248,18 @@ fun NexaChatOverflowMenu(
                     }
                 )
 
-                if (isContactBlocked) {
+                if (isGroup) {
+                    // A group cannot be blocked: the destructive group action is leaving it.
+                    OverflowMenuItem(
+                        title = "Exit Group",
+                        iconRes = R.drawable.ic_nexa_block,
+                        tint = dangerColor,
+                        onClick = {
+                            onActionSelected(ChatOverflowAction.EXIT_GROUP)
+                            onDismiss()
+                        }
+                    )
+                } else if (isContactBlocked) {
                     OverflowMenuItem(
                         title = "Unblock Contact",
                         iconRes = R.drawable.ic_nexa_block,

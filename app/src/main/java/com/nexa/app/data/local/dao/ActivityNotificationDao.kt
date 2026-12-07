@@ -21,6 +21,9 @@ interface ActivityNotificationDao {
     @Query("SELECT * FROM activity_notifications ORDER BY created_at DESC")
     fun getAllNotifications(): Flow<List<ActivityNotificationEntity>>
 
+    @Query("SELECT * FROM activity_notifications WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): ActivityNotificationEntity?
+
     @Query("SELECT * FROM activity_notifications WHERE category = :category ORDER BY created_at DESC")
     fun getNotificationsByCategory(category: ActivityCategory): Flow<List<ActivityNotificationEntity>>
 
@@ -41,6 +44,9 @@ interface ActivityNotificationDao {
 
     @Query("DELETE FROM activity_notifications WHERE id = :id")
     suspend fun deleteNotification(id: String): Int
+
+    @Query("SELECT * FROM activity_notifications WHERE group_id = :groupId ORDER BY created_at DESC LIMIT 5")
+    suspend fun getNotificationsForGroup(groupId: String): List<ActivityNotificationEntity>
 
     @Query("DELETE FROM activity_notifications WHERE is_read = 1 AND action_state != 'PENDING'")
     suspend fun clearReadHistory(): Int

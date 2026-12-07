@@ -255,7 +255,8 @@ private fun StatusIndicator(
     when (status) {
         MessageStatus.CREATED,
         MessageStatus.PENDING,
-        MessageStatus.QUEUED -> {
+        MessageStatus.QUEUED,
+        MessageStatus.PENDING_ACCEPTANCE -> {
             Icon(
                 imageVector = Icons.Default.Schedule,
                 contentDescription = "Pending in Outbox",

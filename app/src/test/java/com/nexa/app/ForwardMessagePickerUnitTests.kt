@@ -189,6 +189,9 @@ class ForwardMessagePickerUnitTests {
     private class FakeForwardChatDao(
         private val entities: Map<String, ChatEntity>
     ) : ChatDao {
+        override suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int = 0
+        override suspend fun getDisappearingSeconds(conversationId: String): Long? = null
+        override suspend fun getDisappearingConversationIds(): List<String> = emptyList()
         override fun getChatsFlow(): Flow<List<ChatEntity>> = flowOf(entities.values.toList())
         override fun getArchivedChatsFlow(): Flow<List<ChatEntity>> = flowOf(emptyList())
         override fun getChatsByTypeFlow(chatType: String): Flow<List<ChatEntity>> = flowOf(emptyList())
@@ -235,6 +238,7 @@ class ForwardMessagePickerUnitTests {
         override suspend fun updateMemberRole(chatId: String, userNxId: String, role: String): Int = 0
         override suspend fun removeMember(chatId: String, userNxId: String): Int = 0
         override suspend fun countActiveMembers(chatId: String): Int = membersByChat[chatId]?.size ?: 0
+        override fun getPastMembersFlow(chatId: String): Flow<List<ChatMemberEntity>> = flowOf(emptyList())
     }
 
     private class FakeForwardUserDao(private val myNxId: String) : UserDao {

@@ -18,7 +18,9 @@ import com.nexa.app.domain.model.MessageStatus
 import com.nexa.app.domain.model.MessageType
 import com.nexa.app.domain.model.TransportType
 import com.nexa.app.presentation.chat.ChatTimelineItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -32,6 +34,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
 
 class CausalMessageOrderingUnitTests {
@@ -458,7 +461,7 @@ class CausalMessageOrderingUnitTests {
             ChatTimelineItem.MediaTransferItem(transfer)
         ).sortedWith(
             compareBy<ChatTimelineItem>(
-                { if (it.clientSeq > 0L) 0 else 1 },
+                { if (it.clientSeq > 0L) 1 else 0 },
                 { it.clientSeq },
                 { it.timestamp },
                 { it.tieBreakerSeq }
@@ -467,5 +470,88 @@ class CausalMessageOrderingUnitTests {
 
         assertTrue(sorted[0] is ChatTimelineItem.MediaTransferItem)
         assertTrue(sorted[1] is ChatTimelineItem.TextMessageItem)
+    }
+
+    @Test
+    fun preCompressedVideo_reservesSequenceBeforeTranscodeAndHoldsLaterTextInFifoAndReleasesOnCancel() = runBlocking {
+        val outbox = ChatOutboxQueueManager()
+        val timeline = Collections.synchronizedList(mutableListOf<String>())
+        val videoCompressing = CompletableDeferred<Unit>()
+        val dispatchOrder = Collections.synchronizedList(mutableListOf<String>())
+
+        // 1. User picks 20 MB video: slot reserves seq = 1 BEFORE heavy transcode finishes
+        val videoSlot = outbox.reserveDeferredEnqueue(
+            conversationId = "chat_video_fifo",
+            transferId = 1001L,
+            messageId = "transfer_1001"
+        ) { allocated ->
+            assertEquals(1L, allocated.clientSeq)
+            assertNull(allocated.prevMessageId)
+            timeline += "video_reserved_seq_${allocated.clientSeq}"
+        }
+
+        // 2. While video is still transcoding, user immediately sends "Hii"
+        val textDeferred = async(Dispatchers.IO) {
+            outbox.reserveAndEnqueue(
+                conversationId = "chat_video_fifo",
+                messageId = "msg_hii",
+                onReserved = { allocated ->
+                    assertEquals(2L, allocated.clientSeq)
+                    assertEquals("transfer_1001", allocated.prevMessageId)
+                    timeline += "hii_reserved_seq_${allocated.clientSeq}"
+                },
+                onDispatch = {
+                    dispatchOrder += "hii_dispatched"
+                }
+            )
+        }
+
+        // Give text coroutine time to reserve seq=2 and wait behind the transcoding video lane head
+        delay(80)
+        assertTrue(dispatchOrder.isEmpty())
+        assertTrue(outbox.hasActiveWork("chat_video_fifo"))
+
+        // 3. Video finishes compression and dispatches through the exact reserved lane slot
+        val videoDeferred = async(Dispatchers.IO) {
+            videoSlot.completeAndAwaitDispatch { allocated ->
+                assertEquals(1L, allocated.clientSeq)
+                videoCompressing.complete(Unit)
+                delay(40)
+                dispatchOrder += "video_dispatched"
+                "ok"
+            }
+        }
+
+        videoCompressing.await()
+        videoDeferred.await()
+        textDeferred.await()
+
+        assertEquals(listOf("video_dispatched", "hii_dispatched"), dispatchOrder)
+        assertEquals(listOf("video_reserved_seq_1", "hii_reserved_seq_2"), timeline)
+
+        // 4. Verify cancellation of a deferred slot unblocks subsequent FIFO messages cleanly
+        val cancelledSlot = outbox.reserveDeferredEnqueue(
+            conversationId = "chat_video_cancel",
+            transferId = 2001L,
+            messageId = "transfer_2001"
+        )
+        val afterCancelDispatched = Collections.synchronizedList(mutableListOf<String>())
+        val afterCancelJob = async(Dispatchers.IO) {
+            outbox.reserveAndEnqueue(
+                conversationId = "chat_video_cancel",
+                messageId = "msg_after_cancel",
+                onReserved = { allocated ->
+                    assertEquals(2L, allocated.clientSeq)
+                },
+                onDispatch = {
+                    afterCancelDispatched += "dispatched_after_cancel"
+                }
+            )
+        }
+        delay(60)
+        assertTrue(afterCancelDispatched.isEmpty())
+        cancelledSlot.cancelOrFail(CancellationException("User cancelled transcode"))
+        afterCancelJob.await()
+        assertEquals(listOf("dispatched_after_cancel"), afterCancelDispatched)
     }
 }

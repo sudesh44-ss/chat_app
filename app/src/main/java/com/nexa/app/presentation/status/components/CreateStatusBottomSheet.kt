@@ -61,6 +61,8 @@ import com.nexa.app.core.media.OnDeviceMediaCompressor
 import com.nexa.app.core.security.OnDeviceMediaSecurityScanner
 import com.nexa.app.core.theme.NexaCyan80
 import com.nexa.app.core.util.FileShredder
+import com.nexa.app.presentation.camera.CollageGridLayout
+import com.nexa.app.presentation.camera.NexaCollageCameraScreen
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -87,6 +89,7 @@ fun CreateStatusBottomSheet(
 
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var selectedVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var showCollageCamera by remember { mutableStateOf(false) }
     var mediaCaption by remember { mutableStateOf("") }
     var showMusicUnavailable by remember { mutableStateOf(false) }
     var videoFormatErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -140,6 +143,35 @@ fun CreateStatusBottomSheet(
     }
 
     // 1. Initial Selection Sheet: "Create a status"
+    if (showCollageCamera) {
+        Dialog(
+            onDismissRequest = {
+                showCollageCamera = false
+                onDismiss()
+            },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            NexaCollageCameraScreen(
+                initialLayout = CollageGridLayout.GRID_OFF,
+                onImageCaptured = { uri ->
+                    showCollageCamera = false
+                    selectedImageUri = uri
+                },
+                onVideoCaptured = { uri ->
+                    showCollageCamera = false
+                    selectedVideoUri = uri
+                },
+                onDismiss = {
+                    showCollageCamera = false
+                    onDismiss()
+                }
+            )
+        }
+    }
+
     if (showOptionPicker) {
         ModalBottomSheet(onDismissRequest = onDismiss) {
             Column(
@@ -160,7 +192,7 @@ fun CreateStatusBottomSheet(
 
                 StatusOptionRow("Camera", Icons.Default.CameraAlt) {
                     showOptionPicker = false
-                    cameraLauncher.launch(null)
+                    showCollageCamera = true
                 }
 
                 StatusOptionRow("Gallery", Icons.Default.Image) {

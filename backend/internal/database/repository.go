@@ -763,6 +763,36 @@ func (r *PostgresRepository) RevokeSession(token string) error {
 	return err
 }
 
+// DeleteReactionsByMessageAndUser deletes all reactions for a given message and user.
+func (r *PostgresRepository) DeleteReactionsByMessageAndUser(ctx context.Context, messageID string, userNxID string) error {
+	query := `
+		DELETE FROM message_reactions
+		WHERE message_id = $1 AND user_nx_id = $2;
+	`
+	_, err := r.pool.Exec(ctx, query, messageID, userNxID)
+	if err != nil {
+		return fmt.Errorf("failed to delete reactions for message %s user %s: %w", messageID, userNxID, err)
+	}
+	return nil
+}
+
+// UpsertReaction upserts a reaction for a message. If a reaction already exists for the same message and user, it updates the reaction emoji and timestamp; otherwise it inserts a new row.
+func (r *PostgresRepository) UpsertReaction(ctx context.Context, entity identity.MessageReactionEntity) error {
+	query := `
+		INSERT INTO message_reactions (reaction_id, message_id, user_nx_id, reaction, timestamp)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (message_id, user_nx_id) DO UPDATE SET
+			reaction = EXCLUDED.reaction,
+			timestamp = EXCLUDED.timestamp;
+	`
+	_, err := r.pool.Exec(ctx, query,
+		entity.ReactionID, entity.MessageID, entity.UserNxID, entity.Reaction, entity.Timestamp)
+	if err != nil {
+		return fmt.Errorf("failed to upsert reaction for message %s user %s: %w", entity.MessageID, entity.UserNxID, err)
+	}
+	return nil
+}
+
 // RevokeSessionsForDevice revokes active sessions for an account/device,
 // optionally keeping exceptToken active and only retiring sessions created
 // before createdBefore. Returns the number of rows updated.

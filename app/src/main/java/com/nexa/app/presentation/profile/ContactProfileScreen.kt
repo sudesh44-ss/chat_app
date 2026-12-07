@@ -67,7 +67,11 @@ import com.nexa.app.presentation.profile.components.ContactOptions
 import com.nexa.app.presentation.profile.components.ContactProfileHeader
 import com.nexa.app.presentation.profile.components.CustomNotificationsDialog
 import com.nexa.app.presentation.profile.components.EditUserDetailsDialog
+import com.nexa.app.presentation.profile.components.FollowConnectionsSheet
+import com.nexa.app.presentation.profile.components.FollowCountersBar
 import com.nexa.app.presentation.profile.components.MuteNotificationsDialog
+import com.nexa.app.presentation.profile.components.NexaFollowActionButton
+import com.nexa.app.presentation.profile.components.UnfollowConfirmationDialog
 import com.nexa.app.presentation.backup.components.ConversationBackupPolicyDialog
 import com.nexa.app.domain.model.UserStatusGroup
 import com.nexa.app.R
@@ -97,6 +101,7 @@ fun ContactProfileScreen(
     onOpenMediaExplorer: (conversationId: String, participantName: String) -> Unit,
     onOpenWallpaper: (conversationId: String) -> Unit,
     onOpenPinnedMessages: (conversationId: String) -> Unit,
+    onNavigateHomeAfterUnfollow: () -> Unit = onBack,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -142,6 +147,12 @@ fun ContactProfileScreen(
         uiState.snackbarMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearSnackbar()
+        }
+    }
+
+    LaunchedEffect(uiState.didUnfollowHardReset) {
+        if (uiState.didUnfollowHardReset) {
+            onNavigateHomeAfterUnfollow()
         }
     }
 
@@ -228,6 +239,31 @@ fun ContactProfileScreen(
                         }
                     }
                 )
+
+                // 1.2 Follow Counters & 3-State Follow / Mutual Pill
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    FollowCountersBar(
+                        followersCount = uiState.followSummary.followersCount,
+                        followingCount = uiState.followSummary.followingCount,
+                        onFollowersClick = viewModel::openFollowersSheet,
+                        onFollowingClick = viewModel::openFollowingSheet,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!uiState.isSelfProfile && uiState.nxId.isNotBlank()) {
+                        NexaFollowActionButton(
+                            state = uiState.followSummary.state,
+                            isBusy = uiState.isFollowMutating,
+                            onClick = viewModel::onFollowButtonTapped,
+                            modifier = Modifier.fillMaxWidth(0.55f)
+                        )
+                    }
+                }
 
                 // 1.5 Dynamic See Status Action Row
                 val hasActiveStatus = StatusAvailabilityResolver.hasActiveStatus(activeStatusGroup)
@@ -516,6 +552,33 @@ fun ContactProfileScreen(
                     initialSelectedNxIds = uiState.selectedOnlineStatusContacts.toSet(),
                     onSaveSelected = { viewModel.setSelectedOnlineStatusContacts(it) },
                     onDismissRequest = { showSelectedAudienceDialog = false }
+                )
+            }
+
+            if (uiState.showUnfollowDialog) {
+                UnfollowConfirmationDialog(
+                    displayName = uiState.displayName,
+                    isPendingRequest = uiState.followSummary.state == com.nexa.app.domain.repository.FollowRelationshipState.PENDING_APPROVAL,
+                    onConfirm = viewModel::confirmUnfollow,
+                    onDismiss = viewModel::dismissUnfollowDialog
+                )
+            }
+
+            uiState.followSheetMode?.let { sheetMode ->
+                FollowConnectionsSheet(
+                    mode = sheetMode,
+                    users = uiState.followSheetUsers,
+                    myNxId = uiState.myNxId,
+                    isLoading = uiState.isFollowSheetLoading,
+                    busyNxIds = uiState.followSheetBusyIds,
+                    onToggleFollow = viewModel::toggleFollowForListUser,
+                    onUserClick = { clicked ->
+                        viewModel.closeFollowSheet()
+                        if (!clicked.nxId.equals(uiState.nxId, ignoreCase = true)) {
+                            onOpenChat("", clicked.nxId, clicked.displayName)
+                        }
+                    },
+                    onDismiss = viewModel::closeFollowSheet
                 )
             }
         }

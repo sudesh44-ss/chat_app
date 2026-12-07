@@ -121,7 +121,8 @@ object ContactsProviderHelper {
                                 displayName = displayName,
                                 phoneNumber = rawNumber,
                                 normalizedNumber = normalized,
-                                avatarUri = photoUri
+                                avatarUri = photoUri,
+                                contactId = contactId.ifBlank { id }
                             )
                         )
                     } catch (rowEx: Exception) {

@@ -20,6 +20,12 @@ import java.security.SecureRandom
 object Nx1 {
     const val PREFIX = "NX1"
 
+    /**
+     * Alternate multipart prefix accepted on receive (`NX1M:<messageId>:<part>/<total>:<payload>`).
+     * Outbound traffic keeps the canonical `NX1:` form so older builds keep interoperating.
+     */
+    const val MULTIPART_PREFIX = "NX1M"
+
     /** Packet versions. v1 = chat message, v2 = application delivery ACK. */
     const val VERSION_MESSAGE = 1
     const val VERSION_ACK = 2
@@ -212,6 +218,17 @@ object Nx1Codec {
         val trimmed = token.trim()
         if (trimmed.isEmpty()) return Nx1ParseResult.Invalid("EMPTY")
         if (trimmed.length > Nx1.MAX_PART_TOKEN_CHARS) return Nx1ParseResult.Invalid("OVERSIZED_TOKEN")
+
+        // Inbound compatibility: `NX1M:<id>:<part>/<total>:<payload>` is the same packet minus the
+        // version field, so a peer that emits it still lands in the identical decrypt path.
+        if (trimmed.startsWith("${Nx1.MULTIPART_PREFIX}:")) {
+            val multipartFields = trimmed.split(':')
+            if (multipartFields.size != 4) return Nx1ParseResult.Invalid("MALFORMED_FIELD_COUNT")
+            val multipartMessageId = multipartFields[1]
+            if (!isValidMessageId(multipartMessageId)) return Nx1ParseResult.Invalid("MALFORMED_MESSAGE_ID")
+            return parseMessage(multipartMessageId, multipartFields[2], multipartFields[3])
+        }
+
         if (!trimmed.startsWith("${Nx1.PREFIX}:")) return Nx1ParseResult.Invalid("NOT_NX1")
 
         val fields = trimmed.split(':')
@@ -279,7 +296,13 @@ object Nx1Codec {
         val tokens = ArrayList<String>(2)
         var index = 0
         while (index < scan.length && tokens.size < Nx1.MAX_TOKENS_PER_BODY) {
-            val start = scan.indexOf("${Nx1.PREFIX}:", index)
+            val canonicalStart = scan.indexOf("${Nx1.PREFIX}:", index)
+            val multipartStart = scan.indexOf("${Nx1.MULTIPART_PREFIX}:", index)
+            val start = when {
+                canonicalStart < 0 -> multipartStart
+                multipartStart < 0 -> canonicalStart
+                else -> minOf(canonicalStart, multipartStart)
+            }
             if (start < 0) break
             var end = start
             while (end < scan.length && !scan[end].isWhitespace() && scan[end] != ',' && scan[end] != ';') end++

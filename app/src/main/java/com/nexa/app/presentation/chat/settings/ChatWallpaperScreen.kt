@@ -1,6 +1,7 @@
 package com.nexa.app.presentation.chat.settings
 
 import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,27 +43,62 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexa.app.data.local.preferences.ConversationPreferences
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 
-data class WallpaperPreset(
-    val id: String,
-    val name: String,
-    val backgroundBrush: Brush,
-    val isDefault: Boolean = false
-)
+/**
+ * Reusable Chat Wallpaper background layer (solid/gradient preset or imported drawable + contrast scrim).
+ * Used in both ChatWallpaperScreen live preview and active Chat / Group Chat screens.
+ */
+@Composable
+fun ChatWallpaperBackgroundLayer(
+    preset: WallpaperPreset?,
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (preset == null || preset.isDefault) return
+
+    Box(modifier = modifier.fillMaxSize()) {
+        val drawableRes = preset.drawableResId
+        if (drawableRes != null) {
+            Image(
+                painter = painterResource(id = drawableRes),
+                contentDescription = preset.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // Subtle contrast scrim so Liquid Glass message bubbles stay crisp and readable
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        if (isDark) Color.Black.copy(alpha = 0.28f)
+                        else Color.Black.copy(alpha = 0.14f)
+                    )
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(preset.backgroundBrush)
+            )
+        }
+    }
+}
 
 /**
  * Chat Wallpaper Customization Screen
  *
- * Allows selecting theme-aware glass presets, previewing with realistic
- * message bubbles, and persisting per conversationId.
+ * Allows selecting Liquid Glass presets and all imported `nexa_wallpaper_*` image wallpapers,
+ * previewing with realistic message bubbles, and persisting per conversationId or globally.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,57 +110,23 @@ fun ChatWallpaperScreen(
 ) {
     val isDark = isSystemInDarkTheme()
     val context = LocalContext.current
+    val isGlobalMode = conversationId == ConversationPreferences.GLOBAL_WALLPAPER_ID
 
     val screenBg = if (isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
     val primaryTextColor = if (isDark) Color.White else Color(0xFF000000)
     val secondaryTextColor = if (isDark) Color(0xFFA0A7B5) else Color(0xFF555B66)
 
-    val currentSaved = remember { conversationPreferences.getWallpaper(conversationId) }
-
-    val presets = remember(isDark) {
-        listOf(
-            WallpaperPreset(
-                id = "default",
-                name = "Default Glass",
-                backgroundBrush = Brush.verticalGradient(
-                    if (isDark) listOf(Color(0xFF000000), Color(0xFF121212))
-                    else listOf(Color(0xFFFFFFFF), Color(0xFFF3F4F6))
-                ),
-                isDefault = true
-            ),
-            WallpaperPreset(
-                id = "midnight",
-                name = "Midnight",
-                backgroundBrush = Brush.verticalGradient(
-                    listOf(Color(0xFF050B14), Color(0xFF0A192F))
-                )
-            ),
-            WallpaperPreset(
-                id = "emerald",
-                name = "Emerald",
-                backgroundBrush = Brush.verticalGradient(
-                    listOf(Color(0xFF021B14), Color(0xFF063327))
-                )
-            ),
-            WallpaperPreset(
-                id = "amethyst",
-                name = "Amethyst",
-                backgroundBrush = Brush.verticalGradient(
-                    listOf(Color(0xFF180A22), Color(0xFF281139))
-                )
-            ),
-            WallpaperPreset(
-                id = "graphite",
-                name = "Graphite",
-                backgroundBrush = Brush.verticalGradient(
-                    listOf(Color(0xFF1A1A1A), Color(0xFF262626))
-                )
-            )
-        )
+    val presets = remember(isDark) { NexaWallpaperCatalog.buildPresets(isDark) }
+    val currentSaved = remember(conversationId) {
+        if (isGlobalMode) conversationPreferences.getGlobalWallpaper()
+        else conversationPreferences.getEffectiveWallpaper(conversationId)
     }
 
-    var selectedPreset by remember {
-        mutableStateOf(presets.find { it.id == currentSaved } ?: presets.first())
+    var selectedPreset by remember(presets, currentSaved) {
+        mutableStateOf(
+            NexaWallpaperCatalog.resolvePreset(currentSaved, isDark)
+                ?: presets.first()
+        )
     }
 
     Scaffold(
@@ -136,7 +138,7 @@ fun ChatWallpaperScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Chat Wallpaper",
+                        text = if (isGlobalMode) "Global Chat Wallpaper" else "Chat Wallpaper",
                         style = MaterialTheme.typography.titleLarge.copy(
                             fontWeight = FontWeight.Bold,
                             fontSize = 20.sp
@@ -179,10 +181,17 @@ fun ChatWallpaperScreen(
                         if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.10f),
                         RoundedCornerShape(24.dp)
                     )
-                    .padding(16.dp)
             ) {
+                ChatWallpaperBackgroundLayer(
+                    preset = selectedPreset,
+                    isDark = isDark,
+                    modifier = Modifier.fillMaxSize()
+                )
+
                 Column(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.Center
                 ) {
                     // Incoming Mock Bubble
@@ -226,15 +235,27 @@ fun ChatWallpaperScreen(
             Spacer(modifier = Modifier.height(18.dp))
 
             // Preset Selector Row
-            Text(
-                text = "Preset Wallpapers",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp
-                ),
-                color = primaryTextColor,
-                modifier = Modifier.align(Alignment.Start)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Preset Wallpapers (${presets.size})",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    ),
+                    color = primaryTextColor
+                )
+                Text(
+                    text = selectedPreset.name,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFF2979FF),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -242,11 +263,13 @@ fun ChatWallpaperScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(presets) { preset ->
+                items(presets, key = { it.id }) { preset ->
                     val isSelected = preset.id == selectedPreset.id
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.clickable { selectedPreset = preset }
+                        modifier = Modifier
+                            .width(72.dp)
+                            .clickable { selectedPreset = preset }
                     ) {
                         Box(
                             modifier = Modifier
@@ -260,6 +283,16 @@ fun ChatWallpaperScreen(
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
+                            val thumbRes = preset.drawableResId
+                            if (thumbRes != null) {
+                                Image(
+                                    painter = painterResource(id = thumbRes),
+                                    contentDescription = preset.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
                             if (isSelected) {
                                 Box(
                                     modifier = Modifier
@@ -283,15 +316,17 @@ fun ChatWallpaperScreen(
                         Text(
                             text = preset.name,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = if (isSelected) primaryTextColor else secondaryTextColor
+                            color = if (isSelected) primaryTextColor else secondaryTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
-            // Action Buttons (Set for Chat / Reset to Default)
+            // Action Buttons (Reset Default / Set for Chat or Global)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -316,7 +351,11 @@ fun ChatWallpaperScreen(
                     onClick = {
                         val toSave = if (selectedPreset.isDefault) null else selectedPreset.id
                         conversationPreferences.setWallpaper(conversationId, toSave)
-                        Toast.makeText(context, "Wallpaper set for this chat", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (isGlobalMode) "Global wallpaper updated" else "Wallpaper set for this chat",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         onBack()
                     },
                     modifier = Modifier
@@ -327,7 +366,10 @@ fun ChatWallpaperScreen(
                     ),
                     shape = RoundedCornerShape(24.dp)
                 ) {
-                    Text("Set for Chat", color = Color.White)
+                    Text(
+                        text = if (isGlobalMode) "Set Global Wallpaper" else "Set for Chat",
+                        color = Color.White
+                    )
                 }
             }
         }

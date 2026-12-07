@@ -55,7 +55,13 @@ data class ChatEntity(
     @ColumnInfo(defaultValue = "'EVERYONE'")
     val sendPermission: String = "EVERYONE", // EVERYONE, ADMINS_ONLY
     @ColumnInfo(defaultValue = "'EVERYONE'")
-    val replyPermission: String = "EVERYONE" // EVERYONE, ADMINS_ONLY
+    val replyPermission: String = "EVERYONE", // EVERYONE, ADMINS_ONLY
+    /** TEXT_ONLY or HIDDEN - visibility of history for members who join later. */
+    @ColumnInfo(defaultValue = "'HIDDEN'")
+    val newMemberHistoryMode: String = "HIDDEN",
+    /** Disappearing messages TTL in seconds (0 = off). Messages older than this are purged. */
+    @ColumnInfo(defaultValue = "0")
+    val disappearingSeconds: Long = 0L
 )
 
 fun ChatEntity.toDomain(): ChatConversation {

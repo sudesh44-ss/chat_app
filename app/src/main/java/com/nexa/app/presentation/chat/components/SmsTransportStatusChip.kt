@@ -31,7 +31,7 @@ fun SmsTransportStatusChip(
         SmsFallbackState.MESH_AVAILABLE -> "Mesh" to MaterialTheme.colorScheme.tertiary
         SmsFallbackState.SMS_READY -> "SMS ready" to MaterialTheme.colorScheme.secondary
         SmsFallbackState.SMS_SESSION_NOT_READY -> "SMS key not ready" to MaterialTheme.colorScheme.error
-        SmsFallbackState.SMS_PHONE_UNAVAILABLE -> "No phone number" to MaterialTheme.colorScheme.error
+        SmsFallbackState.SMS_PHONE_UNAVAILABLE -> "Number not shared" to MaterialTheme.colorScheme.error
         SmsFallbackState.SMS_SIM_UNAVAILABLE -> "No SIM" to MaterialTheme.colorScheme.error
         SmsFallbackState.SMS_GROUP_DISABLED -> "Group: SMS off" to MaterialTheme.colorScheme.outline
         SmsFallbackState.SMS_SENDING -> "SMS sending" to MaterialTheme.colorScheme.secondary

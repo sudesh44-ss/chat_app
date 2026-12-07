@@ -602,7 +602,7 @@ class GhostSessionManager(
             val updatedUnread = if (cur.isInsideGhostChat) 0 else cur.unreadGhostCount + deduped.size
             val sortedMessages = (cur.messages + deduped).sortedWith(
                 compareBy<GhostMessage>(
-                    { if (it.clientSeq > 0L) 0 else 1 },
+                    { if (it.clientSeq > 0L) 1 else 0 },
                     { it.clientSeq },
                     { it.timestamp }
                 )
@@ -651,7 +651,7 @@ class GhostSessionManager(
     fun sendGhostTyping(peerNxId: String, isTyping: Boolean) {
         scope.launch {
             try {
-                val myNxId = try {
+                val myNxId = localNxIdProvider?.invoke() ?: try {
                     NexaApplication.instance.database.userDao().getLocalProfile()?.nxId ?: "LOCAL_USER"
                 } catch (e: Exception) {
                     "LOCAL_USER"
@@ -664,7 +664,8 @@ class GhostSessionManager(
                     recipientNxId = peerNxId,
                     timestamp = System.currentTimeMillis()
                 )
-                NexaApplication.instance.webSocketManager.sendPacket(packet)
+                packetSender?.invoke(packet)
+                    ?: NexaApplication.instance.webSocketManager.sendPacket(packet)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to send ghost typing pulse", e)
             }
@@ -692,7 +693,7 @@ class GhostSessionManager(
      * Records local inline system notice and dispatches PACKET_GHOST_SCREENSHOT to peer.
      */
     fun handleLocalScreenshotCaptured(peerNxId: String, peerName: String, conversationId: String) {
-        val myNxId = try {
+        val myNxId = localNxIdProvider?.invoke() ?: try {
             NexaApplication.instance.secureStorage.getActiveNxId() ?: "LOCAL_USER"
         } catch (e: Exception) {
             "LOCAL_USER"
@@ -720,7 +721,8 @@ class GhostSessionManager(
                     recipientNxId = peerNxId,
                     timestamp = event.timestamp
                 )
-                NexaApplication.instance.webSocketManager.sendPacket(packet)
+                packetSender?.invoke(packet)
+                    ?: NexaApplication.instance.webSocketManager.sendPacket(packet)
                 Log.d(TAG, "Sent PACKET_GHOST_SCREENSHOT to $peerNxId")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to send PACKET_GHOST_SCREENSHOT", e)
@@ -858,7 +860,7 @@ class GhostSessionManager(
     fun buildTimeline(session: GhostSessionState): List<GhostTimelineItem> {
         val sortedMessages = session.messages.sortedWith(
             compareBy<GhostMessage>(
-                { if (it.clientSeq > 0L) 0 else 1 },
+                { if (it.clientSeq > 0L) 1 else 0 },
                 { it.clientSeq },
                 { it.timestamp }
             )

@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Chat
@@ -87,11 +88,18 @@ import com.nexa.app.core.theme.NexaVerifiedGreen
 import com.nexa.app.data.local.entity.ContactEntity
 import com.nexa.app.domain.model.DeviceContact
 import com.nexa.app.presentation.common.avatar.NexaAvatar
+import com.nexa.app.presentation.common.viewer.FullScreenProfilePhotoViewerDialog
 import com.nexa.app.presentation.common.viewer.ProfileImageViewerDialog
+import com.nexa.app.presentation.common.viewer.QuickContactAvatarPopover
+import com.nexa.app.presentation.common.viewer.QuickContactPopoverState
+import com.nexa.app.presentation.common.viewer.NotOnNexaInviteDialog
+import com.nexa.app.presentation.common.viewer.StartCallServiceDialog
 import com.nexa.app.presentation.contacts.components.AddContactByPhoneDialog
 import com.nexa.app.presentation.contacts.components.AddContactDialog
 import com.nexa.app.presentation.contacts.components.EditNicknameDialog
+import com.nexa.app.presentation.contacts.components.InviteContactProfileSheet
 import com.nexa.app.presentation.contacts.components.PeerProfileDialog
+import kotlinx.coroutines.launch
 
 /**
  * Dedicated Contacts screen displaying device address-book contacts,
@@ -106,6 +114,9 @@ fun ContactListScreen(
     onBack: () -> Unit = {},
     onStartChat: (nxId: String, participantName: String) -> Unit,
     onNavigateToPending: () -> Unit,
+    onStartCall: ((nxId: String, isVideo: Boolean) -> Unit)? = null,
+    onOpenPeerProfile: ((nxId: String, participantName: String) -> Unit)? = null,
+    onOpenDeviceContactProfile: ((DeviceContact) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -116,7 +127,298 @@ fun ContactListScreen(
     var contactForNicknameEdit by remember { mutableStateOf<ContactEntity?>(null) }
     var contactForProfileView by remember { mutableStateOf<ContactEntity?>(null) }
     var activeViewerPhoto by remember { mutableStateOf<Any?>(null) }
+    var popoverState by remember { mutableStateOf<QuickContactPopoverState?>(null) }
+    var popoverMutualContact by remember { mutableStateOf<ContactEntity?>(null) }
+    var popoverInviteDeviceContact by remember { mutableStateOf<DeviceContact?>(null) }
+    var inviteProfileContact by remember { mutableStateOf<DeviceContact?>(null) }
+    var callConfirmTarget by remember { mutableStateOf<QuickContactPopoverState?>(null) }
+    var invitePromptTarget by remember { mutableStateOf<DeviceContact?>(null) }
+    var fullScreenPhotoTarget by remember { mutableStateOf<QuickContactPopoverState?>(null) }
+    var pendingCallNxId by remember { mutableStateOf<String?>(null) }
+    var pendingCallIsVideo by remember { mutableStateOf(false) }
+    var devicePreviewPopup by remember { mutableStateOf<com.nexa.app.presentation.qr.QrScannedProfilePreview?>(null) }
+    var isDevicePreviewFollowBusy by remember { mutableStateOf(false) }
+    var devicePreviewFollowError by remember { mutableStateOf<String?>(null) }
+    var inlineFollowBusyNxIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var locallySentRequestNxIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val snackbarHostState = remember { androidx.compose.material3.SnackbarHostState() }
+    val nexaApp = context.applicationContext as? com.nexa.app.NexaApplication
+    val activeFollowingIds by remember(nexaApp) {
+        nexaApp?.followRepository?.observeActiveFollowingIds() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+    val activeConversations by remember(nexaApp) {
+        nexaApp?.chatRepository?.getConversations() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+    val activeFollowingSet = remember(activeFollowingIds) {
+        activeFollowingIds.map { it.trim().uppercase() }.toSet()
+    }
+    val activeChatParticipantSet = remember(activeConversations) {
+        activeConversations
+            .filter { chat ->
+                if (chat.chatType == "GROUP" || chat.participantNxId.isBlank()) return@filter false
+                val preview = chat.lastMessageText.trim()
+                preview.isNotBlank() &&
+                    preview != "Conversation started" &&
+                    preview != "Request sent · Waiting for acceptance" &&
+                    preview != "⏳ Request Sent · Waiting for acceptance" &&
+                    preview != "Cancelled · Not connected yet"
+            }
+            .map { it.participantNxId.trim().uppercase() }
+            .toSet()
+    }
+    LaunchedEffect(uiState.mutualFriends, uiState.pendingSent, activeFollowingSet, activeChatParticipantSet) {
+        val settledIds = (
+            uiState.mutualFriends.map { it.nxId.trim().uppercase() } +
+                uiState.pendingSent.map { it.nxId.trim().uppercase() } +
+                activeFollowingSet +
+                activeChatParticipantSet
+            ).toSet()
+        if (locallySentRequestNxIds.any { it in settledIds }) {
+            locallySentRequestNxIds = locallySentRequestNxIds - settledIds
+        }
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    val openPeerOrProfilePreviewPopup: (nxId: String, fallbackName: String, localPhone: String?) -> Unit = { nxId, fallbackName, localPhone ->
+        coroutineScope.launch {
+            val app = context.applicationContext as? com.nexa.app.NexaApplication
+            val followRepo = app?.followRepository
+            val isMutualFollow = runCatching { followRepo?.isMutualFollow(nxId) ?: false }.getOrDefault(false)
+            val isConnected = com.nexa.app.presentation.qr.QrProfilePrivacyEvaluator.isPeerActivelyConnectedInNexa(
+                nxId = nxId,
+                mutualContacts = uiState.mutualFriends,
+                isMutualFollow = isMutualFollow
+            )
+            if (isConnected) {
+                onStartChat(nxId, fallbackName)
+            } else {
+                val found = (app?.contactRepository?.lookupUserOnNexa(nxId, null)
+                    as? com.nexa.app.domain.repository.NexaUserLookupResult.Found)
+                    ?: com.nexa.app.domain.repository.NexaUserLookupResult.Found(
+                        nxId = nxId,
+                        displayName = fallbackName,
+                        phoneNumber = localPhone,
+                        isPhoneSharedByPeer = false
+                    )
+                val preview = com.nexa.app.presentation.qr.QrProfilePrivacyEvaluator.resolveFromManualLookup(
+                    found = found,
+                    enteredDisplayName = null,
+                    contactRepository = app?.contactRepository,
+                    followRepository = followRepo,
+                    isPhoneMatchedInLocalBook = !localPhone.isNullOrBlank()
+                )
+                devicePreviewFollowError = null
+                isDevicePreviewFollowBusy = false
+                devicePreviewPopup = preview
+            }
+        }
+    }
+
+    val sendSmsInvite: (DeviceContact) -> Unit = { target ->
+        val inviteIntent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("smsto:${target.normalizedNumber}")
+            putExtra("sms_body", "Hey! Connect with me on NEXA, the private end-to-end encrypted messenger.")
+        }
+        runCatching { context.startActivity(inviteIntent) }
+            .onFailure {
+                val fallbackShare = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, "Hey! Connect with me on NEXA, the private end-to-end encrypted messenger.")
+                }
+                runCatching { context.startActivity(Intent.createChooser(fallbackShare, "Invite ${target.displayName} to NEXA")) }
+            }
+    }
+
+    val openSystemDialer: (String) -> Unit = { phone ->
+        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}"))
+        runCatching { context.startActivity(dialIntent) }
+    }
+
+    val shareInviteLink: (DeviceContact) -> Unit = { target ->
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "Hey ${target.displayName}! Let's chat privately with E2EE on NEXA."
+            )
+        }
+        runCatching { context.startActivity(Intent.createChooser(shareIntent, "Invite ${target.displayName} to NEXA")) }
+    }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val targetNxId = pendingCallNxId
+        val isVideo = pendingCallIsVideo
+        val hasAudio = perms[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCamera = !isVideo ||
+            perms[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        pendingCallNxId = null
+        if (hasAudio && hasCamera && !targetNxId.isNullOrBlank()) {
+            onStartCall?.invoke(targetNxId, isVideo)
+        }
+    }
+
+    val triggerCall: (String, Boolean) -> Unit = { targetNxId, isVideo ->
+        val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCamera = !isVideo || ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasAudio && hasCamera) {
+            onStartCall?.invoke(targetNxId, isVideo)
+        } else {
+            pendingCallNxId = targetNxId
+            pendingCallIsVideo = isVideo
+            val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+            if (isVideo) perms.add(Manifest.permission.CAMERA)
+            callPermissionLauncher.launch(perms.toTypedArray())
+        }
+    }
+
+    popoverState?.let { state ->
+        val capturedMutual = popoverMutualContact
+        val capturedDeviceContact = popoverInviteDeviceContact
+        QuickContactAvatarPopover(
+            contactName = state.contactName,
+            avatarUrl = state.avatarUrl,
+            deviceContactPhotoUri = state.deviceContactPhotoUri,
+            isGroup = state.isGroup,
+            isFromChatHeader = false,
+            isPeerOnline = state.isPeerOnline,
+            isPeerTyping = state.isPeerTyping,
+            isNexaUser = state.isNexaUser,
+            subtitleTag = state.subtitleTag,
+            onDismiss = { popoverState = null },
+            onPhotoClick = {
+                popoverState = null
+                fullScreenPhotoTarget = state
+            },
+            onOpenChat = if (state.isNexaUser && !state.nxId.isNullOrBlank()) {
+                {
+                    popoverState = null
+                    openPeerOrProfilePreviewPopup(state.nxId, state.contactName, state.phoneNumber)
+                }
+            } else if (!state.isNexaUser && capturedDeviceContact != null) {
+                {
+                    popoverState = null
+                    invitePromptTarget = capturedDeviceContact
+                }
+            } else null,
+            onVoiceCall = if (state.isNexaUser && !state.isGroup && !state.nxId.isNullOrBlank() && onStartCall != null) {
+                {
+                    popoverState = null
+                    callConfirmTarget = state
+                }
+            } else if (!state.isNexaUser && !state.phoneNumber.isNullOrBlank()) {
+                {
+                    popoverState = null
+                    openSystemDialer(state.phoneNumber)
+                }
+            } else null,
+            onInviteContact = if (!state.isNexaUser && capturedDeviceContact != null) {
+                {
+                    popoverState = null
+                    invitePromptTarget = capturedDeviceContact
+                }
+            } else null,
+            onViewContact = {
+                popoverState = null
+                if (!state.isNexaUser && capturedDeviceContact != null) {
+                    if (onOpenDeviceContactProfile != null) {
+                        onOpenDeviceContactProfile(capturedDeviceContact)
+                    } else {
+                        inviteProfileContact = capturedDeviceContact
+                    }
+                } else if (!state.nxId.isNullOrBlank()) {
+                    if (onOpenPeerProfile != null) {
+                        onOpenPeerProfile(state.nxId, state.contactName)
+                    } else if (capturedMutual != null) {
+                        contactForProfileView = capturedMutual
+                    }
+                }
+            }
+        )
+    }
+
+    callConfirmTarget?.let { target ->
+        val nxId = target.nxId
+        if (!nxId.isNullOrBlank()) {
+            StartCallServiceDialog(
+                contactName = target.contactName,
+                onVoiceCall = { triggerCall(nxId, false) },
+                onVideoCall = { triggerCall(nxId, true) },
+                onDismiss = { callConfirmTarget = null }
+            )
+        }
+    }
+
+    invitePromptTarget?.let { target ->
+        NotOnNexaInviteDialog(
+            contactName = target.displayName,
+            onSendInvite = { sendSmsInvite(target) },
+            onDismiss = { invitePromptTarget = null }
+        )
+    }
+
+    fullScreenPhotoTarget?.let { target ->
+        val viewerModel = target.avatarUrl?.takeIf { it.isNotBlank() }
+            ?: target.deviceContactPhotoUri?.takeIf { it.isNotBlank() }
+        val capturedDeviceContact = popoverInviteDeviceContact
+        val viewerSubtitle = when {
+            !target.isNexaUser -> target.phoneNumber?.takeIf { it.isNotBlank() }?.let { "Not on NEXA yet • $it" } ?: "Not on NEXA yet"
+            !target.phoneNumber.isNullOrBlank() -> target.phoneNumber
+            !target.nxId.isNullOrBlank() -> target.nxId
+            else -> null
+        }
+        FullScreenProfilePhotoViewerDialog(
+            imageModel = viewerModel,
+            contactName = target.contactName,
+            isGroup = target.isGroup,
+            subtitleCaption = viewerSubtitle,
+            onDismiss = { fullScreenPhotoTarget = null },
+            onOpenChat = target.nxId?.takeIf { target.isNexaUser }?.let { nxId ->
+                {
+                    fullScreenPhotoTarget = null
+                    onStartChat(nxId, target.contactName)
+                }
+            },
+            onVoiceCall = target.nxId?.takeIf { target.isNexaUser && onStartCall != null }?.let { nxId ->
+                {
+                    fullScreenPhotoTarget = null
+                    callConfirmTarget = target
+                }
+            },
+            onViewContact = if (target.isNexaUser && !target.nxId.isNullOrBlank()) {
+                {
+                    fullScreenPhotoTarget = null
+                    if (onOpenPeerProfile != null) {
+                        onOpenPeerProfile(target.nxId, target.contactName)
+                    } else if (popoverMutualContact != null) {
+                        contactForProfileView = popoverMutualContact
+                    }
+                }
+            } else if (!target.isNexaUser && capturedDeviceContact != null) {
+                {
+                    fullScreenPhotoTarget = null
+                    if (onOpenDeviceContactProfile != null) {
+                        onOpenDeviceContactProfile(capturedDeviceContact)
+                    } else {
+                        inviteProfileContact = capturedDeviceContact
+                    }
+                }
+            } else null
+        )
+    }
+
+    inviteProfileContact?.let { inviteTarget ->
+        InviteContactProfileSheet(
+            contact = inviteTarget,
+            onInviteViaSms = { sendSmsInvite(inviteTarget) },
+            onShareInviteLink = { shareInviteLink(inviteTarget) },
+            onPhotoClick = { photo -> activeViewerPhoto = photo },
+            onDismiss = { inviteProfileContact = null }
+        )
+    }
 
     val photoToView = activeViewerPhoto
     if (photoToView != null) {
@@ -191,6 +493,7 @@ fun ContactListScreen(
     }
 
     Scaffold(
+        snackbarHost = { androidx.compose.material3.SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -375,10 +678,23 @@ fun ContactListScreen(
                                         contactForNicknameEdit = contact
                                     },
                                     onViewProfile = {
-                                        contactForProfileView = contact
+                                        if (onOpenPeerProfile != null) {
+                                            onOpenPeerProfile(contact.nxId, contact.effectiveDisplayName)
+                                        } else {
+                                            contactForProfileView = contact
+                                        }
                                     },
-                                    onPhotoClick = { photoModel ->
-                                        activeViewerPhoto = photoModel
+                                    onAvatarClick = {
+                                        popoverInviteDeviceContact = null
+                                        popoverMutualContact = contact
+                                        popoverState = QuickContactPopoverState(
+                                            contactName = contact.effectiveDisplayName,
+                                            avatarUrl = contact.effectiveAvatarUrl,
+                                            deviceContactPhotoUri = contact.deviceContactPhotoUri,
+                                            isGroup = false,
+                                            isNexaUser = true,
+                                            nxId = contact.nxId
+                                        )
                                     }
                                 )
                                 HorizontalDivider(
@@ -403,22 +719,80 @@ fun ContactListScreen(
                                 items = uiState.deviceContacts,
                                 key = { index, contact -> "device_${contact.id}_${contact.normalizedNumber}_$index" }
                             ) { _, contact ->
+                                val nxIdUpper = contact.nexaNxId?.trim()?.uppercase().orEmpty()
+                                val rowActionState = if (contact.isNexaUser && nxIdUpper.isNotBlank()) {
+                                    NexaContactsActionEvaluator.resolveRowActionState(
+                                        nxId = nxIdUpper,
+                                        mutualContacts = uiState.mutualFriends,
+                                        pendingSentContacts = uiState.pendingSent,
+                                        outgoingRequests = uiState.outgoingRequests,
+                                        activeFollowingNxIds = activeFollowingSet,
+                                        activeChatParticipantNxIds = activeChatParticipantSet,
+                                        locallySentRequestNxIds = locallySentRequestNxIds
+                                    )
+                                } else {
+                                    NexaContactRowActionState.FOLLOW
+                                }
                                 DeviceContactItemRow(
                                     contact = contact,
+                                    rowActionState = rowActionState,
+                                    isFollowBusy = nxIdUpper.isNotBlank() && inlineFollowBusyNxIds.contains(nxIdUpper),
                                     onStartChat = {
                                         if (contact.nexaNxId != null) {
                                             onStartChat(contact.nexaNxId, contact.displayName)
                                         }
                                     },
-                                    onInvite = {
-                                        val inviteIntent = Intent(Intent.ACTION_SENDTO).apply {
-                                            data = Uri.parse("smsto:${contact.normalizedNumber}")
-                                            putExtra("sms_body", "Hey! Connect with me on NEXA, the private end-to-end encrypted messenger.")
+                                    onInlineFollow = {
+                                        val targetNxId = contact.nexaNxId?.trim().orEmpty()
+                                        if (targetNxId.isNotBlank() && !inlineFollowBusyNxIds.contains(nxIdUpper)) {
+                                            inlineFollowBusyNxIds = inlineFollowBusyNxIds + nxIdUpper
+                                            coroutineScope.launch {
+                                                val followRes = NexaContactsActionEvaluator.executeInlineFollowOutcome(
+                                                    nxId = targetNxId,
+                                                    displayName = contact.displayName,
+                                                    avatarUrl = contact.avatarUri,
+                                                    followRepository = nexaApp?.followRepository,
+                                                    contactRepository = nexaApp?.contactRepository,
+                                                    requestManager = nexaApp?.unifiedConnectionRequestManager
+                                                )
+                                                followRes.onSuccess { (resultingState, outcome) ->
+                                                    if (resultingState == NexaContactRowActionState.REQUEST_SENT) {
+                                                        locallySentRequestNxIds = locallySentRequestNxIds + nxIdUpper
+                                                    }
+                                                    viewModel.loadOutgoingRequests()
+                                                    snackbarHostState.showSnackbar(outcome.confirmationToast)
+                                                }.onFailure { err ->
+                                                    snackbarHostState.showSnackbar(
+                                                        err.localizedMessage ?: "Failed to send request to ${contact.displayName}"
+                                                    )
+                                                }
+                                                inlineFollowBusyNxIds = inlineFollowBusyNxIds - nxIdUpper
+                                            }
                                         }
-                                        context.startActivity(inviteIntent)
                                     },
-                                    onPhotoClick = { photoModel ->
-                                        activeViewerPhoto = photoModel
+                                    onRequestSentClick = {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Request already sent · Waiting for acceptance",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    onInvite = {
+                                        sendSmsInvite(contact)
+                                    },
+                                    onAvatarClick = {
+                                        popoverMutualContact = null
+                                        popoverInviteDeviceContact = contact
+                                        popoverState = QuickContactPopoverState(
+                                            contactName = contact.displayName,
+                                            avatarUrl = null,
+                                            deviceContactPhotoUri = contact.avatarUri,
+                                            isGroup = false,
+                                            isNexaUser = contact.isNexaUser,
+                                            nxId = contact.nexaNxId,
+                                            phoneNumber = contact.phoneNumber,
+                                            contactId = contact.contactId ?: contact.id
+                                        )
                                     }
                                 )
                                 HorizontalDivider(
@@ -478,17 +852,52 @@ fun ContactListScreen(
                 },
                 onStartChat = { nxId, name ->
                     showAddPhoneDialog = false
-                    onStartChat(nxId, name)
+                    openPeerOrProfilePreviewPopup(nxId, name, null)
                 }
             )
         }
 
         // Phase D: Discover User by NX-ID & Send Connection Request Dialog
         if (showAddNxIdDialog) {
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val followRepo = (context.applicationContext as? com.nexa.app.NexaApplication)?.followRepository
+            val lookupScope = androidx.compose.runtime.rememberCoroutineScope()
+            val discoveredNxId = uiState.discoveredUser?.nxId.orEmpty()
+            val discoveredFollowSummary by androidx.compose.runtime.remember(discoveredNxId, followRepo) {
+                if (followRepo != null && discoveredNxId.isNotBlank()) {
+                    followRepo.observeFollowSummary(discoveredNxId)
+                } else {
+                    kotlinx.coroutines.flow.flowOf(com.nexa.app.domain.repository.PeerFollowSummary(targetNxId = discoveredNxId))
+                }
+            }.collectAsState(initial = com.nexa.app.domain.repository.PeerFollowSummary(targetNxId = discoveredNxId))
+            var isFollowLookupBusy by remember { mutableStateOf(false) }
+            var pendingUnfollowLookupUser by remember { mutableStateOf<com.nexa.app.data.remote.dto.DiscoveredUserDto?>(null) }
+
+            LaunchedEffect(discoveredNxId, followRepo) {
+                if (followRepo != null && discoveredNxId.isNotBlank()) {
+                    followRepo.refreshFollowStats(discoveredNxId)
+                }
+            }
+
             AddContactDialog(
                 isPoWComputing = uiState.isPoWComputing,
                 isSearching = uiState.isSearchingUser,
                 discoveredUser = uiState.discoveredUser,
+                followState = if (followRepo != null && discoveredNxId.isNotBlank()) discoveredFollowSummary.state else null,
+                isFollowBusy = isFollowLookupBusy,
+                onFollowClick = { user ->
+                    val repo = followRepo ?: return@AddContactDialog
+                    if (isFollowLookupBusy) return@AddContactDialog
+                    if (discoveredFollowSummary.state == com.nexa.app.domain.repository.FollowRelationshipState.NOT_FOLLOWING) {
+                        isFollowLookupBusy = true
+                        lookupScope.launch {
+                            repo.followUser(user.nxId, user.displayName, user.avatarUrl)
+                            isFollowLookupBusy = false
+                        }
+                    } else {
+                        pendingUnfollowLookupUser = user
+                    }
+                },
                 onDismiss = {
                     showAddNxIdDialog = false
                     viewModel.clearDiscoveredUser()
@@ -503,6 +912,68 @@ fun ContactListScreen(
                     }
                 }
             )
+
+            pendingUnfollowLookupUser?.let { target ->
+                com.nexa.app.presentation.profile.components.UnfollowConfirmationDialog(
+                    displayName = target.displayName,
+                    isPendingRequest = discoveredFollowSummary.state == com.nexa.app.domain.repository.FollowRelationshipState.PENDING_APPROVAL,
+                    onConfirm = {
+                        pendingUnfollowLookupUser = null
+                        val repo = followRepo ?: return@UnfollowConfirmationDialog
+                        isFollowLookupBusy = true
+                        lookupScope.launch {
+                            val resetManager = (context.applicationContext as? com.nexa.app.NexaApplication)?.unfollowResetManager
+                            if (resetManager != null) {
+                                resetManager.unfollowAndHardReset(target.nxId)
+                            } else {
+                                repo.unfollowUser(target.nxId)
+                            }
+                            isFollowLookupBusy = false
+                        }
+                    },
+                    onDismiss = { pendingUnfollowLookupUser = null }
+                )
+            }
+        }
+
+        devicePreviewPopup?.let { preview ->
+            val app = context.applicationContext as? com.nexa.app.NexaApplication
+            com.nexa.app.presentation.qr.components.QrScannedProfilePopup(
+                profile = preview,
+                isLoadingProfile = false,
+                isFollowLoading = isDevicePreviewFollowBusy,
+                actionError = devicePreviewFollowError,
+                onFollowClick = {
+                    if (isDevicePreviewFollowBusy) return@QrScannedProfilePopup
+                    isDevicePreviewFollowBusy = true
+                    devicePreviewFollowError = null
+                    coroutineScope.launch {
+                        val res = com.nexa.app.presentation.qr.QrProfilePrivacyEvaluator.performPopupFollow(
+                            preview = preview,
+                            followRepository = app?.followRepository,
+                            contactRepository = app?.contactRepository,
+                            requestManager = app?.unifiedConnectionRequestManager,
+                            source = com.nexa.app.domain.manager.RequestEntrySource.CONTACTS_LIST
+                        )
+                        isDevicePreviewFollowBusy = false
+                        res.onSuccess { updated ->
+                            devicePreviewPopup = updated
+                        }.onFailure { err ->
+                            devicePreviewFollowError = err.localizedMessage ?: "Failed to follow user"
+                        }
+                    }
+                },
+                onDone = {
+                    devicePreviewFollowError = null
+                    isDevicePreviewFollowBusy = false
+                    devicePreviewPopup = null
+                },
+                onCancel = {
+                    devicePreviewFollowError = null
+                    isDevicePreviewFollowBusy = false
+                    devicePreviewPopup = null
+                }
+            )
         }
     }
 }
@@ -510,25 +981,43 @@ fun ContactListScreen(
 @Composable
 private fun DeviceContactItemRow(
     contact: DeviceContact,
+    rowActionState: NexaContactRowActionState = NexaContactRowActionState.CHAT,
+    isFollowBusy: Boolean = false,
     onStartChat: () -> Unit,
+    onInlineFollow: () -> Unit = {},
+    onRequestSentClick: () -> Unit = {},
     onInvite: () -> Unit,
-    onPhotoClick: ((Any) -> Unit)? = null
+    onAvatarClick: () -> Unit = {}
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = { if (contact.isNexaUser) onStartChat() else onInvite() })
+            .clickable(onClick = {
+                if (!contact.isNexaUser) {
+                    onInvite()
+                } else when (rowActionState) {
+                    NexaContactRowActionState.CHAT -> onStartChat()
+                    NexaContactRowActionState.FOLLOW -> onInlineFollow()
+                    NexaContactRowActionState.REQUEST_SENT -> onRequestSentClick()
+                }
+            })
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Universal 3-Tier Priority Avatar (Photo viewer only when photo exists)
-        NexaAvatar(
-            nexaAvatarUrl = null,
-            deviceContactPhotoUri = contact.avatarUri,
-            displayName = contact.displayName,
-            size = 46.dp,
-            onPhotoClick = onPhotoClick
-        )
+        // Universal 3-Tier Priority Avatar (Always triggers QuickContactAvatarPopover on tap)
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onAvatarClick)
+        ) {
+            NexaAvatar(
+                nexaAvatarUrl = null,
+                deviceContactPhotoUri = contact.avatarUri,
+                displayName = contact.displayName,
+                size = 46.dp,
+                onPhotoClick = null
+            )
+        }
 
         Spacer(modifier = Modifier.width(14.dp))
 
@@ -574,19 +1063,62 @@ private fun DeviceContactItemRow(
 
         // Action Trigger Button
         if (contact.isNexaUser) {
-            Button(
-                onClick = onStartChat,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = NexaVerifiedGreen,
-                    contentColor = MaterialTheme.colorScheme.surface
-                ),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier.height(34.dp)
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Chat", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            when (rowActionState) {
+                NexaContactRowActionState.CHAT -> {
+                    Button(
+                        onClick = onStartChat,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NexaVerifiedGreen,
+                            contentColor = MaterialTheme.colorScheme.surface
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Chat", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                NexaContactRowActionState.FOLLOW -> {
+                    OutlinedButton(
+                        onClick = onInlineFollow,
+                        enabled = !isFollowBusy,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = NexaVerifiedGreen.copy(alpha = 0.14f),
+                            contentColor = NexaVerifiedGreen
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NexaVerifiedGreen),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        if (isFollowBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = NexaVerifiedGreen
+                            )
+                        } else {
+                            Text("+ Follow", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                NexaContactRowActionState.REQUEST_SENT -> {
+                    OutlinedButton(
+                        onClick = onRequestSentClick,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xFF1F2735),
+                            contentColor = Color(0xFFD0D7E2)
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF394559)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("⏳ Request Sent", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         } else {
             OutlinedButton(
@@ -742,7 +1274,7 @@ private fun MutualContactItemRow(
     onStartChat: () -> Unit,
     onEditNickname: () -> Unit,
     onViewProfile: () -> Unit = {},
-    onPhotoClick: ((Any) -> Unit)? = null
+    onAvatarClick: () -> Unit = {}
 ) {
     Row(
         modifier = Modifier
@@ -751,14 +1283,20 @@ private fun MutualContactItemRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Universal 3-Tier Priority Avatar (Photo viewer only when photo exists)
-        NexaAvatar(
-            nexaAvatarUrl = contact.effectiveAvatarUrl,
-            deviceContactPhotoUri = contact.deviceContactPhotoUri,
-            displayName = contact.effectiveDisplayName,
-            size = 46.dp,
-            onPhotoClick = onPhotoClick
-        )
+        // Universal 3-Tier Priority Avatar (Always triggers QuickContactAvatarPopover on tap)
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onAvatarClick)
+        ) {
+            NexaAvatar(
+                nexaAvatarUrl = contact.effectiveAvatarUrl,
+                deviceContactPhotoUri = contact.deviceContactPhotoUri,
+                displayName = contact.effectiveDisplayName,
+                size = 46.dp,
+                onPhotoClick = null
+            )
+        }
 
         Spacer(modifier = Modifier.width(14.dp))
 

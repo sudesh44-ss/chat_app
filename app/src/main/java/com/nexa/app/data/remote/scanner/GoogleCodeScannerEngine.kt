@@ -58,4 +58,28 @@ class GoogleCodeScannerEngine(private val context: Context) {
                 continuation.resume(Result.failure(error))
             }
     }
+
+    suspend fun scanQrRawText(): Result<String> = suspendCancellableCoroutine { continuation ->
+        if (!isGooglePlayServicesAvailable()) {
+            continuation.resume(Result.failure(IllegalStateException("Google Play Services unavailable on this device")))
+            return@suspendCancellableCoroutine
+        }
+
+        val scanner = GmsBarcodeScanning.getClient(context, options)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val rawValue = barcode.rawValue?.trim()
+                if (rawValue.isNullOrBlank()) {
+                    continuation.resume(Result.failure(IllegalArgumentException("Empty QR code scanned")))
+                } else {
+                    continuation.resume(Result.success(rawValue))
+                }
+            }
+            .addOnCanceledListener {
+                continuation.resume(Result.failure(java.util.concurrent.CancellationException("QR scan cancelled by user")))
+            }
+            .addOnFailureListener { error ->
+                continuation.resume(Result.failure(error))
+            }
+    }
 }

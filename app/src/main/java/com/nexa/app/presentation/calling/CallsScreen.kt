@@ -78,7 +78,9 @@ import com.nexa.app.data.local.entity.ContactEntity
 import com.nexa.app.presentation.common.avatar.NexaAvatar
 import com.nexa.app.presentation.common.avatar.PresenceAvatarBadge
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
+import com.nexa.app.presentation.common.viewer.FullScreenProfilePhotoViewerDialog
 import com.nexa.app.presentation.common.viewer.QuickContactAvatarPopover
+import com.nexa.app.presentation.common.viewer.StartCallServiceDialog
 import com.nexa.app.presentation.dashboard.components.BottomNavDestination
 import com.nexa.app.presentation.dashboard.components.NexaFloatingBottomNavigation
 import kotlinx.coroutines.launch
@@ -118,8 +120,10 @@ fun CallsScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var showNewCallDialog by remember { mutableStateOf(false) }
 
-    // Quick avatar preview popover
+    // Quick avatar preview popover & 2-step fullscreen viewer
     var popoverCallItem by remember { mutableStateOf<CallUiItem?>(null) }
+    var fullScreenCallItem by remember { mutableStateOf<CallUiItem?>(null) }
+    var pendingCallConfirmItem by remember { mutableStateOf<CallUiItem?>(null) }
     val presenceMap by com.nexa.app.core.presence.DefaultPresenceRepository.getInstance().observeAllPresence().collectAsState()
 
     // Long-press context menu item
@@ -502,22 +506,57 @@ fun CallsScreen(
             isPeerOnline = popoverPresenceUi.isGreenDotVisible,
             isPeerTyping = popoverPresenceUi.isTyping,
             onDismiss = { popoverCallItem = null },
-            onPhotoClick = { popoverCallItem = null },
+            onPhotoClick = {
+                popoverCallItem = null
+                fullScreenCallItem = item
+            },
             onOpenChat = {
                 popoverCallItem = null
                 onOpenChat(item.peerNxId)
             },
             onVoiceCall = {
                 popoverCallItem = null
-                initiateCall(item.peerNxId, false)
-            },
-            onVideoCall = {
-                popoverCallItem = null
-                initiateCall(item.peerNxId, true)
+                pendingCallConfirmItem = item
             },
             onViewContact = {
                 popoverCallItem = null
                 onViewContact(item.peerNxId)
+            }
+        )
+    }
+
+    pendingCallConfirmItem?.let { target ->
+        StartCallServiceDialog(
+            contactName = target.displayName,
+            onVoiceCall = { initiateCall(target.peerNxId, false) },
+            onVideoCall = { initiateCall(target.peerNxId, true) },
+            onDismiss = { pendingCallConfirmItem = null }
+        )
+    }
+
+    fullScreenCallItem?.let { target ->
+        FullScreenProfilePhotoViewerDialog(
+            imageModel = target.avatarUrl?.takeIf { it.isNotBlank() }
+                ?: target.deviceContactPhotoUri?.takeIf { it.isNotBlank() },
+            contactName = target.displayName,
+            isGroup = false,
+            subtitleCaption = target.peerNxId,
+            onDismiss = { fullScreenCallItem = null },
+            onOpenChat = {
+                fullScreenCallItem = null
+                onOpenChat(target.peerNxId)
+            },
+            onVoiceCall = {
+                fullScreenCallItem = null
+                initiateCall(target.peerNxId, false)
+            },
+            onVideoCall = {
+                fullScreenCallItem = null
+                initiateCall(target.peerNxId, true)
+            },
+            onViewContact = {
+                fullScreenCallItem = null
+                onViewContact(target.peerNxId)
             }
         )
     }

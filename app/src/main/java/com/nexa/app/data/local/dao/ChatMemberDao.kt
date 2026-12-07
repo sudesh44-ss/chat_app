@@ -33,4 +33,14 @@ interface ChatMemberDao {
 
     @Query("SELECT COUNT(*) FROM chat_members WHERE chatId = :chatId AND membershipState = 'ACTIVE'")
     suspend fun countActiveMembers(chatId: String): Int
+
+    /**
+     * Past participants: rows that left or were removed. Kept locally so the group info screen
+     * can show who is no longer in the group (no phone numbers, NX-IDs only).
+     */
+    @Query(
+        "SELECT * FROM chat_members WHERE chatId = :chatId AND membershipState != 'ACTIVE' " +
+            "ORDER BY COALESCE(leftAt, joinedAt) DESC LIMIT 100"
+    )
+    fun getPastMembersFlow(chatId: String): Flow<List<ChatMemberEntity>>
 }

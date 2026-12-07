@@ -46,14 +46,14 @@ func (r *PostgresRepository) SearchUserByNxID(ctx context.Context, requesterNxID
 
 	// Query target account public details
 	query := `
-		SELECT nx_id, profile_name, COALESCE(avatar_url, ''), COALESCE(bio, ''), public_key_hex, created_at
+		SELECT nx_id, profile_name, COALESCE(avatar_url, ''), COALESCE(bio, ''), public_key_hex, COALESCE(dh_key_hex, ''), created_at
 		FROM accounts
 		WHERE nx_id = $1
 		LIMIT 1;
 	`
 	var p PublicProfile
 	err = r.pool.QueryRow(ctx, query, targetNxID).Scan(
-		&p.NxID, &p.DisplayName, &p.AvatarUrl, &p.Bio, &p.PublicKeyHex, &p.CreatedAt,
+		&p.NxID, &p.DisplayName, &p.AvatarUrl, &p.Bio, &p.PublicKeyHex, &p.DhKeyHex, &p.CreatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -221,7 +221,7 @@ func (r *PostgresRepository) GetIncomingRequests(ctx context.Context, recipientN
 	query := `
 		SELECT 
 			r.id, r.sender_nx_id, r.recipient_nx_id, COALESCE(r.intro_message, ''), r.status, r.created_at, r.updated_at, r.expires_at,
-			a.profile_name, COALESCE(a.avatar_url, ''), COALESCE(a.bio, ''), a.public_key_hex, a.created_at
+			a.profile_name, COALESCE(a.avatar_url, ''), COALESCE(a.bio, ''), a.public_key_hex, COALESCE(a.dh_key_hex, ''), a.created_at
 		FROM connection_requests r
 		JOIN accounts a ON r.sender_nx_id = a.nx_id
 		LEFT JOIN user_blocks b ON (b.blocker_nx_id = $1 AND b.blocked_nx_id = r.sender_nx_id)
@@ -245,7 +245,7 @@ func (r *PostgresRepository) GetIncomingRequests(ctx context.Context, recipientN
 		req.Profile = &PublicProfile{}
 		err := rows.Scan(
 			&req.ID, &req.SenderNxID, &req.RecipientNxID, &req.IntroMessage, &req.Status, &req.CreatedAt, &req.UpdatedAt, &req.ExpiresAt,
-			&req.Profile.DisplayName, &req.Profile.AvatarUrl, &req.Profile.Bio, &req.Profile.PublicKeyHex, &req.Profile.CreatedAt,
+			&req.Profile.DisplayName, &req.Profile.AvatarUrl, &req.Profile.Bio, &req.Profile.PublicKeyHex, &req.Profile.DhKeyHex, &req.Profile.CreatedAt,
 		)
 		if err != nil {
 			return nil, err
@@ -274,7 +274,7 @@ func (r *PostgresRepository) GetOutgoingRequests(ctx context.Context, senderNxID
 	query := `
 		SELECT 
 			r.id, r.sender_nx_id, r.recipient_nx_id, COALESCE(r.intro_message, ''), r.status, r.created_at, r.updated_at, r.expires_at,
-			a.profile_name, COALESCE(a.avatar_url, ''), COALESCE(a.bio, ''), a.public_key_hex, a.created_at
+			a.profile_name, COALESCE(a.avatar_url, ''), COALESCE(a.bio, ''), a.public_key_hex, COALESCE(a.dh_key_hex, ''), a.created_at
 		FROM connection_requests r
 		JOIN accounts a ON r.recipient_nx_id = a.nx_id
 		WHERE r.sender_nx_id = $1
@@ -296,7 +296,7 @@ func (r *PostgresRepository) GetOutgoingRequests(ctx context.Context, senderNxID
 		req.Profile = &PublicProfile{}
 		err := rows.Scan(
 			&req.ID, &req.SenderNxID, &req.RecipientNxID, &req.IntroMessage, &req.Status, &req.CreatedAt, &req.UpdatedAt, &req.ExpiresAt,
-			&req.Profile.DisplayName, &req.Profile.AvatarUrl, &req.Profile.Bio, &req.Profile.PublicKeyHex, &req.Profile.CreatedAt,
+			&req.Profile.DisplayName, &req.Profile.AvatarUrl, &req.Profile.Bio, &req.Profile.PublicKeyHex, &req.Profile.DhKeyHex, &req.Profile.CreatedAt,
 		)
 		if err != nil {
 			return nil, err
@@ -444,7 +444,7 @@ func (r *PostgresRepository) ListConnections(ctx context.Context, userNxID strin
 
 	query := `
 		SELECT 
-			a.nx_id, a.profile_name, COALESCE(a.avatar_url, ''), COALESCE(a.bio, ''), a.public_key_hex, c.created_at
+			a.nx_id, a.profile_name, COALESCE(a.avatar_url, ''), COALESCE(a.bio, ''), a.public_key_hex, COALESCE(a.dh_key_hex, ''), c.created_at
 		FROM connections c
 		JOIN accounts a ON a.nx_id = CASE WHEN c.user_a_nx_id = $1 THEN c.user_b_nx_id ELSE c.user_a_nx_id END
 		LEFT JOIN user_blocks b ON (
@@ -467,7 +467,7 @@ func (r *PostgresRepository) ListConnections(ctx context.Context, userNxID strin
 	var results []*PublicProfile
 	for rows.Next() {
 		var p PublicProfile
-		if err := rows.Scan(&p.NxID, &p.DisplayName, &p.AvatarUrl, &p.Bio, &p.PublicKeyHex, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.NxID, &p.DisplayName, &p.AvatarUrl, &p.Bio, &p.PublicKeyHex, &p.DhKeyHex, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		p.IsConnected = true

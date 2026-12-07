@@ -1,5 +1,6 @@
 package com.nexa.app.presentation.settings.network
 
+import androidx.activity.compose.BackHandler
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -69,6 +70,7 @@ import com.nexa.app.core.theme.isNexaDarkTheme
 import com.nexa.app.data.local.preferences.MediaAutoReceiveMode
 import com.nexa.app.data.local.preferences.MediaAutoReceivePreferences
 import com.nexa.app.data.local.preferences.NearbyMeshPreferences
+import com.nexa.app.data.local.preferences.StorageAndDataPreferences
 import com.nexa.app.data.remote.dtn.MeshState
 import com.nexa.app.domain.repository.DtnRepository
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
@@ -190,7 +192,10 @@ fun StorageDataScreen(
     context: Context,
     mediaAutoReceivePreferences: MediaAutoReceivePreferences,
     storageManager: NexaStorageManager = remember { NexaStorageManager(context) },
-    onNavigateBack: () -> Unit
+    onNavigateBack: () -> Unit,
+    storageAndDataPreferences: StorageAndDataPreferences = remember { StorageAndDataPreferences(context) },
+    onDeleteAllDrafts: (suspend () -> Int)? = null,
+    onClearLocalDatabase: (suspend () -> Unit)? = null
 ) {
     val coroutineScope = rememberCoroutineScope()
     val isDark = isNexaDarkTheme()
@@ -201,6 +206,7 @@ fun StorageDataScreen(
     var isCalculating by remember { mutableStateOf(true) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var activeSubRoute by remember { mutableStateOf(StorageDataSubRoute.MAIN) }
 
     val autoReceiveMode by mediaAutoReceivePreferences.state.collectAsState()
 
@@ -214,6 +220,31 @@ fun StorageDataScreen(
 
     LaunchedEffect(Unit) {
         refreshUsage()
+    }
+
+    BackHandler(enabled = activeSubRoute != StorageDataSubRoute.MAIN) {
+        activeSubRoute = StorageDataSubRoute.MAIN
+    }
+
+    if (activeSubRoute == StorageDataSubRoute.STORAGE_USAGE) {
+        StorageUsageDetailView(
+            storageManager = storageManager,
+            storageAndDataPreferences = storageAndDataPreferences,
+            overallBreakdown = breakdown,
+            onClearLocalDatabase = onClearLocalDatabase,
+            onNavigateBack = { activeSubRoute = StorageDataSubRoute.MAIN },
+            onStorageChanged = { refreshUsage() }
+        )
+        return
+    }
+
+    if (activeSubRoute == StorageDataSubRoute.DATA_USAGE) {
+        DataUsageDetailView(
+            storageAndDataPreferences = storageAndDataPreferences,
+            onOpenAutoDownloadSettings = { activeSubRoute = StorageDataSubRoute.MAIN },
+            onNavigateBack = { activeSubRoute = StorageDataSubRoute.MAIN }
+        )
+        return
     }
 
     SettingsDetailPage(title = "Storage & Data", onBack = onNavigateBack) {
@@ -526,6 +557,15 @@ fun StorageDataScreen(
                 onClick = { mediaAutoReceivePreferences.setMode(MediaAutoReceiveMode.WIFI_AND_MOBILE_DATA) }
             )
         }
+
+        GranularStorageAndDataSection(
+            storageAndDataPreferences = storageAndDataPreferences,
+            mediaAutoReceivePreferences = mediaAutoReceivePreferences,
+            onOpenStorageUsage = { activeSubRoute = StorageDataSubRoute.STORAGE_USAGE },
+            onOpenDataUsage = { activeSubRoute = StorageDataSubRoute.DATA_USAGE },
+            onDeleteAllDrafts = onDeleteAllDrafts,
+            onStatusMessage = { msg -> statusMessage = msg }
+        )
 
         Spacer(modifier = Modifier.height(8.dp))
 

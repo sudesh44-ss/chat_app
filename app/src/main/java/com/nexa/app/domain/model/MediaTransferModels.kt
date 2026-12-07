@@ -8,6 +8,7 @@ import com.nexa.app.data.local.entity.TransferEntity
 enum class TransferStage {
     SANDBOX_SCANNING,
     QUEUED_IN_FIFO,
+    QUEUED_OFFLINE,
     TRANSFERRING,
     VERIFIED_COMPLETE,
     BLOCKED_THREAT,
@@ -40,6 +41,7 @@ fun TransferEntity.resolveTransferStage(): TransferStage {
         st.contains("REJECTED") || sec == "SCAN_REJECTED" || sec == "REJECTED_TRANSFER" -> TransferStage.BLOCKED_THREAT
         st == "FAILED" || st == "SCAN_ERROR" || sec == "FAILED" -> TransferStage.FAILED
         sec == "RELEASED" || (st == "COMPLETED") -> TransferStage.VERIFIED_COMPLETE
+        st == "QUEUED_OFFLINE" || sec == "VERIFIED_OFFLINE_QUEUED" || explicit == TransferStage.QUEUED_OFFLINE -> TransferStage.QUEUED_OFFLINE
         st == "VERIFYING" || sec == "SCANNING" || st == "PREPARING" || sec == "PREPARING" -> {
             if (explicit == TransferStage.QUEUED_IN_FIFO) TransferStage.QUEUED_IN_FIFO
             else TransferStage.SANDBOX_SCANNING
@@ -73,7 +75,7 @@ fun TransferEntity.toMediaTransferUiState(
             else -> progressPercent.coerceIn(0, 100)
         }
         TransferStage.TRANSFERRING -> maxOf(progressPercent, chunkPct).coerceIn(0, 100)
-        TransferStage.VERIFIED_COMPLETE -> 100
+        TransferStage.VERIFIED_COMPLETE, TransferStage.QUEUED_OFFLINE -> 100
         TransferStage.QUEUED_IN_FIFO -> 0
         TransferStage.BLOCKED_THREAT, TransferStage.FAILED -> progressPercent.coerceIn(0, 100)
     }

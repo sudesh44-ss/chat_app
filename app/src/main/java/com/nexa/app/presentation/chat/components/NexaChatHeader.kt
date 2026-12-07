@@ -61,6 +61,7 @@ fun NexaChatHeader(
     participantName: String,
     participantNxId: String,
     isPeerTyping: Boolean,
+    peerTypingLabel: String? = null,
     isPeerOnline: Boolean,
     connectionState: ConnectionState,
     selectedTransport: TransportType,
@@ -91,9 +92,12 @@ fun NexaChatHeader(
     val contentColor = if (isDark) Color.White else Color(0xFF111111)
     val subtitleColor = if (isDark) Color(0xFF9E9E9E) else Color(0xFF666666)
 
+    val activeTypingText = peerTypingLabel?.takeIf { it.isNotBlank() } ?: if (isPeerTyping) "typing..." else null
+    val isTypingActive = activeTypingText != null
+
     val (statusColor, statusText) = when {
+        activeTypingText != null -> Pair(NexaOnlineMintGreen, activeTypingText)
         isGroup -> Pair(Color(0xFF34D399), "Group · Encrypted")
-        isPeerTyping -> Pair(NexaOnlineMintGreen, "typing...")
         selectedRouteMode == TransportRouteMode.MESH ->
             Pair(NexaBadgeMonospace, "Nearby Mesh")
         selectedRouteMode == TransportRouteMode.SMS ->
@@ -188,7 +192,7 @@ fun NexaChatHeader(
                     overflow = TextOverflow.Ellipsis
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val showStatusDot = isGroup || isPeerOnline || !isPeerTyping
+                    val showStatusDot = (isGroup && !isTypingActive) || isPeerOnline || !isTypingActive
                     if (showStatusDot) {
                         Box(
                             modifier = Modifier
@@ -199,9 +203,9 @@ fun NexaChatHeader(
                     }
                     Text(
                         text = statusText,
-                        color = if (isPeerTyping) NexaOnlineMintGreen else subtitleColor,
+                        color = if (isTypingActive) NexaOnlineMintGreen else subtitleColor,
                         fontSize = 11.sp,
-                        fontWeight = if (isPeerTyping) FontWeight.Medium else FontWeight.Normal,
+                        fontWeight = if (isTypingActive) FontWeight.Medium else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

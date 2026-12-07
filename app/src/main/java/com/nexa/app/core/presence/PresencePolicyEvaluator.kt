@@ -80,6 +80,25 @@ object PresencePolicyEvaluator {
         }
     }
 
+    fun formatLastSeen(lastSeenEpochMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+        if (lastSeenEpochMs <= 0L) return "Offline"
+        val calNow = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+        val calSeen = java.util.Calendar.getInstance().apply { timeInMillis = lastSeenEpochMs }
+        val timeFmt = java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault())
+            .format(java.util.Date(lastSeenEpochMs))
+        val sameYear = calNow.get(java.util.Calendar.YEAR) == calSeen.get(java.util.Calendar.YEAR)
+        val dayDiff = calNow.get(java.util.Calendar.DAY_OF_YEAR) - calSeen.get(java.util.Calendar.DAY_OF_YEAR)
+        return when {
+            sameYear && dayDiff == 0 -> "Last seen today at $timeFmt"
+            sameYear && dayDiff == 1 -> "Last seen yesterday at $timeFmt"
+            else -> {
+                val dateFmt = java.text.SimpleDateFormat("MMM d", java.util.Locale.getDefault())
+                    .format(java.util.Date(lastSeenEpochMs))
+                "Last seen $dateFmt at $timeFmt"
+            }
+        }
+    }
+
     /**
      * Resolves unified [PeerPresenceUiState] for Chat List, Chat Header, and Profile Screen.
      *
@@ -97,7 +116,9 @@ object PresencePolicyEvaluator {
         offlineMode: OfflineStatusMode = OfflineStatusMode.OFFLINE,
         peerDisplayName: String,
         isNearbyMesh: Boolean = false,
-        isEncryptedSms: Boolean = false
+        isEncryptedSms: Boolean = false,
+        lastSeenTimestamp: Long = 0L,
+        canViewLastSeen: Boolean = canViewOnline
     ): PeerPresenceUiState {
         val hasConnectivity = isPeerOnline || isPeerTyping
         val effectiveOnline = hasConnectivity && canViewOnline
@@ -147,10 +168,11 @@ object PresencePolicyEvaluator {
         }
 
         // 4. Offline Display Resolution
-        val offlineText = if (canViewOnline) {
-            offlineMode.formatStatus(peerDisplayName)
-        } else {
-            "Offline"
+        val offlineText = when {
+            canViewLastSeen && lastSeenTimestamp > 0L && offlineMode != OfflineStatusMode.TAKING_A_BREAK ->
+                formatLastSeen(lastSeenTimestamp)
+            canViewOnline -> offlineMode.formatStatus(peerDisplayName)
+            else -> "Offline"
         }
 
         return PeerPresenceUiState(
@@ -176,9 +198,11 @@ object PresencePolicyEvaluator {
         offlineMode: OfflineStatusMode = OfflineStatusMode.OFFLINE,
         peerDisplayName: String,
         isNearbyMesh: Boolean = false,
-        isEncryptedSms: Boolean = false
+        isEncryptedSms: Boolean = false,
+        lastSeenTimestamp: Long = 0L,
+        viewerReciprocityAllows: Boolean = true
     ): PeerPresenceUiState {
-        val canView = canViewerSeeOnlineStatus(
+        val canView = viewerReciprocityAllows && canViewerSeeOnlineStatus(
             showOnlineStatus = showOnlineStatus,
             mode = onlinePrivacyMode,
             viewerNxId = viewerNxId,
@@ -192,7 +216,9 @@ object PresencePolicyEvaluator {
             offlineMode = offlineMode,
             peerDisplayName = peerDisplayName,
             isNearbyMesh = isNearbyMesh,
-            isEncryptedSms = isEncryptedSms
+            isEncryptedSms = isEncryptedSms,
+            lastSeenTimestamp = lastSeenTimestamp,
+            canViewLastSeen = canView
         )
     }
 }

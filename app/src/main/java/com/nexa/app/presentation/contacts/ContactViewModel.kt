@@ -184,6 +184,7 @@ class ContactViewModel(
     fun syncRequests() {
         viewModelScope.launch {
             contactRepository.syncPendingRequests()
+            contactRepository.repairPlaceholderDisplayNames()
         }
     }
 
@@ -343,6 +344,24 @@ class ContactViewModel(
                 _addressState.update {
                     it.copy(error = err.localizedMessage ?: "Failed to cancel connection request")
                 }
+            }
+        }
+    }
+
+    fun cancelOutgoingPeerRequest(
+        peerNxId: String,
+        requestId: String? = null,
+        onError: ((String) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val result = contactRepository.cancelOutgoingRequest(peerNxId, requestId)
+            result.onSuccess {
+                _addressState.update { it.copy(successMessage = "Request cancelled") }
+                loadOutgoingRequests()
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Failed to cancel connection request"
+                _addressState.update { it.copy(error = msg) }
+                onError?.invoke(msg)
             }
         }
     }

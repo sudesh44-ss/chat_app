@@ -3,9 +3,6 @@ package com.nexa.app.presentation.settings.sound
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,46 +12,51 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -62,31 +64,29 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nexa.app.R
 import com.nexa.app.core.sound.AudioValidationResult
+import com.nexa.app.core.sound.NexaSoundCatalog
+import com.nexa.app.core.sound.NexaSoundTone
 import com.nexa.app.data.local.preferences.SoundCategory
 import com.nexa.app.data.local.preferences.SoundConfig
 import com.nexa.app.data.local.preferences.SoundMode
+import com.nexa.app.data.local.preferences.SoundPreferences
 import com.nexa.app.presentation.settings.components.SettingsHeader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// ---------------------------------------------------------------------------
-// Section descriptor: title, icon, accent colour, categories contained
-// ---------------------------------------------------------------------------
 private data class SoundSection(
     val title: String,
     val icon: ImageVector,
@@ -105,11 +105,41 @@ fun SoundSettingsScreen(
 
     val state by viewModel.preferencesState.collectAsState()
     val previewingCategory by viewModel.previewingCategory.collectAsState()
+    val previewingToneId by viewModel.previewingToneId.collectAsState()
+    val generalNotifRes by viewModel.generalNotificationToneRes.collectAsState()
+    val vibrationCueEnabled by viewModel.vibrationCueEnabled.collectAsState()
+
+    var activePickerCategory by remember { mutableStateOf<SoundCategory?>(null) }
+    var isPickingGeneralTone by remember { mutableStateOf(false) }
+
     val sections = buildSoundSections()
 
-    // Stop any preview when this screen leaves composition
+    // Stop any preview when leaving Sound Settings
     DisposableEffect(Unit) {
         onDispose { viewModel.stopPreview() }
+    }
+
+    val fileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val cat = activePickerCategory
+        if (uri != null && cat != null) {
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    viewModel.processSelectedAudioUri(context, uri, cat)
+                }
+                when (result) {
+                    is AudioValidationResult.Success -> {
+                        snackbarHostState.showSnackbar("✓ \"${result.displayName}\" set for ${cat.title}")
+                    }
+                    is AudioValidationResult.Error -> {
+                        snackbarHostState.showSnackbar("Error: ${result.reason}")
+                    }
+                }
+            }
+        } else if (uri == null) {
+            Toast.makeText(context, "No file selected", Toast.LENGTH_SHORT).show()
+        }
     }
 
     Scaffold(
@@ -126,49 +156,114 @@ fun SoundSettingsScreen(
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Build sections inline so LazyColumn keeps items lightweight
             sections.forEach { section ->
                 item(key = section.title) {
                     SoundSectionCard(
                         section = section,
                         state = state,
                         previewingCategory = previewingCategory,
+                        onOpenPicker = { cat -> activePickerCategory = cat },
                         onPreview = { cat ->
                             if (previewingCategory == cat) viewModel.stopPreview()
                             else viewModel.previewSound(cat)
-                        },
-                        onSetMode = { cat, mode -> viewModel.setMode(cat, mode) },
-                        onReset = { cat -> viewModel.resetToDefault(cat) },
-                        onAudioSelected = { cat, uri ->
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    viewModel.processSelectedAudioUri(context, uri, cat)
-                                }
-                                when (result) {
-                                    is AudioValidationResult.Success -> {
-                                        snackbarHostState.showSnackbar(
-                                            "✓ \"${result.displayName}\" set for ${cat.title}"
-                                        )
-                                    }
-                                    is AudioValidationResult.Error -> {
-                                        snackbarHostState.showSnackbar("Error: ${result.reason}")
-                                    }
-                                }
-                            }
                         }
                     )
                 }
             }
 
-            // Bottom spacer so FABs / nav bars don't obscure the last card
+            // General Notification & Vibration section (notification/ + New folder/ + vibration_notify)
+            item(key = "general_notifications_vibration") {
+                GeneralNotificationAndVibrationCard(
+                    selectedGeneralTone = NexaSoundCatalog.findByResName(generalNotifRes)
+                        ?: NexaSoundCatalog.generalNotificationTones.first(),
+                    vibrationCueEnabled = vibrationCueEnabled,
+                    previewingToneId = previewingToneId,
+                    onOpenGeneralPicker = { isPickingGeneralTone = true },
+                    onPreviewTone = { tone ->
+                        if (previewingToneId == tone.id) viewModel.stopPreview()
+                        else viewModel.previewTone(tone)
+                    },
+                    onToggleVibrationCue = { viewModel.setVibrationCueEnabled(it) }
+                )
+            }
+
             item { Spacer(Modifier.height(24.dp)) }
         }
     }
+
+    // Interactive Categorized Sound Picker Sheet
+    val pickerCategory = activePickerCategory
+    if (pickerCategory != null) {
+        val currentConfig = state[pickerCategory] ?: SoundConfig(category = pickerCategory)
+        SoundPickerModalSheet(
+            title = pickerCategory.title,
+            category = pickerCategory,
+            currentConfig = currentConfig,
+            previewingToneId = previewingToneId,
+            onSelectTone = { tone ->
+                viewModel.selectBuiltInTone(pickerCategory, tone)
+                activePickerCategory = null
+                viewModel.stopPreview()
+            },
+            onSelectSystemDefault = {
+                viewModel.selectSystemDefault(pickerCategory)
+                activePickerCategory = null
+                viewModel.stopPreview()
+            },
+            onSelectSilent = {
+                viewModel.setMode(pickerCategory, SoundMode.SILENT)
+                activePickerCategory = null
+                viewModel.stopPreview()
+            },
+            onPreviewTone = { tone ->
+                if (previewingToneId == tone.id) viewModel.stopPreview()
+                else viewModel.previewTone(tone)
+            },
+            onPreviewSystemDefault = {
+                if (previewingToneId == SoundPreferences.SYSTEM_DEFAULT_SENTINEL) viewModel.stopPreview()
+                else viewModel.previewSystemDefault(pickerCategory)
+            },
+            onChooseCustomFile = {
+                fileLauncher.launch(
+                    arrayOf("audio/mpeg", "audio/wav", "audio/x-wav", "audio/mp4", "audio/ogg", "audio/*")
+                )
+            },
+            onResetToRecommended = {
+                viewModel.resetToDefault(pickerCategory)
+                activePickerCategory = null
+                viewModel.stopPreview()
+            },
+            onDismiss = {
+                viewModel.stopPreview()
+                activePickerCategory = null
+            }
+        )
+    }
+
+    // General Notification Tone Picker Sheet
+    if (isPickingGeneralTone) {
+        val selectedGeneral = NexaSoundCatalog.findByResName(generalNotifRes)
+            ?: NexaSoundCatalog.generalNotificationTones.first()
+        GeneralTonePickerSheet(
+            selectedTone = selectedGeneral,
+            previewingToneId = previewingToneId,
+            onSelectTone = { tone ->
+                viewModel.selectGeneralNotificationTone(tone)
+                isPickingGeneralTone = false
+                viewModel.stopPreview()
+            },
+            onPreviewTone = { tone ->
+                if (previewingToneId == tone.id) viewModel.stopPreview()
+                else viewModel.previewTone(tone)
+            },
+            onDismiss = {
+                viewModel.stopPreview()
+                isPickingGeneralTone = false
+            }
+        )
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Section definitions
-// ---------------------------------------------------------------------------
 @Composable
 private fun buildSoundSections(): List<SoundSection> {
     return listOf(
@@ -219,18 +314,13 @@ private fun buildSoundSections(): List<SoundSection> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Section card
-// ---------------------------------------------------------------------------
 @Composable
 private fun SoundSectionCard(
     section: SoundSection,
     state: Map<SoundCategory, SoundConfig>,
     previewingCategory: SoundCategory?,
-    onPreview: (SoundCategory) -> Unit,
-    onSetMode: (SoundCategory, SoundMode) -> Unit,
-    onReset: (SoundCategory) -> Unit,
-    onAudioSelected: (SoundCategory, android.net.Uri) -> Unit
+    onOpenPicker: (SoundCategory) -> Unit,
+    onPreview: (SoundCategory) -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -248,10 +338,8 @@ private fun SoundSectionCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(0.dp)
+                .padding(16.dp)
         ) {
-            // Section header row
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -276,7 +364,6 @@ private fun SoundSectionCard(
 
             Spacer(Modifier.height(10.dp))
 
-            // One row per category, with dividers between them
             section.categories.forEachIndexed { index, category ->
                 val config = state[category] ?: SoundConfig(category = category)
                 val isPreviewing = previewingCategory == category
@@ -292,233 +379,603 @@ private fun SoundSectionCard(
                     config = config,
                     isPreviewing = isPreviewing,
                     sectionAccent = section.accent,
-                    onPreviewToggle = { onPreview(category) },
-                    onSetMode = { mode -> onSetMode(category, mode) },
-                    onReset = { onReset(category) },
-                    onAudioSelected = { uri -> onAudioSelected(category, uri) }
+                    onClickRow = { onOpenPicker(category) },
+                    onPreviewToggle = { onPreview(category) }
                 )
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Individual category row (expandable inline)
-// ---------------------------------------------------------------------------
 @Composable
 private fun SoundCategoryRow(
     config: SoundConfig,
     isPreviewing: Boolean,
     sectionAccent: Color,
-    onPreviewToggle: () -> Unit,
-    onSetMode: (SoundMode) -> Unit,
-    onReset: () -> Unit,
-    onAudioSelected: (android.net.Uri) -> Unit
+    onClickRow: () -> Unit,
+    onPreviewToggle: () -> Unit
 ) {
-    var expanded by rememberSaveable(config.category.name) { mutableStateOf(false) }
-    val context = LocalContext.current
+    val activeLabel = remember(config) { resolveActiveBadgeLabel(config) }
+    val badgeColor = when (config.mode) {
+        SoundMode.SILENT -> MaterialTheme.colorScheme.onSurfaceVariant
+        SoundMode.LOCAL -> MaterialTheme.colorScheme.tertiary
+        SoundMode.DEFAULT -> MaterialTheme.colorScheme.primary
+    }
 
-    // File picker launcher
-    val fileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            onAudioSelected(uri)
-        } else {
-            Toast.makeText(context, "No file selected", Toast.LENGTH_SHORT).show()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClickRow() }
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Default.MusicNote,
+            contentDescription = config.category.title,
+            tint = sectionAccent.copy(alpha = 0.85f),
+            modifier = Modifier.size(20.dp)
+        )
+
+        Spacer(Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = config.category.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = config.category.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        // Active descriptive sound pill badge (clickable to open tone picker)
+        ToneNameBadge(
+            label = activeLabel,
+            color = badgeColor,
+            onClick = onClickRow
+        )
+
+        Spacer(Modifier.width(4.dp))
+
+        IconButton(
+            onClick = onPreviewToggle,
+            modifier = Modifier.size(36.dp)
+        ) {
+            Icon(
+                imageVector = if (isPreviewing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                contentDescription = if (isPreviewing) "Stop preview for ${config.category.title}"
+                else "Preview ${config.category.title}",
+                tint = if (isPreviewing) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun GeneralNotificationAndVibrationCard(
+    selectedGeneralTone: NexaSoundTone,
+    vibrationCueEnabled: Boolean,
+    previewingToneId: String?,
+    onOpenGeneralPicker: () -> Unit,
+    onPreviewTone: (NexaSoundTone) -> Unit,
+    onToggleVibrationCue: (Boolean) -> Unit
+) {
+    val vibrationTone = NexaSoundCatalog.vibrationCueTone
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(16.dp)
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .background(Color(0xFFEC4899).copy(alpha = 0.15f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = null,
+                        tint = Color(0xFFEC4899),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Notifications & Vibration",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // General Notification Tone row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onOpenGeneralPicker() }
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MusicNote,
+                    contentDescription = "General Notification Sound",
+                    tint = Color(0xFFEC4899),
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "General Notification Sound",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Fallback tone for general system alerts",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                ToneNameBadge(
+                    label = selectedGeneralTone.displayName.uppercase(),
+                    color = MaterialTheme.colorScheme.primary,
+                    onClick = onOpenGeneralPicker
+                )
+                Spacer(Modifier.width(4.dp))
+                val isPlayingGen = previewingToneId == selectedGeneralTone.id
+                IconButton(
+                    onClick = { onPreviewTone(selectedGeneralTone) },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlayingGen) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = "Preview General Tone",
+                        tint = if (isPlayingGen) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 2.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+            )
+
+            // Vibration Cue (vibration_notify) row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Vibration,
+                    contentDescription = "Vibration Sound Cue",
+                    tint = Color(0xFFEC4899),
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Vibration Cue (${vibrationTone.displayName})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = vibrationTone.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                val isPlayingVib = previewingToneId == vibrationTone.id
+                IconButton(
+                    onClick = { onPreviewTone(vibrationTone) },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlayingVib) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = "Preview Vibration Cue",
+                        tint = if (isPlayingVib) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Switch(
+                    checked = vibrationCueEnabled,
+                    onCheckedChange = onToggleVibrationCue
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SoundPickerModalSheet(
+    title: String,
+    category: SoundCategory,
+    currentConfig: SoundConfig,
+    previewingToneId: String?,
+    onSelectTone: (NexaSoundTone) -> Unit,
+    onSelectSystemDefault: () -> Unit,
+    onSelectSilent: () -> Unit,
+    onPreviewTone: (NexaSoundTone) -> Unit,
+    onPreviewSystemDefault: () -> Unit,
+    onChooseCustomFile: () -> Unit,
+    onResetToRecommended: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showAllSounds by remember(category) { mutableStateOf(false) }
+
+    val categorizedTones = remember(category) { NexaSoundCatalog.tonesForCategory(category) }
+    val allTones = NexaSoundCatalog.allTones
+    val displayedTones = if (showAllSounds) allTones else categorizedTones
+
+    val activeToneResName = remember(currentConfig, category) {
+        when {
+            currentConfig.mode != SoundMode.DEFAULT -> null
+            currentConfig.rawResName == SoundPreferences.SYSTEM_DEFAULT_SENTINEL -> SoundPreferences.SYSTEM_DEFAULT_SENTINEL
+            !currentConfig.rawResName.isNullOrBlank() -> currentConfig.rawResName
+            currentConfig.rawResId != 0 -> NexaSoundCatalog.findByResId(currentConfig.rawResId)?.rawResName
+            else -> NexaSoundCatalog.recommendedDefaultTone(category).rawResName
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        // ---- Collapsed / always-visible row ----
-        Row(
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF14171D),
+        contentColor = Color.White
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
-            // Category icon (music note with accent tint)
-            Icon(
-                imageVector = Icons.Default.MusicNote,
-                contentDescription = config.category.title,
-                tint = sectionAccent.copy(alpha = 0.8f),
-                modifier = Modifier.size(20.dp)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                ),
+                color = Color.White
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Tap a tone to select it, or press ▶ to preview",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF94A3B8)
             )
 
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.height(12.dp))
 
-            // Title + subtitle
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = config.category.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            // Filter Chips: Categorized vs All NEXA Sounds
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !showAllSounds,
+                    onClick = { showAllSounds = false },
+                    label = { Text("Categorized (${categorizedTones.size})") }
                 )
-                Text(
-                    text = config.category.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                FilterChip(
+                    selected = showAllSounds,
+                    onClick = { showAllSounds = true },
+                    label = { Text("All NEXA Sounds (${allTones.size})") }
                 )
             }
 
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.height(8.dp))
 
-            // Mode badge
-            ModeBadge(mode = config.mode)
-
-            Spacer(Modifier.width(4.dp))
-
-            // Play / Stop preview button
-            IconButton(
-                onClick = onPreviewToggle,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Icon(
-                    imageVector = if (isPreviewing) Icons.Default.Stop else Icons.Default.PlayArrow,
-                    contentDescription = if (isPreviewing) "Stop preview for ${config.category.title}"
-                    else "Preview ${config.category.title}",
-                    tint = if (isPreviewing) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-        }
-
-        // ---- Expanded inline panel ----
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically(),
-            exit = shrinkVertically()
-        ) {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 30.dp, end = 4.dp, bottom = 10.dp),
+                    .heightIn(max = 380.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Three radio buttons: DEFAULT, LOCAL, SILENT
-                SoundMode.values().forEach { mode ->
-                    val isSelected = config.mode == mode
+                // System Default option
+                item(key = "system_default") {
+                    val isSysSelected = currentConfig.mode == SoundMode.DEFAULT &&
+                        activeToneResName == SoundPreferences.SYSTEM_DEFAULT_SENTINEL
+                    val isSysPlaying = previewingToneId == SoundPreferences.SYSTEM_DEFAULT_SENTINEL
+                    PickerToneRow(
+                        title = "System Default",
+                        subtitle = "Use device default notification tone",
+                        isSelected = isSysSelected,
+                        isPlaying = isSysPlaying,
+                        onSelect = onSelectSystemDefault,
+                        onPreview = onPreviewSystemDefault
+                    )
+                }
+
+                // Silent option
+                item(key = "silent") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onSetMode(mode) }
-                            .padding(vertical = 6.dp),
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectSilent() }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = if (isSelected) Icons.Default.RadioButtonChecked
-                            else Icons.Default.RadioButtonUnchecked,
-                            contentDescription = mode.label,
-                            tint = if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            imageVector = if (currentConfig.mode == SoundMode.SILENT) {
+                                Icons.Default.RadioButtonChecked
+                            } else {
+                                Icons.Default.RadioButtonUnchecked
+                            },
+                            contentDescription = "Silent",
+                            tint = if (currentConfig.mode == SoundMode.SILENT) Color(0xFF34D399) else Color(0xFF94A3B8),
                             modifier = Modifier.size(20.dp)
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Column {
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = mode.label,
+                                text = "Silent / None",
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                color = MaterialTheme.colorScheme.onSurface
+                                fontWeight = if (currentConfig.mode == SoundMode.SILENT) FontWeight.Bold else FontWeight.Normal,
+                                color = Color.White
                             )
-                            if (mode == SoundMode.LOCAL) {
-                                val displayedName = when {
-                                    config.mode == SoundMode.LOCAL && config.displayName.isNotBlank()
-                                            && config.displayName != config.category.defaultDisplayName ->
-                                        config.displayName
-                                    else -> null
-                                }
-                                if (displayedName != null) {
-                                    Text(
-                                        text = displayedName,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
+                            Text(
+                                text = "Mute sound for this category",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8)
+                            )
                         }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = null,
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
 
-                Spacer(Modifier.height(4.dp))
+                item {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 6.dp),
+                        color = Color.White.copy(alpha = 0.08f)
+                    )
+                }
 
-                // "Choose File…" button — always available so the user can update an existing selection
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        onClick = {
-                            fileLauncher.launch(
-                                arrayOf(
-                                    "audio/mpeg",
-                                    "audio/wav",
-                                    "audio/x-wav",
-                                    "audio/mp4",
-                                    "audio/ogg",
-                                    "audio/*"
-                                )
-                            )
-                        }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Folder,
-                            contentDescription = "Choose audio file",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Choose File…")
-                    }
+                // Bundled NEXA tones
+                items(displayedTones, key = { it.id }) { tone ->
+                    val isSelected = currentConfig.mode == SoundMode.DEFAULT &&
+                        activeToneResName == tone.rawResName
+                    val isPlaying = previewingToneId == tone.id
+                    PickerToneRow(
+                        title = tone.displayName,
+                        subtitle = "${tone.group.label} · ${tone.subtitle}",
+                        isSelected = isSelected,
+                        isPlaying = isPlaying,
+                        onSelect = { onSelectTone(tone) },
+                        onPreview = { onPreviewTone(tone) }
+                    )
+                }
+            }
 
-                    // "Reset to Default" text button
-                    TextButton(onClick = onReset) {
-                        Icon(
-                            imageVector = Icons.Default.RestartAlt,
-                            contentDescription = "Reset to default sound",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "Reset to Default",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = Color.White.copy(alpha = 0.1f)
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 18.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onChooseCustomFile) {
+                    Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Custom Audio…")
+                }
+                TextButton(onClick = onResetToRecommended) {
+                    Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Reset Default")
                 }
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Mode badge chip
-// ---------------------------------------------------------------------------
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModeBadge(mode: SoundMode) {
-    val (label, color) = when (mode) {
-        SoundMode.DEFAULT -> Pair("DEFAULT", MaterialTheme.colorScheme.primary)
-        SoundMode.LOCAL -> Pair("LOCAL", MaterialTheme.colorScheme.tertiary)
-        SoundMode.SILENT -> Pair("SILENT", MaterialTheme.colorScheme.onSurfaceVariant)
+private fun GeneralTonePickerSheet(
+    selectedTone: NexaSoundTone,
+    previewingToneId: String?,
+    onSelectTone: (NexaSoundTone) -> Unit,
+    onPreviewTone: (NexaSoundTone) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showAll by remember { mutableStateOf(false) }
+    val displayed = if (showAll) NexaSoundCatalog.allTones else NexaSoundCatalog.generalNotificationTones
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF14171D),
+        contentColor = Color.White
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = "General Notification Sound",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                ),
+                color = Color.White
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !showAll,
+                    onClick = { showAll = false },
+                    label = { Text("Notifications (${NexaSoundCatalog.generalNotificationTones.size})") }
+                )
+                FilterChip(
+                    selected = showAll,
+                    onClick = { showAll = true },
+                    label = { Text("All NEXA Sounds (${NexaSoundCatalog.allTones.size})") }
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+                    .padding(bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(displayed, key = { it.id }) { tone ->
+                    PickerToneRow(
+                        title = tone.displayName,
+                        subtitle = "${tone.group.label} · ${tone.subtitle}",
+                        isSelected = tone.id == selectedTone.id,
+                        isPlaying = previewingToneId == tone.id,
+                        onSelect = { onSelectTone(tone) },
+                        onPreview = { onPreviewTone(tone) }
+                    )
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun PickerToneRow(
+    title: String,
+    subtitle: String,
+    isSelected: Boolean,
+    isPlaying: Boolean,
+    onSelect: () -> Unit,
+    onPreview: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isSelected) Color(0x1E34D399) else Color.Transparent)
+            .clickable { onSelect() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = if (isSelected) Icons.Default.RadioButtonChecked else Icons.Default.RadioButtonUnchecked,
+            contentDescription = title,
+            tint = if (isSelected) Color(0xFF34D399) else Color(0xFF94A3B8),
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                color = if (isSelected) Color(0xFF34D399) else Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF94A3B8),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        IconButton(
+            onClick = onPreview,
+            modifier = Modifier.size(36.dp)
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                contentDescription = if (isPlaying) "Stop $title" else "Preview $title",
+                tint = if (isPlaying) Color(0xFFEF4444) else Color(0xFF38BDF8),
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToneNameBadge(
+    label: String,
+    color: Color,
+    onClick: () -> Unit
+) {
     Badge(
         containerColor = color.copy(alpha = 0.15f),
-        contentColor = color
+        contentColor = color,
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
     ) {
         Text(
             text = label,
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
+    }
+}
+
+private fun resolveActiveBadgeLabel(config: SoundConfig): String {
+    return when (config.mode) {
+        SoundMode.SILENT -> "SILENT"
+        SoundMode.LOCAL -> config.displayName
+            .takeIf { it.isNotBlank() && it != config.category.defaultDisplayName }
+            ?.uppercase() ?: "LOCAL"
+        SoundMode.DEFAULT -> {
+            when {
+                config.rawResName == SoundPreferences.SYSTEM_DEFAULT_SENTINEL -> "SYSTEM DEFAULT"
+                !config.rawResName.isNullOrBlank() ->
+                    (NexaSoundCatalog.findByResName(config.rawResName)?.displayName ?: config.displayName).uppercase()
+                config.rawResId != 0 ->
+                    (NexaSoundCatalog.findByResId(config.rawResId)?.displayName ?: config.displayName).uppercase()
+                config.displayName.isNotBlank() && config.displayName != config.category.defaultDisplayName ->
+                    config.displayName.uppercase()
+                else -> NexaSoundCatalog.recommendedDefaultTone(config.category).displayName.uppercase()
+            }
+        }
     }
 }

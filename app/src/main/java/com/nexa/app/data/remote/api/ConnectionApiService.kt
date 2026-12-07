@@ -25,6 +25,15 @@ interface ConnectionApiService {
     suspend fun acceptRequest(sessionToken: String, requestId: String): Result<Boolean>
     suspend fun rejectRequest(sessionToken: String, requestId: String): Result<Boolean>
     suspend fun cancelRequest(sessionToken: String, requestId: String): Result<Boolean>
+    suspend fun cancelRequestForPeer(
+        sessionToken: String,
+        recipientNxId: String,
+        requestId: String? = null
+    ): Result<Boolean> = if (!requestId.isNullOrBlank()) {
+        cancelRequest(sessionToken, requestId)
+    } else {
+        Result.success(true)
+    }
     suspend fun getConnections(sessionToken: String, limit: Int = 50, offset: Int = 0): Result<List<ConnectionItemDto>>
     suspend fun removeConnection(sessionToken: String, targetNxId: String): Result<Boolean>
     suspend fun blockUser(sessionToken: String, targetNxId: String): Result<Boolean>
@@ -67,6 +76,7 @@ class ConnectionApiServiceImpl(
                     avatarUrl = json.optString("avatar_url").takeIf { it.isNotEmpty() },
                     bio = json.optString("bio").takeIf { it.isNotEmpty() },
                     publicKeyHex = json.optString("public_key_hex", ""),
+                    dhKeyHex = json.optString("dh_key_hex").takeIf { it.isNotEmpty() },
                     isConnected = json.optBoolean("is_connected", false),
                     isPending = json.optBoolean("is_pending", false),
                     isBlocked = json.optBoolean("is_blocked", false),
@@ -147,6 +157,7 @@ class ConnectionApiServiceImpl(
                             avatarUrl = it.optString("avatar_url").takeIf { a -> a.isNotEmpty() },
                             bio = it.optString("bio").takeIf { b -> b.isNotEmpty() },
                             publicKeyHex = it.optString("public_key_hex"),
+                            dhKeyHex = it.optString("dh_key_hex").takeIf { d -> d.isNotEmpty() },
                             isPending = true
                         )
                     }
@@ -200,6 +211,7 @@ class ConnectionApiServiceImpl(
                             avatarUrl = it.optString("avatar_url").takeIf { a -> a.isNotEmpty() },
                             bio = it.optString("bio").takeIf { b -> b.isNotEmpty() },
                             publicKeyHex = it.optString("public_key_hex"),
+                            dhKeyHex = it.optString("dh_key_hex").takeIf { d -> d.isNotEmpty() },
                             isPending = true
                         )
                     }
@@ -291,6 +303,35 @@ class ConnectionApiServiceImpl(
         }
     }
 
+    override suspend fun cancelRequestForPeer(
+        sessionToken: String,
+        recipientNxId: String,
+        requestId: String?
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val url = "$baseUrl/api/v1/connections/requests/cancel"
+            val payload = JSONObject().apply {
+                if (!requestId.isNullOrBlank()) put("request_id", requestId)
+                put("recipient_nx_id", recipientNxId.trim().uppercase())
+            }
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $sessionToken")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(IOException("Cancel failed: HTTP ${response.code}"))
+                }
+                Result.success(true)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "cancelRequestForPeer failed", e)
+            Result.failure(e)
+        }
+    }
+
     override suspend fun getConnections(sessionToken: String, limit: Int, offset: Int): Result<List<ConnectionItemDto>> = withContext(Dispatchers.IO) {
         try {
             val url = "$baseUrl/api/v1/connections?limit=$limit&offset=$offset"
@@ -318,6 +359,7 @@ class ConnectionApiServiceImpl(
                             avatarUrl = item.optString("avatar_url").takeIf { it.isNotEmpty() },
                             bio = item.optString("bio").takeIf { it.isNotEmpty() },
                             publicKeyHex = item.optString("public_key_hex"),
+                            dhKeyHex = item.optString("dh_key_hex").takeIf { it.isNotEmpty() },
                             isConnected = item.optBoolean("is_connected", true),
                             createdAt = item.optLong("created_at", 0L)
                         )

@@ -10,6 +10,7 @@
     <!-- Network -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Foreground Service & Power (Direct P2P File Transfer) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -18,6 +19,15 @@
 
     <!-- Contacts -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.WRITE_CONTACTS" />
+
+    <!-- Optional Carrier SMS E2EE Transport (Runtime permission-gated; non-telephony devices allowed) -->
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
 
     <!-- Zero-Permission Client-Initiated Reverse SMS uses Android Intent.ACTION_SENDTO (No telephony permissions required) -->
 
@@ -152,6 +162,21 @@
             </intent-filter>
         </receiver>
 
+        <!-- Background Keep-Alive & onTaskRemoved Sync Rescheduler -->
+        <service
+            android:name=".core.sync.NexaSyncService"
+            android:exported="false"
+            android:stopWithTask="false" />
+
+        <receiver
+            android:name=".core.sync.NexaBootSyncReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Notification Action Broadcast Receiver -->
         <receiver
             android:name=".core.notification.NotificationActionReceiver"
@@ -160,6 +185,25 @@
                 <action android:name="com.nexa.app.ACTION_NOTIFICATION_MARK_AS_READ" />
                 <action android:name="com.nexa.app.ACTION_NOTIFICATION_DECLINE_CALL" />
                 <action android:name="com.nexa.app.ACTION_NOTIFICATION_REPLY" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Encrypted NX1 Carrier SMS Receiver & Status Callbacks -->
+        <receiver
+            android:name=".data.remote.sms.NexaSmsTextReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".data.remote.sms.NexaSmsStatusReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.nexa.app.action.DATA_SMS_SENT" />
+                <action android:name="com.nexa.app.action.SMS_DELIVERED" />
             </intent-filter>
         </receiver>
 

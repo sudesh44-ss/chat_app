@@ -367,6 +367,12 @@ func (c *ClientSession) ReadPump() {
 	}
 }
 
+// isJSONFrame returns true when an outbound queued payload is a JSON control/event envelope.
+func isJSONFrame(msg []byte) bool {
+	trimmed := bytes.TrimSpace(msg)
+	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
 // WritePump pumps messages from the Send channel to the websocket connection.
 func (c *ClientSession) WritePump() {
 	ticker := time.NewTicker(pingPeriod)
@@ -385,7 +391,11 @@ func (c *ClientSession) WritePump() {
 				return
 			}
 
-			w, err := c.Conn.NextWriter(websocket.BinaryMessage)
+			msgType := websocket.BinaryMessage
+			if isJSONFrame(message) {
+				msgType = websocket.TextMessage
+			}
+			w, err := c.Conn.NextWriter(msgType)
 			if err != nil {
 				return
 			}
@@ -394,7 +404,7 @@ func (c *ClientSession) WritePump() {
 				return
 			}
 
-			// Drain queued messages as separate binary frames (prevents Protobuf packet concatenation)
+			// Drain queued messages as separate frames (prevents Protobuf/JSON packet concatenation)
 			n := len(c.Send)
 			for i := 0; i < n; i++ {
 				queuedMsg, ok := <-c.Send
@@ -402,7 +412,11 @@ func (c *ClientSession) WritePump() {
 					return
 				}
 				c.Conn.SetWriteDeadline(time.Now().Add(writeWait))
-				wNext, err := c.Conn.NextWriter(websocket.BinaryMessage)
+				queuedType := websocket.BinaryMessage
+				if isJSONFrame(queuedMsg) {
+					queuedType = websocket.TextMessage
+				}
+				wNext, err := c.Conn.NextWriter(queuedType)
 				if err != nil {
 					return
 				}

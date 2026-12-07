@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -119,8 +120,18 @@ type AuthHandler struct {
 	supabaseVerifier   *SupabaseVerifier
 	firebaseVerifier   *FirebaseVerifier
 	truecallerVerifier *TruecallerVerifier
-	challengeStore     ChallengeStore
-	revoker            SessionRevoker
+	challengeStore        ChallengeStore
+	revoker               SessionRevoker
+	lookupPrivacyProvider LookupPrivacyProvider
+}
+
+type LookupPrivacyProvider interface {
+	IsConnected(ctx context.Context, userA, userB string) (bool, error)
+	HasPhoneVisibility(ctx context.Context, granterNxID, granteeNxID string) (bool, error)
+}
+
+func (h *AuthHandler) SetLookupPrivacyProvider(provider LookupPrivacyProvider) {
+	h.lookupPrivacyProvider = provider
 }
 
 func NewAuthHandler(store identity.IdentityRepository, otpService *OtpService, googleVerifier *GoogleVerifier) *AuthHandler {
@@ -198,6 +209,7 @@ func (h *AuthHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/auth/verification-status", h.handleVerificationStatus)
 	mux.HandleFunc("/api/v1/auth/status", h.handleVerificationStatus)
 	mux.HandleFunc("/api/v1/users/resolve", h.handleUserResolve)
+	mux.HandleFunc("/api/v1/users/lookup", h.handleUserLookup)
 	mux.HandleFunc("/api/v1/auth/register", h.handleRegister)
 	mux.HandleFunc("/api/v1/auth/link", h.handleAccountLink)
 	mux.HandleFunc("/api/v1/auth/logout", h.handleLogout)
@@ -1611,6 +1623,96 @@ func (h *AuthHandler) handleUserResolve(w http.ResponseWriter, r *http.Request) 
 			"error": err.Error(),
 		})
 		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+// GET /api/v1/users/lookup?nx_id=... OR ?phone=... (or ?target=...)
+func (h *AuthHandler) handleUserLookup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	authHeader := r.Header.Get("Authorization")
+	sessionToken := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	if sessionToken == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"exists": false,
+			"error":  "Authentication required: missing or empty session token",
+		})
+		return
+	}
+
+	sess, ok := h.store.GetSession(sessionToken)
+	if !ok || sess == nil || sess.IsRevoked || (sess.ExpiresAt > 0 && time.Now().UnixMilli() > sess.ExpiresAt) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"exists": false,
+			"error":  "Authentication failed: invalid, revoked, or expired session",
+		})
+		return
+	}
+
+	if sess.DeviceID != "" {
+		if dev, found := h.store.GetDevice(sess.DeviceID); found && (dev.IsRevoked || dev.NxID != sess.NxID) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"exists": false,
+				"error":  "Authentication failed: session device is revoked or mismatched",
+			})
+			return
+		}
+	}
+
+	nxID := strings.TrimSpace(r.URL.Query().Get("nx_id"))
+	phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+
+	if nxID == "" && phone == "" && target == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"exists": false,
+			"error":  "Missing nx_id or phone query parameter",
+		})
+		return
+	}
+
+	var resp *UserResolveResponse
+	var err error
+	if nxID != "" || phone != "" {
+		resp, err = h.reverseSmsService.LookupUser(nxID, phone, sess.NxID)
+	} else {
+		resp, err = h.reverseSmsService.ResolveUser(target, sess.NxID)
+	}
+
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"exists": false,
+			"error":  err.Error(),
+		})
+		return
+	}
+
+	if resp != nil && !resp.IsSelf && h.lookupPrivacyProvider != nil {
+		if connected, cErr := h.lookupPrivacyProvider.IsConnected(r.Context(), sess.NxID, resp.NxID); cErr == nil && connected {
+			resp.IsFriend = true
+		}
+		if shared, sErr := h.lookupPrivacyProvider.HasPhoneVisibility(r.Context(), resp.NxID, sess.NxID); sErr == nil && shared {
+			resp.IsPhoneShared = true
+			if acc, ok := h.store.GetAccountByNxID(resp.NxID); ok && acc != nil {
+				resp.PhoneNumber = strings.TrimSpace(acc.PhoneNumber)
+			}
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

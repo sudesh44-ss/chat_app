@@ -90,7 +90,9 @@ data class SoundConfig(
     val mode: SoundMode = SoundMode.DEFAULT,
     val localUri: String? = null,
     val displayName: String = category.defaultDisplayName,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val rawResName: String? = null,
+    val rawResId: Int = 0
 )
 
 /**
@@ -102,10 +104,16 @@ class SoundPreferences(
 ) {
     companion object {
         const val PREFS_NAME = "nexa_sound_preferences"
+        const val SYSTEM_DEFAULT_SENTINEL = "__SYSTEM_DEFAULT__"
         private const val PREFIX_MODE = "sound_mode_"
         private const val PREFIX_URI = "sound_uri_"
         private const val PREFIX_NAME = "sound_name_"
         private const val PREFIX_UPDATED = "sound_updated_"
+        private const val PREFIX_RAW_NAME = "sound_raw_name_"
+        private const val PREFIX_RAW_ID = "sound_raw_id_"
+        private const val KEY_GENERAL_NOTIF_RES = "general_notification_tone_res"
+        private const val KEY_GENERAL_NOTIF_NAME = "general_notification_tone_name"
+        private const val KEY_VIBRATION_CUE_ENABLED = "vibration_cue_enabled"
     }
 
     constructor(context: Context) : this(
@@ -115,6 +123,41 @@ class SoundPreferences(
     private val _preferencesState = MutableStateFlow(loadAllConfigs())
     val preferencesState: StateFlow<Map<SoundCategory, SoundConfig>> = _preferencesState.asStateFlow()
     val preferencesFlow: Flow<Map<SoundCategory, SoundConfig>> = preferencesState
+
+    private val _generalNotificationToneRes = MutableStateFlow(getGeneralNotificationToneResName())
+    val generalNotificationToneRes: StateFlow<String?> = _generalNotificationToneRes.asStateFlow()
+
+    private val _vibrationCueEnabled = MutableStateFlow(isVibrationCueEnabled())
+    val vibrationCueEnabled: StateFlow<Boolean> = _vibrationCueEnabled.asStateFlow()
+
+    fun getGeneralNotificationToneResName(): String? {
+        return prefs.getString(KEY_GENERAL_NOTIF_RES, null)
+    }
+
+    fun getGeneralNotificationToneName(): String? {
+        return prefs.getString(KEY_GENERAL_NOTIF_NAME, null)
+    }
+
+    fun setGeneralNotificationTone(rawResName: String?, displayName: String?) {
+        val editor = prefs.edit()
+        if (rawResName.isNullOrBlank()) {
+            editor.remove(KEY_GENERAL_NOTIF_RES).remove(KEY_GENERAL_NOTIF_NAME)
+        } else {
+            editor.putString(KEY_GENERAL_NOTIF_RES, rawResName)
+                .putString(KEY_GENERAL_NOTIF_NAME, displayName)
+        }
+        editor.apply()
+        _generalNotificationToneRes.value = rawResName
+    }
+
+    fun isVibrationCueEnabled(): Boolean {
+        return prefs.getBoolean(KEY_VIBRATION_CUE_ENABLED, true)
+    }
+
+    fun setVibrationCueEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VIBRATION_CUE_ENABLED, enabled).apply()
+        _vibrationCueEnabled.value = enabled
+    }
 
     fun getConfig(category: SoundCategory): SoundConfig {
         return _preferencesState.value[category] ?: loadConfigFromPrefs(category)
@@ -131,6 +174,8 @@ class SoundPreferences(
             .putString(PREFIX_URI + key, config.localUri)
             .putString(PREFIX_NAME + key, config.displayName)
             .putLong(PREFIX_UPDATED + key, config.updatedAt)
+            .putString(PREFIX_RAW_NAME + key, config.rawResName)
+            .putInt(PREFIX_RAW_ID + key, config.rawResId)
             .apply()
 
         val updatedMap = _preferencesState.value.toMutableMap()
@@ -144,7 +189,9 @@ class SoundPreferences(
             mode = SoundMode.DEFAULT,
             localUri = null,
             displayName = category.defaultDisplayName,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            rawResName = null,
+            rawResId = 0
         )
         updateConfig(defaultConfig)
     }
@@ -152,6 +199,8 @@ class SoundPreferences(
     fun resetAllToDefault() {
         prefs.edit().clear().apply()
         _preferencesState.value = loadAllConfigs()
+        _generalNotificationToneRes.value = null
+        _vibrationCueEnabled.value = true
     }
 
     private fun loadAllConfigs(): Map<SoundCategory, SoundConfig> {
@@ -171,13 +220,17 @@ class SoundPreferences(
         val uri = prefs.getString(PREFIX_URI + key, null)
         val name = prefs.getString(PREFIX_NAME + key, category.defaultDisplayName) ?: category.defaultDisplayName
         val updated = prefs.getLong(PREFIX_UPDATED + key, 0L)
+        val rawName = prefs.getString(PREFIX_RAW_NAME + key, null)
+        val rawId = prefs.getInt(PREFIX_RAW_ID + key, 0)
 
         return SoundConfig(
             category = category,
             mode = mode,
             localUri = uri,
             displayName = name,
-            updatedAt = updated
+            updatedAt = updated,
+            rawResName = rawName,
+            rawResId = rawId
         )
     }
 }

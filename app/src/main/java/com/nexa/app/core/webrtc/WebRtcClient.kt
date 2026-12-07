@@ -263,10 +263,11 @@ class WebRtcClient(
     }
 
     /**
-     * Injects voice-optimized Opus codec parameters (FEC, DTX, minptime=10, 6-32 kbps adaptive bitrate).
+     * Injects voice-optimized Opus codec parameters (FEC, DTX, minptime=10, adaptive bitrate).
      */
-    fun optimizeOpusSdp(sdp: String): String {
+    fun optimizeOpusSdp(sdp: String, maxAverageBitrateBps: Int = 32000): String {
         if (!sdp.contains("opus")) return sdp
+        val clampedBitrate = maxAverageBitrateBps.coerceIn(6000, 64000)
         val lines = sdp.split("\r\n").toMutableList()
         var opusPt: String? = null
         for (line in lines) {
@@ -281,7 +282,7 @@ class WebRtcClient(
         var fmtpFound = false
         for (i in lines.indices) {
             if (lines[i].startsWith(fmtpPrefix)) {
-                lines[i] = lines[i] + ";useinbandfec=1;usedtx=1;maxaveragebitrate=32000;minptime=10;cbr=0"
+                lines[i] = lines[i] + ";useinbandfec=1;usedtx=1;maxaveragebitrate=$clampedBitrate;minptime=10;cbr=0"
                 fmtpFound = true
                 break
             }
@@ -289,7 +290,7 @@ class WebRtcClient(
         if (!fmtpFound) {
             for (i in lines.indices) {
                 if (lines[i].startsWith("a=rtpmap:$opusPt")) {
-                    lines.add(i + 1, "a=fmtp:$opusPt minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=32000;cbr=0")
+                    lines.add(i + 1, "a=fmtp:$opusPt minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=$clampedBitrate;cbr=0")
                     break
                 }
             }

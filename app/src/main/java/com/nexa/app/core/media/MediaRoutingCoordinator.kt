@@ -152,7 +152,7 @@ object MediaRoutingCoordinator {
                 mediaSizeBytes = mediaSizeBytes,
                 isGroup = false,
                 isRecipientOnline = false,
-                reason = "Recipient offline: P2P cannot establish. Routing directly to Cloudflare R2 Blind Mailbox (7-day TTL)."
+                reason = "Recipient offline: P2P cannot establish. Routing directly to the ephemeral Cloudflare R2 Mailbox (30-day TTL, deleted on download)."
             )
         }
 

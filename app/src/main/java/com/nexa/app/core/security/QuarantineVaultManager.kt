@@ -54,7 +54,8 @@ data class StagedQuarantineArtifact(
 class QuarantineVaultManager(
     private val context: Context? = null,
     private val defaultPolicy: QuarantinePolicy = QuarantinePolicy.IMMEDIATE_DELETE,
-    private val baseDir: File? = null
+    private val baseDir: File? = null,
+    private val masterKeyProvider: (() -> SecretKey)? = null
 ) {
 
     companion object {
@@ -67,8 +68,7 @@ class QuarantineVaultManager(
         private const val BUFFER_SIZE = 64 * 1024 // 64 KB streaming buffer
         private const val MAGIC_HEADER = "NXQENC"
         private const val VERSION = 1
-        const val MAX_FILE_SIZE_BYTES = 500L * 1024 * 1024 // 500 MB ceiling
-        private const val MIN_STORAGE_HEADROOM_MULTIPLIER = 1.5
+        const val MAX_FILE_SIZE_BYTES = com.nexa.app.core.transfer.TransferLimits.MAX_FILE_BYTES
     }
 
     private val secureRandom = SecureRandom()
@@ -98,6 +98,7 @@ class QuarantineVaultManager(
     private var fallbackTestKey: SecretKey? = null
 
     private fun getOrCreateMasterKey(): SecretKey {
+        masterKeyProvider?.let { return it() }
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
             keyStore.load(null)
@@ -132,17 +133,26 @@ class QuarantineVaultManager(
     }
 
     /**
-     * Checks if device internal storage has at least [requiredBytes] * 1.5 free headroom.
+     * Checks that the device can hold [requiredBytes] plus a safety margin: the stricter of
+     * `1.5x` and `fileSize + 200 MB` (see [com.nexa.app.core.transfer.StorageHeadroomPolicy]).
      */
     fun hasSufficientStorage(requiredBytes: Long): Boolean {
+        val dirPath = baseDir?.path ?: context?.filesDir?.path ?: vaultRootDir.path
         return try {
-            val dirPath = baseDir?.path ?: context?.filesDir?.path ?: vaultRootDir.path
             val stat = StatFs(dirPath)
-            val available = stat.availableBytes
-            val needed = (requiredBytes * MIN_STORAGE_HEADROOM_MULTIPLIER).toLong()
-            available >= needed
+            val available = if (stat.totalBytes > 0L) {
+                stat.availableBytes
+            } else {
+                File(dirPath).usableSpace
+            }
+            com.nexa.app.core.transfer.StorageHeadroomPolicy.hasSufficientStorage(available, requiredBytes)
         } catch (_: Exception) {
-            true
+            runCatching {
+                com.nexa.app.core.transfer.StorageHeadroomPolicy.hasSufficientStorage(
+                    File(dirPath).usableSpace,
+                    requiredBytes
+                )
+            }.getOrDefault(true)
         }
     }
 
@@ -205,11 +215,15 @@ class QuarantineVaultManager(
             val digest = MessageDigest.getInstance("SHA-256")
             val masterKey = getOrCreateMasterKey()
 
-            val iv = ByteArray(GCM_IV_LENGTH)
-            secureRandom.nextBytes(iv)
-
+            // AndroidKeyStore keys with setRandomizedEncryptionRequired(true) reject caller-provided IVs
+            // ("Caller-provided IV not permitted") and must generate their own 12-byte GCM IV internally.
             val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, masterKey, GCMParameterSpec(GCM_TAG_LENGTH, iv))
+            cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+            val iv = cipher.iv
+                ?: throw IllegalStateException("AES-GCM cipher failed to generate an IV")
+            require(iv.size == GCM_IV_LENGTH) {
+                "Unexpected AES-GCM IV size: ${iv.size} bytes (expected $GCM_IV_LENGTH)"
+            }
 
             var totalRawBytes = 0L
             val buffer = ByteArray(BUFFER_SIZE)
@@ -362,7 +376,13 @@ class QuarantineVaultManager(
         try {
             FileInputStream(qFile).use { fis ->
                 val headerBuf = ByteArray(20)
-                fis.read(headerBuf)
+                if (fis.read(headerBuf) < 20) {
+                    return@withContext Result.failure(IllegalStateException("Invalid quarantine header"))
+                }
+                val magic = String(headerBuf, 0, 6, Charsets.US_ASCII)
+                if (magic != MAGIC_HEADER) {
+                    return@withContext Result.failure(IllegalStateException("Magic header mismatch in quarantine"))
+                }
                 val iv = ByteArray(GCM_IV_LENGTH)
                 System.arraycopy(headerBuf, 8, iv, 0, GCM_IV_LENGTH)
 
@@ -416,7 +436,13 @@ class QuarantineVaultManager(
         try {
             FileInputStream(qFile).use { fis ->
                 val headerBuf = ByteArray(20)
-                fis.read(headerBuf)
+                if (fis.read(headerBuf) < 20) {
+                    return@withContext Result.failure(IllegalStateException("Invalid quarantine header"))
+                }
+                val magic = String(headerBuf, 0, 6, Charsets.US_ASCII)
+                if (magic != MAGIC_HEADER) {
+                    return@withContext Result.failure(IllegalStateException("Magic header mismatch in quarantine"))
+                }
                 val iv = ByteArray(GCM_IV_LENGTH)
                 System.arraycopy(headerBuf, 8, iv, 0, GCM_IV_LENGTH)
 

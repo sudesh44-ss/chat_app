@@ -70,7 +70,7 @@ object ChatDateSearchResolver {
 
         val sorted = entries.sortedWith(
             compareBy<TimelineDateEntry>(
-                { if (it.clientSeq > 0L) 0 else 1 },
+                { if (it.clientSeq > 0L) 1 else 0 },
                 { it.clientSeq },
                 { it.timestamp },
                 { it.tieBreakerSeq }

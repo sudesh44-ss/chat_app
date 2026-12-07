@@ -63,8 +63,26 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as? NexaApplication ?: return
+        app.webSocketManager.isAppForeground = true
+        if (!app.secureStorage.getActiveNxId().isNullOrBlank()) {
+            runCatching { app.chatRepository.startConnection() }
+            runCatching {
+                app.chatRepository.sendPresenceStatus(com.nexa.app.core.proto.PresenceStatus.PRESENCE_ONLINE)
+            }
+        }
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { app.birthdayAgeSyncManager.verifyAndSyncAgeIfBirthday() }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val app = application as? NexaApplication ?: return
+        app.webSocketManager.isAppForeground = false
+        if (!app.secureStorage.getActiveNxId().isNullOrBlank()) {
+            runCatching {
+                app.chatRepository.sendPresenceStatus(com.nexa.app.core.proto.PresenceStatus.PRESENCE_OFFLINE)
+            }
         }
     }
 

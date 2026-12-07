@@ -15,7 +15,8 @@ interface QrSyncApi {
     suspend fun syncQrHandshake(
         scannerNxId: String,
         scannedNxId: String,
-        scannedSignature: String
+        scannedSignature: String,
+        authToken: String? = null
     ): Boolean
 }
 
@@ -33,7 +34,8 @@ class QrSyncApiImpl(
     override suspend fun syncQrHandshake(
         scannerNxId: String,
         scannedNxId: String,
-        scannedSignature: String
+        scannedSignature: String,
+        authToken: String?
     ): Boolean = withContext(Dispatchers.IO) {
         val url = "$baseUrl/api/v1/contacts/sync-qr"
         val json = JSONObject().apply {
@@ -44,6 +46,11 @@ class QrSyncApiImpl(
 
         val request = Request.Builder()
             .url(url)
+            .apply {
+                if (!authToken.isNullOrBlank()) {
+                    addHeader("Authorization", "Bearer $authToken")
+                }
+            }
             .post(json.toString().toRequestBody(jsonMediaType))
             .build()
 

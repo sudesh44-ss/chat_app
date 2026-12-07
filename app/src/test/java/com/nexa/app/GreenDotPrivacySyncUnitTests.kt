@@ -353,11 +353,15 @@ private class FakePresenceTestContactDao(val contacts: MutableMap<String, Contac
 }
 
 private class FakePresenceTestMessageDao : MessageDao {
+    override suspend fun deleteMessagesOlderThan(conversationId: String, cutoff: Long): Int = 0
+    override suspend fun countLinkMessages(conversationId: String): Int = 0
     private val map = linkedMapOf<String, MessageEntity>()
     override fun getMessagesFlow(conversationId: String): Flow<List<MessageEntity>> = flowOf(emptyList())
     override suspend fun insertMessage(message: MessageEntity): Long { map[message.packetId] = message; return 1L }
     override suspend fun insertMessageIfNotExists(message: MessageEntity): Long { map[message.packetId] = message; return 1L }
     override suspend fun updateMessageStatus(packetId: String, status: String): Int = 0
+    override suspend fun updateMessageStatusMonotonic(packetId: String, targetStatus: String, targetRank: Int): Int = 0
+    override suspend fun getUnreadIncomingMessages(conversationId: String): List<MessageEntity> = emptyList()
     override suspend fun getPendingOutgoingMessages(): List<MessageEntity> = emptyList()
     override suspend fun markMessagesAsRead(conversationId: String): Int = 0
     override suspend fun getMessageByPacketId(packetId: String): MessageEntity? = map[packetId]
@@ -386,6 +390,9 @@ private class FakePresenceTestMessageDao : MessageDao {
 }
 
 private class FakePresenceTestChatDao : ChatDao {
+    override suspend fun setDisappearingSeconds(conversationId: String, seconds: Long): Int = 0
+    override suspend fun getDisappearingSeconds(conversationId: String): Long? = null
+    override suspend fun getDisappearingConversationIds(): List<String> = emptyList()
     private val chats = linkedMapOf<String, ChatEntity>()
     override fun getChatsFlow(): Flow<List<ChatEntity>> = flowOf(chats.values.toList())
     override fun getArchivedChatsFlow(): Flow<List<ChatEntity>> = flowOf(emptyList())

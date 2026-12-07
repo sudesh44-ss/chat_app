@@ -12,6 +12,15 @@ interface P2PTransferRepository {
     fun observeTransfersForConversation(conversationId: String): Flow<List<TransferEntity>>
     fun observeIncomingOffers(): Flow<SignalingMessage.OfferTransfer>
 
+    suspend fun prepareDeferredTransferSlot(
+        conversationId: String,
+        fileUri: Uri,
+        fileName: String,
+        estimatedSizeBytes: Long
+    ): Result<Long?> = Result.success(null)
+
+    suspend fun cancelDeferredTransferSlot(transferId: Long) {}
+
     suspend fun initiateTransfer(
         conversationId: String,
         recipientNxId: String,
@@ -20,7 +29,8 @@ interface P2PTransferRepository {
         fileSizeBytes: Long,
         caption: String? = null,
         isOriginalQuality: Boolean = false,
-        isForwarded: Boolean = false
+        isForwarded: Boolean = false,
+        reservedTransferId: Long? = null
     ): Result<Long>
 
     suspend fun acceptTransfer(transferId: Long): Result<Unit>
@@ -33,4 +43,11 @@ interface P2PTransferRepository {
     suspend fun shredTransferQuarantine(transferId: Long): Result<Unit>
     suspend fun releaseTransfer(transferId: Long, authorization: ReleaseAuthorization): Result<File>
     suspend fun getVerifiedSafeFile(transferId: Long): File?
+
+    /**
+     * Called from `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`. Resumes partial downloads in planner
+     * order, marks 20-day-expired partials as EXPIRED, and flushes queued outgoing transfers.
+     * Returns the number of transfers that were actively resumed.
+     */
+    suspend fun resumeInterruptedTransfersAfterBoot(): Int = 0
 }

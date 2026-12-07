@@ -22,7 +22,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-val NexaOnlineMintGreen = Color(0xFF34D399)
+val NexaOnlineMintGreen = Color(0xFF10B981)
 
 /**
  * Universal Avatar Bottom-Right Online Presence Indicator Badge (Green Dot 🟢).
@@ -30,7 +30,7 @@ val NexaOnlineMintGreen = Color(0xFF34D399)
  * Rules:
  * - When [isGreenDotVisible] is false: Completely hidden (not rendered).
  * - When [isGreenDotVisible] is true and [isTyping] is false:
- *     Steady circular mint-green dot (#34D399) with dark cutout border.
+ *     Steady circular emerald-green dot (#10B981, 11dp) with 2dp matching surface cutout border.
  * - When [isGreenDotVisible] is true and [isTyping] is true:
  *     Smooth breathing/blinking pulse animation (alpha 0.35f ↔ 1.0f, scale 0.90f ↔ 1.15f over 650ms).
  */
@@ -39,7 +39,7 @@ fun PresenceAvatarBadge(
     isGreenDotVisible: Boolean,
     isTyping: Boolean = false,
     modifier: Modifier = Modifier,
-    size: Dp = 12.dp,
+    size: Dp = 11.dp,
     cutoutBorderWidth: Dp = 2.dp,
     cutoutColor: Color = MaterialTheme.colorScheme.surface
 ) {

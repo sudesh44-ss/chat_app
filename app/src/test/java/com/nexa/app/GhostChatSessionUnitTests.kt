@@ -237,4 +237,54 @@ class GhostChatSessionUnitTests {
         assertEquals("1d 2h", formatMessageInterval(oneDayTwoHoursMs))
         assertEquals("< 1 sec", formatMessageInterval(0L))
     }
+
+    @Test
+    fun perDeviceIndependence_and_mandatoryGhostScreenshotPacketDispatch() {
+        val sentPackets = mutableListOf<NexaWirePacket>()
+        val deviceA = GhostSessionManager(
+            scope = testScope,
+            packetSender = { pkt ->
+                sentPackets.add(pkt)
+                true
+            },
+            localNxIdProvider = { "NX-USER-A" }
+        )
+        val deviceB = GhostSessionManager(
+            scope = testScope,
+            localNxIdProvider = { "NX-USER-B" }
+        )
+
+        deviceA.enterGhostChat("NX-USER-B", "Rohit", "conv_ab")
+        deviceB.enterGhostChat("NX-USER-A", "Sudesh", "conv_ab")
+
+        // User B receives a message from User A
+        val msgPacket = NexaWirePacket(
+            packetId = "ghost_pair_1",
+            type = PacketType.PACKET_GHOST_MSG,
+            senderNxId = "NX-USER-A",
+            recipientNxId = "NX-USER-B",
+            timestamp = System.currentTimeMillis(),
+            message = EncryptedMessagePayload(
+                ciphertext = JSONObject().apply {
+                    put("id", "ghost_pair_1")
+                    put("text", "Keep open on your device")
+                    put("client_seq", 1L)
+                }.toString().toByteArray(Charsets.UTF_8)
+            )
+        )
+        deviceB.onReceiveGhostMessage(msgPacket)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Device A captures a screenshot -> always dispatches PACKET_GHOST_SCREENSHOT + adds local notice
+        deviceA.handleLocalScreenshotCaptured("NX-USER-B", "Rohit", "conv_ab")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(1, deviceA.getSession("NX-USER-B")?.screenshotEvents?.size)
+        assertTrue(sentPackets.any { it.type == PacketType.PACKET_GHOST_SCREENSHOT && it.recipientNxId == "NX-USER-B" })
+
+        // Device A explicitly leaves Ghost Chat -> wipes Device A only, Device B session stays intact
+        deviceA.leaveGhostChat(null, "NX-USER-B")
+        assertNull(deviceA.getSession("NX-USER-B"))
+        assertNotNull(deviceB.getSession("NX-USER-A"))
+        assertEquals(1, deviceB.getSession("NX-USER-A")?.messages?.size)
+    }
 }

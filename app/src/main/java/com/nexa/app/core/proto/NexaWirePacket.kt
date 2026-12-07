@@ -27,7 +27,14 @@ enum class PacketType(val value: Int) {
     PACKET_GHOST_TYPING(21),
     PACKET_GHOST_RECEIPT(22),
     PACKET_GHOST_SCREENSHOT(23),
-    PACKET_NORMAL_SCREENSHOT(24);
+    PACKET_NORMAL_SCREENSHOT(24),
+    PACKET_PRESENCE_QUERY(25),
+    PACKET_GROUP_SEALED_TEXT(26),
+    PACKET_GROUP_EXPENSE_SETTLE(27),
+    PACKET_GROUP_TASK_TOGGLE(28),
+    PACKET_GROUP_CONSENSUS_SIGN(29),
+    PACKET_STATUS_VIEWED_ACK(30),
+    PACKET_STATUS_REVOKE(31);
 
     companion object {
         fun fromValue(v: Int): PacketType = entries.find { it.value == v } ?: PACKET_UNKNOWN
@@ -95,7 +102,8 @@ data class EncryptedMessagePayload(
     val nonce: ByteArray = ByteArray(0),
     val authTag: ByteArray = ByteArray(0),
     val header: DoubleRatchetHeader? = null,
-    val aeadNonce: ByteArray = ByteArray(0)
+    val aeadNonce: ByteArray = ByteArray(0),
+    val silent: Boolean = false
 ) {
     fun hasHeader(): Boolean = header != null
 
@@ -108,6 +116,7 @@ data class EncryptedMessagePayload(
         if (!nonce.contentEquals(other.nonce)) return false
         if (!authTag.contentEquals(other.authTag)) return false
         if (header != other.header) return false
+        if (silent != other.silent) return false
         if (!aeadNonce.contentEquals(other.aeadNonce)) return false
         return true
     }
@@ -117,6 +126,7 @@ data class EncryptedMessagePayload(
         result = 31 * result + ciphertext.contentHashCode()
         result = 31 * result + nonce.contentHashCode()
         result = 31 * result + authTag.contentHashCode()
+        result = 31 * result + (if (silent) 1 else 0)
         result = 31 * result + (header?.hashCode() ?: 0)
         result = 31 * result + aeadNonce.contentHashCode()
         return result
@@ -230,10 +240,36 @@ data class AuthResponsePayload(
     }
 }
 
+enum class TypingAction(val wireValue: String) {
+    TYPING("TYPING"),
+    RECORDING_AUDIO("RECORDING_AUDIO"),
+    IDLE("IDLE");
+
+    val isActive: Boolean
+        get() = this != IDLE
+
+    companion object {
+        fun fromWire(raw: String?, isTypingFallback: Boolean): TypingAction {
+            return when (raw?.trim()?.uppercase()) {
+                "TYPING" -> TYPING
+                "RECORDING_AUDIO" -> RECORDING_AUDIO
+                "IDLE" -> IDLE
+                else -> if (isTypingFallback) TYPING else IDLE
+            }
+        }
+    }
+}
+
 data class TypingPayload(
     val conversationId: String = "",
-    val isTyping: Boolean = false
-)
+    val isTyping: Boolean = false,
+    val action: String = if (isTyping) TypingAction.TYPING.wireValue else TypingAction.IDLE.wireValue,
+    val isGroup: Boolean = false,
+    val senderDisplayName: String = ""
+) {
+    val resolvedAction: TypingAction
+        get() = TypingAction.fromWire(action, isTyping)
+}
 
 data class DeviceSyncPayload(
     val syncId: String = "",
@@ -465,6 +501,10 @@ data class NexaWirePacket(
                 writeTag(msgOut, 6, 2)
                 writeLengthDelimited(msgOut, msg.aeadNonce)
             }
+            if (msg.silent) {
+                writeTag(msgOut, 7, 0)
+                writeVarint(msgOut, 1L)
+            }
 
             writeTag(out, 6, 2)
             writeLengthDelimited(out, msgOut.toByteArray())
@@ -549,8 +589,22 @@ data class NexaWirePacket(
                 writeTag(tOut, 1, 2)
                 writeLengthDelimited(tOut, t.conversationId.toByteArray(Charsets.UTF_8))
             }
+            val effectiveIsTyping = t.isTyping || t.resolvedAction.isActive
             writeTag(tOut, 2, 0)
-            writeVarint(tOut, if (t.isTyping) 1L else 0L)
+            writeVarint(tOut, if (effectiveIsTyping) 1L else 0L)
+            val wireAction = t.action.ifBlank { if (effectiveIsTyping) TypingAction.TYPING.wireValue else TypingAction.IDLE.wireValue }
+            if (wireAction.isNotEmpty()) {
+                writeTag(tOut, 3, 2)
+                writeLengthDelimited(tOut, wireAction.toByteArray(Charsets.UTF_8))
+            }
+            if (t.isGroup) {
+                writeTag(tOut, 4, 0)
+                writeVarint(tOut, 1L)
+            }
+            if (t.senderDisplayName.isNotEmpty()) {
+                writeTag(tOut, 5, 2)
+                writeLengthDelimited(tOut, t.senderDisplayName.toByteArray(Charsets.UTF_8))
+            }
 
             writeTag(out, 10, 2)
             writeLengthDelimited(out, tOut.toByteArray())
@@ -949,6 +1003,7 @@ data class NexaWirePacket(
             var authTag = ByteArray(0)
             var header: DoubleRatchetHeader? = null
             var aeadNonce = ByteArray(0)
+            var silent = false
 
             while (input.available() > 0) {
                 val tag = readVarint(input)
@@ -962,10 +1017,11 @@ data class NexaWirePacket(
                     4 -> authTag = readLengthDelimited(input)
                     5 -> header = decodeDoubleRatchetHeader(readLengthDelimited(input))
                     6 -> aeadNonce = readLengthDelimited(input)
+                    7 -> silent = readVarint(input) != 0L
                     else -> skipField(input, wireType)
                 }
             }
-            return EncryptedMessagePayload(seq, ct, nonce, authTag, header, aeadNonce)
+            return EncryptedMessagePayload(seq, ct, nonce, authTag, header, aeadNonce, silent)
         }
 
         private fun decodeDoubleRatchetHeader(bytes: ByteArray): DoubleRatchetHeader {
@@ -1106,6 +1162,9 @@ data class NexaWirePacket(
             val input = ByteArrayInputStream(bytes)
             var conversationId = ""
             var isTyping = false
+            var action = ""
+            var isGroup = false
+            var senderDisplayName = ""
 
             while (input.available() > 0) {
                 val tag = readVarint(input)
@@ -1115,10 +1174,20 @@ data class NexaWirePacket(
                 when (fieldNum) {
                     1 -> conversationId = String(readLengthDelimited(input), Charsets.UTF_8)
                     2 -> isTyping = readVarint(input) != 0L
+                    3 -> action = String(readLengthDelimited(input), Charsets.UTF_8)
+                    4 -> isGroup = readVarint(input) != 0L
+                    5 -> senderDisplayName = String(readLengthDelimited(input), Charsets.UTF_8)
                     else -> skipField(input, wireType)
                 }
             }
-            return TypingPayload(conversationId, isTyping)
+            val resolvedAction = TypingAction.fromWire(action, isTyping)
+            return TypingPayload(
+                conversationId = conversationId,
+                isTyping = isTyping || resolvedAction.isActive,
+                action = resolvedAction.wireValue,
+                isGroup = isGroup,
+                senderDisplayName = senderDisplayName
+            )
         }
 
         private fun decodeDeviceSyncPayload(bytes: ByteArray): DeviceSyncPayload {

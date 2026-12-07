@@ -22,6 +22,8 @@ import com.google.android.gms.nearby.connection.Strategy
 import com.nexa.app.core.dtn.DtnBloomFilter
 import com.nexa.app.core.dtn.DtnConstants
 import com.nexa.app.core.dtn.DtnEnvelope
+import com.nexa.app.core.transport.TransportPayloadGuard
+import com.nexa.app.core.transport.WirePayloadKind
 import com.nexa.app.data.local.dao.DtnEnvelopeDao
 import com.nexa.app.data.local.entity.DtnEnvelopeEntity
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +67,35 @@ class NearbyMeshManager(
     }
 
     fun isPeerWhitelisted(peerId: String): Boolean = whitelistedPeers.contains(peerId)
+
+    /**
+     * Immediately broadcasts a newly authored or queued DTN envelope to all currently connected
+     * Nearby Mesh peers (excluding [excludeEndpointId] to prevent echo loops).
+     */
+    fun broadcastEnvelope(
+        envelope: DtnEnvelope,
+        payloadKind: WirePayloadKind,
+        excludeEndpointId: String? = null
+    ): Int {
+        if (!TransportPayloadGuard.isTextOnlyAllowed(payloadKind)) {
+            Log.w(TAG, "HARD LOCK: refused to broadcast $payloadKind payload over Nearby Mesh. ${TransportPayloadGuard.INTERNET_ONLY_MESSAGE}")
+            return 0
+        }
+        if (envelope.hopLimit <= 0) return 0
+        val serialized = envelope.serialize()
+        val payload = Payload.fromBytes(serialized)
+        var sentCount = 0
+        for (peerEndpoint in connectedEndpoints) {
+            if (peerEndpoint == excludeEndpointId) continue
+            runCatching {
+                client.sendPayload(peerEndpoint, payload)
+                sentCount++
+            }.onFailure { err ->
+                Log.w(TAG, "Failed broadcasting DTN envelope [${envelope.envelopeIdHex.take(8)}] to $peerEndpoint: ${err.message}")
+            }
+        }
+        return sentCount
+    }
 
     /**
      * Starts simultaneous Advertising and Discovery for opportunistic data muling.
@@ -244,6 +275,11 @@ class NearbyMeshManager(
             return
         }
 
+        if (envelope.protocolVersion == DtnConstants.PROTOCOL_VERSION_1 && !envelope.verifySignature()) {
+            Log.w(TAG, "Dropped tampered NXDT envelope [${envelope.envelopeIdHex.take(8)}] from $endpointId: signature invalid")
+            return
+        }
+
         if (envelope.hopLimit <= 0) {
             Log.d(TAG, "Dropped envelope ${envelope.envelopeIdHex}: Hop limit reached zero")
             return
@@ -278,7 +314,11 @@ class NearbyMeshManager(
             expiresAtEpochSec = decrementedEnvelope.expiresAtEpochSec
         )
 
-        envelopeDao.insertEnvelope(entity)
+        val insertedRowId = envelopeDao.insertEnvelope(entity)
+        if (insertedRowId <= 0L) {
+            Log.d(TAG, "Deduplication: suppressed already-seen DTN envelope [${decrementedEnvelope.envelopeIdHex.take(8)}...]")
+            return
+        }
         Log.i(
             TAG,
             "Stored DTN envelope [${decrementedEnvelope.envelopeIdHex.take(8)}...] with blind token [${decrementedEnvelope.blindTokenHex.take(8)}...], remaining hops: ${decrementedEnvelope.hopLimit}"
@@ -286,6 +326,11 @@ class NearbyMeshManager(
 
         // Trigger local recipient callback if registered
         onEnvelopeReceivedForMe?.invoke(decrementedEnvelope)
+
+        // Multi-hop store-carry-forward relay to other connected peers (excluding origin endpoint)
+        if (decrementedEnvelope.hopLimit > 0 && connectedEndpoints.size > 1) {
+            broadcastEnvelope(decrementedEnvelope, WirePayloadKind.TEXT_MESSAGE, excludeEndpointId = endpointId)
+        }
     }
 
     private fun hasRequiredPermissions(): Boolean {

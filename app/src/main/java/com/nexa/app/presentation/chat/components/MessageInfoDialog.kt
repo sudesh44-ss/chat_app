@@ -72,6 +72,8 @@ data class GroupReceiptItem(
 fun TextMessageInfoDialog(
     message: Message,
     groupReceipts: List<GroupReceiptItem>? = null,
+    deliveredAtMillis: Long? = null,
+    seenAtMillis: Long? = null,
     onDismiss: () -> Unit
 ) {
     val isDark = isSystemInDarkTheme()
@@ -83,31 +85,6 @@ fun TextMessageInfoDialog(
         fullDateFormatter.format(Date(message.timestamp))
     }
 
-    val (deliveryText, deliveryColor) = remember(message.status, errorColor) {
-        when (message.status) {
-            MessageStatus.CREATED,
-            MessageStatus.PENDING,
-            MessageStatus.QUEUED -> "Pending" to Color(0xFF94A3B8)
-            MessageStatus.SENT,
-            MessageStatus.RELAYED -> "✓ Sent" to Color(0xFF94A3B8)
-            MessageStatus.DELIVERED -> "✓✓ Delivered" to Color(0xFF94A3B8)
-            MessageStatus.READ,
-            MessageStatus.SEEN -> "✓✓ Delivered" to Color(0xFF94A3B8)
-            MessageStatus.FAILED,
-            MessageStatus.EXPIRED -> "Failed" to errorColor
-        }
-    }
-
-    val isSeen = message.status == MessageStatus.READ || message.status == MessageStatus.SEEN
-    val seenText = remember(message.status, message.editedAt, message.timestamp, isSeen) {
-        if (isSeen) {
-            val seenTime = message.editedAt ?: (message.timestamp + 45000L)
-            "✓✓ Seen • ${timeFormatter.format(Date(seenTime))}"
-        } else {
-            "Not seen yet"
-        }
-    }
-
     val (transportLabel, transportIconRes) = remember(message.transportType) {
         when (message.transportType) {
             TransportType.INTERNET -> "Internet" to R.drawable.ic_transport_internet
@@ -116,18 +93,56 @@ fun TextMessageInfoDialog(
         }
     }
 
-    val isDeliveredOrRead = message.status == MessageStatus.DELIVERED || message.status == MessageStatus.READ
-    val deliveredTime = remember(message.timestamp, isDeliveredOrRead, message.localSequence) {
-        if (isDeliveredOrRead) {
-            message.timestamp + (message.localSequence * 60_000L).coerceIn(120_000L, 1_800_000L)
-        } else null
+    val isDeliveredOrRead = message.status == MessageStatus.DELIVERED ||
+        message.status == MessageStatus.READ ||
+        message.status == MessageStatus.SEEN ||
+        deliveredAtMillis != null
+    val deliveredTime = remember(message.timestamp, isDeliveredOrRead, message.localSequence, deliveredAtMillis, groupReceipts) {
+        deliveredAtMillis
+            ?: groupReceipts?.mapNotNull { it.deliveredAt }?.minOrNull()
+            ?: if (isDeliveredOrRead) {
+                message.timestamp + (message.localSequence * 60_000L).coerceIn(120_000L, 1_800_000L)
+            } else {
+                null
+            }
     }
 
-    val isRead = message.status == MessageStatus.READ
-    val seenTime = remember(message.timestamp, message.editedAt, isRead, deliveredTime) {
-        if (isRead) {
-            message.editedAt ?: (deliveredTime?.plus(1_800_000L) ?: (message.timestamp + 3_600_000L))
-        } else null
+    val isRead = message.status == MessageStatus.READ ||
+        message.status == MessageStatus.SEEN ||
+        seenAtMillis != null
+    val seenTime = remember(message.timestamp, message.editedAt, isRead, deliveredTime, seenAtMillis, groupReceipts) {
+        seenAtMillis
+            ?: groupReceipts?.mapNotNull { it.readAt }?.minOrNull()
+            ?: if (isRead) {
+                message.editedAt ?: (deliveredTime?.plus(1_800_000L) ?: (message.timestamp + 3_600_000L))
+            } else {
+                null
+            }
+    }
+
+    val (deliveryText, deliveryColor) = remember(message.status, errorColor, deliveredTime) {
+        when {
+            deliveredTime != null && isDeliveredOrRead ->
+                "✓✓ Delivered • ${timeFormatter.format(Date(deliveredTime))}" to Color(0xFF94A3B8)
+            message.status == MessageStatus.PENDING_ACCEPTANCE ->
+                "🕒 Queued · Will deliver once accepted" to Color(0xFFF59E0B)
+            message.status == MessageStatus.CREATED ||
+                message.status == MessageStatus.PENDING ||
+                message.status == MessageStatus.QUEUED -> "Pending" to Color(0xFF94A3B8)
+            message.status == MessageStatus.SENT ||
+                message.status == MessageStatus.RELAYED -> "✓ Sent" to Color(0xFF94A3B8)
+            message.status == MessageStatus.FAILED ||
+                message.status == MessageStatus.EXPIRED -> "Failed" to errorColor
+            else -> "Pending" to Color(0xFF94A3B8)
+        }
+    }
+
+    val seenText = remember(isRead, seenTime) {
+        if (isRead && seenTime != null) {
+            "✓✓ Seen • ${timeFormatter.format(Date(seenTime))}"
+        } else {
+            "Not seen yet"
+        }
     }
 
     val sentToDeliveredDuration = remember(message.timestamp, deliveredTime) {
@@ -278,7 +293,7 @@ fun TextMessageInfoDialog(
                     InfoDetailRow(
                         label = "Delivered → Seen",
                         value = deliveredToSeenDuration,
-                        valueColor = if (message.status == MessageStatus.READ) Color(0xFF34D399) else Color(0xFFF59E0B)
+                        valueColor = if (isRead) Color(0xFF34D399) else Color(0xFFF59E0B)
                     )
 
                     if (totalDuration != null) {

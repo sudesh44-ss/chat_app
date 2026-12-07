@@ -47,6 +47,52 @@ enum class TransportRouteMode(val label: String, val iconEmoji: String) {
     SMS("Binary Data SMS", "✉️")
 }
 
+enum class FollowDiscoveryPolicy(val label: String, val apiValue: String) {
+    EVERYONE("Everyone", "EVERYONE"),
+    CONTACTS_ONLY("Contacts Only", "CONTACTS_ONLY"),
+    REQUIRE_APPROVAL("Require Approval (Private)", "REQUIRE_APPROVAL");
+
+    companion object {
+        fun fromApi(raw: String?): FollowDiscoveryPolicy = when (raw?.uppercase()) {
+            "CONTACTS_ONLY" -> CONTACTS_ONLY
+            "REQUIRE_APPROVAL" -> REQUIRE_APPROVAL
+            else -> EVERYONE
+        }
+    }
+}
+
+enum class MessagePrivacyPolicy(val label: String) {
+    EVERYONE("Everyone"),
+    MUTUAL_AND_CONTACTS("Contacts & Mutual Follows"),
+    CONTACTS_ONLY("Contacts Only")
+}
+
+enum class LastSeenPrivacyMode(val label: String, val apiValue: String) {
+    ALL_CONNECTIONS("All Connections", "ALL_CONNECTIONS"),
+    SAVED_CONTACTS("Saved Contacts", "SAVED_CONTACTS"),
+    NOBODY("Nobody", "NOBODY");
+
+    companion object {
+        fun fromApi(raw: String?): LastSeenPrivacyMode = when (raw?.uppercase()) {
+            "SAVED_CONTACTS" -> SAVED_CONTACTS
+            "NOBODY" -> NOBODY
+            else -> ALL_CONNECTIONS
+        }
+    }
+}
+
+enum class OnlineVisibilityMode(val label: String, val apiValue: String) {
+    ALL_CONNECTIONS("All Connections", "ALL_CONNECTIONS"),
+    SAME_AS_LAST_SEEN("Same as Last Seen", "SAME_AS_LAST_SEEN");
+
+    companion object {
+        fun fromApi(raw: String?): OnlineVisibilityMode = when (raw?.uppercase()) {
+            "SAME_AS_LAST_SEEN" -> SAME_AS_LAST_SEEN
+            else -> ALL_CONNECTIONS
+        }
+    }
+}
+
 /**
  * Persists chat privacy gatekeeper configurations and multi-transport preferences.
  * Enforces Zero Server Knowledge: suppression of read receipts, typing pulses, and
@@ -73,6 +119,13 @@ class ChatPrivacyPrefs(
             }
         }
         set(value) = prefs.edit().putString(KEY_TYPING_MODE, value.name).apply()
+
+    /** Default = true (ON). Controls sending and receiving typing & voice-recording indicators (Reciprocity Rule). */
+    var typingIndicatorsEnabled: Boolean
+        get() = typingIndicatorMode != TypingPrivacyMode.NOBODY
+        set(value) {
+            typingIndicatorMode = if (value) TypingPrivacyMode.EVERYONE else TypingPrivacyMode.NOBODY
+        }
 
     var showOnlineStatus: Boolean
         get() = prefs.getBoolean(KEY_SHOW_ONLINE_STATUS, true)
@@ -167,6 +220,65 @@ class ChatPrivacyPrefs(
         get() = prefs.getBoolean(KEY_SCREENSHOT_NOTIFICATION, true)
         set(value) = prefs.edit().putBoolean(KEY_SCREENSHOT_NOTIFICATION, value).apply()
 
+    var followDiscoveryPolicy: FollowDiscoveryPolicy
+        get() {
+            val name = prefs.getString(KEY_FOLLOW_DISCOVERY_POLICY, FollowDiscoveryPolicy.EVERYONE.name)
+            return try {
+                FollowDiscoveryPolicy.valueOf(name ?: FollowDiscoveryPolicy.EVERYONE.name)
+            } catch (_: Exception) {
+                FollowDiscoveryPolicy.EVERYONE
+            }
+        }
+        set(value) = prefs.edit().putString(KEY_FOLLOW_DISCOVERY_POLICY, value.name).apply()
+
+    var messagePrivacyPolicy: MessagePrivacyPolicy
+        get() {
+            val name = prefs.getString(KEY_MESSAGE_PRIVACY_POLICY, MessagePrivacyPolicy.MUTUAL_AND_CONTACTS.name)
+            return try {
+                MessagePrivacyPolicy.valueOf(name ?: MessagePrivacyPolicy.MUTUAL_AND_CONTACTS.name)
+            } catch (_: Exception) {
+                MessagePrivacyPolicy.MUTUAL_AND_CONTACTS
+            }
+        }
+        set(value) = prefs.edit().putString(KEY_MESSAGE_PRIVACY_POLICY, value.name).apply()
+
+    /** Signal-style Incognito Keyboard (`IME_FLAG_NO_PERSONALIZED_LEARNING` on composer). */
+    var incognitoKeyboardEnabled: Boolean
+        get() = prefs.getBoolean(KEY_INCOGNITO_KEYBOARD, true)
+        set(value) = prefs.edit().putBoolean(KEY_INCOGNITO_KEYBOARD, value).apply()
+
+    /** Signal-style Screen Security (`FLAG_SECURE` hides Recent Apps switcher preview). */
+    var screenSecurityEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SCREEN_SECURITY, false)
+        set(value) = prefs.edit().putBoolean(KEY_SCREEN_SECURITY, value).apply()
+
+    var lastSeenPrivacyMode: LastSeenPrivacyMode
+        get() = LastSeenPrivacyMode.fromApi(prefs.getString(KEY_LAST_SEEN_PRIVACY, LastSeenPrivacyMode.ALL_CONNECTIONS.name))
+        set(value) {
+            prefs.edit().putString(KEY_LAST_SEEN_PRIVACY, value.name).apply()
+            if (value == LastSeenPrivacyMode.NOBODY && onlineVisibilityMode == OnlineVisibilityMode.SAME_AS_LAST_SEEN) {
+                onlinePresenceMode = OnlinePrivacyMode.NOBODY
+            }
+        }
+
+    var onlineVisibilityMode: OnlineVisibilityMode
+        get() = OnlineVisibilityMode.fromApi(prefs.getString(KEY_ONLINE_VISIBILITY, OnlineVisibilityMode.ALL_CONNECTIONS.name))
+        set(value) {
+            prefs.edit().putString(KEY_ONLINE_VISIBILITY, value.name).apply()
+            if (value == OnlineVisibilityMode.SAME_AS_LAST_SEEN) {
+                onlinePresenceMode = when (lastSeenPrivacyMode) {
+                    LastSeenPrivacyMode.ALL_CONNECTIONS -> OnlinePrivacyMode.EVERYONE
+                    LastSeenPrivacyMode.SAVED_CONTACTS -> OnlinePrivacyMode.MY_CONTACTS
+                    LastSeenPrivacyMode.NOBODY -> OnlinePrivacyMode.NOBODY
+                }
+            }
+        }
+
+    val isReciprocityAllowedForOnlineAndLastSeen: Boolean
+        get() = showOnlineStatus &&
+            onlinePresenceMode != OnlinePrivacyMode.NOBODY &&
+            !(lastSeenPrivacyMode == LastSeenPrivacyMode.NOBODY && onlineVisibilityMode == OnlineVisibilityMode.SAME_AS_LAST_SEEN)
+
     fun reset() {
         prefs.edit().clear().apply()
     }
@@ -183,5 +295,11 @@ class ChatPrivacyPrefs(
         private const val KEY_PREFERRED_ROUTE = "preferred_transport_route"
         private const val KEY_CONTACT_INFO_VISIBILITY = "contact_info_visibility"
         private const val KEY_SCREENSHOT_NOTIFICATION = "screenshot_notification_enabled"
+        private const val KEY_FOLLOW_DISCOVERY_POLICY = "follow_discovery_policy"
+        private const val KEY_MESSAGE_PRIVACY_POLICY = "message_privacy_policy"
+        private const val KEY_INCOGNITO_KEYBOARD = "incognito_keyboard_enabled"
+        private const val KEY_SCREEN_SECURITY = "screen_security_enabled"
+        private const val KEY_LAST_SEEN_PRIVACY = "last_seen_privacy_mode"
+        private const val KEY_ONLINE_VISIBILITY = "online_visibility_mode"
     }
 }

@@ -15,6 +15,7 @@ import com.nexa.app.data.local.dao.ContactDao
 import com.nexa.app.data.local.dao.DeviceSyncDao
 import com.nexa.app.data.local.dao.DtnEnvelopeDao
 import com.nexa.app.data.local.dao.FileTransferDao
+import com.nexa.app.data.local.dao.FollowDao
 import com.nexa.app.data.local.dao.MeshOutboxDao
 import com.nexa.app.data.local.dao.MessageAttachmentDao
 import com.nexa.app.data.local.dao.MessageDao
@@ -35,6 +36,7 @@ import com.nexa.app.data.local.dao.StatusUpdateDao
 import com.nexa.app.data.local.dao.StatusViewDao
 import com.nexa.app.data.local.dao.SwarmCacheDao
 import com.nexa.app.data.local.dao.TransferSessionDao
+import com.nexa.app.data.local.dao.UnfollowPurgeDao
 import com.nexa.app.data.local.dao.UserDao
 import com.nexa.app.data.local.entity.ActivityNotificationEntity
 import com.nexa.app.data.local.entity.CallHistoryEntity
@@ -68,6 +70,8 @@ import com.nexa.app.data.local.entity.StatusViewEntity
 import com.nexa.app.data.local.entity.TransferEntity
 import com.nexa.app.data.local.entity.TransferSessionEntity
 import com.nexa.app.data.local.entity.UserEntity
+import com.nexa.app.data.local.entity.UserFollowEntity
+import com.nexa.app.data.local.entity.UserFollowStatsEntity
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 @Database(
@@ -103,9 +107,11 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
         MessageStatusEntity::class,
         ActivityNotificationEntity::class,
         ConversationSequenceEntity::class,
-        ReorderBufferEntity::class
+        ReorderBufferEntity::class,
+        UserFollowEntity::class,
+        UserFollowStatsEntity::class
     ],
-    version = 40,
+    version = 44,
     exportSchema = false
 )
 abstract class NexaDatabase : RoomDatabase() {
@@ -140,6 +146,8 @@ abstract class NexaDatabase : RoomDatabase() {
     abstract fun callDao(): CallDao
     abstract fun activityNotificationDao(): ActivityNotificationDao
     abstract fun sequenceOrderingDao(): SequenceOrderingDao
+    abstract fun followDao(): FollowDao
+    abstract fun unfollowPurgeDao(): UnfollowPurgeDao
 
     /**
      * Exposes the underlying SupportSQLiteDatabase handle for zero-lock snapshots (VACUUM INTO).
@@ -930,6 +938,72 @@ abstract class NexaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_40_41 = object : Migration(40, 41) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(db, "chat_drafts", "replyMediaType", "TEXT")
+                addColumnIfNotExists(db, "chat_drafts", "replyThumbnailUri", "TEXT")
+            }
+        }
+
+        val MIGRATION_41_42 = object : Migration(41, 42) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `user_follows` (
+                        `follower_nx_id` TEXT NOT NULL,
+                        `following_nx_id` TEXT NOT NULL,
+                        `status` TEXT NOT NULL DEFAULT 'ACTIVE',
+                        `display_name` TEXT,
+                        `avatar_url` TEXT,
+                        `created_at` INTEGER NOT NULL,
+                        `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`follower_nx_id`, `following_nx_id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_user_follows_follower_nx_id_status` ON `user_follows` (`follower_nx_id`, `status`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_user_follows_following_nx_id_status` ON `user_follows` (`following_nx_id`, `status`)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `user_follow_stats` (
+                        `nx_id` TEXT NOT NULL PRIMARY KEY,
+                        `followers_count` INTEGER NOT NULL DEFAULT 0,
+                        `following_count` INTEGER NOT NULL DEFAULT 0,
+                        `target_policy` TEXT NOT NULL DEFAULT 'EVERYONE',
+                        `updated_at` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_42_43 = object : Migration(42, 43) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(
+                    db,
+                    "chats",
+                    "newMemberHistoryMode",
+                    "TEXT NOT NULL DEFAULT 'HIDDEN'"
+                )
+            }
+        }
+
+        /** v44: Disappearing Messages TTL per conversation (0 = off). */
+        val MIGRATION_43_44 = object : Migration(43, 44) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfNotExists(
+                    db,
+                    "chats",
+                    "disappearingSeconds",
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
         private fun addColumnIfNotExists(db: SupportSQLiteDatabase, table: String, column: String, typeAndConstraints: String) {
             var exists = false
             try {
@@ -1062,7 +1136,11 @@ abstract class NexaDatabase : RoomDatabase() {
                     MIGRATION_36_37,
                     MIGRATION_37_38,
                     MIGRATION_38_39,
-                    MIGRATION_39_40
+                    MIGRATION_39_40,
+                    MIGRATION_40_41,
+                    MIGRATION_41_42,
+                    MIGRATION_42_43,
+                    MIGRATION_43_44
                 )
                 .build()
         }

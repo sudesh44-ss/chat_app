@@ -2,6 +2,7 @@ package com.nexa.app.data.remote.media
 
 import android.util.Log
 import com.nexa.app.core.media.BlindMediaVaultEngine
+import com.nexa.app.core.transfer.TransferInterruptedException
 import com.nexa.app.core.media.EncryptedMediaResult
 import com.nexa.app.core.network.ServerEndpointConfig
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,16 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+/** HTTP failure with a status code, so callers can distinguish 403 URL expiry from real network errors. */
+class HttpStatusException(val code: Int, message: String, val url: String? = null) : IOException(message)
+
+/**
+ * Raised when a resume request (`Range: bytes=<n>-`) was answered with `200 OK`: appending would
+ * overwrite the staged `.part` from 0%, so NEXA pauses honestly instead of re-downloading.
+ */
+class RangeNotSupportedException(val requestedOffset: Long, val httpCode: Int) :
+    IOException("Server ignored Range at offset $requestedOffset (HTTP $httpCode)")
 
 /**
  * Request payload for cloud fallback upload ticket.
@@ -117,6 +128,30 @@ interface R2MediaFallbackService {
         destinationFile: File,
         onProgress: ((bytesRead: Long, totalBytes: Long) -> Unit)? = null
     ): Result<File>
+
+    /**
+     * Streams the encrypted ciphertext into [destinationCipherFile], resuming from the bytes already
+     * stored in that file (HTTP `Range: bytes=<n>-`, answer 206) when the server supports it.
+     * This is what lets a transfer interrupted at 45% continue from 45% instead of restarting at 0%.
+     */
+    suspend fun downloadCiphertextResumable(
+        downloadUrl: String,
+        destinationCipherFile: File,
+        rangeStart: Long,
+        stallTimeoutMs: Long = com.nexa.app.core.transfer.TransferWatchdog.DEFAULT_STALL_THRESHOLD_MS,
+        onProgress: ((bytesReceived: Long, totalExpectedBytes: Long) -> Unit)? = null
+    ): Result<File> = withContext(Dispatchers.IO) {
+        // Conservative default: no Range support, restart the ciphertext from byte 0.
+        if (destinationCipherFile.exists()) destinationCipherFile.delete()
+        downloadEncryptedBlob(downloadUrl, destinationCipherFile, onProgress)
+    }
+
+    /**
+     * Fetches a fresh signed download URL after a `401`/`403` (expired window, VPN toggle, new IP).
+     * Signed URLs are never IP-bound; refresh keeps the same object and resumes at the same offset.
+     */
+    suspend fun refreshDownloadUrl(sessionToken: String, objectKey: String): Result<String> =
+        Result.failure(UnsupportedOperationException("Download URL refresh is not supported by this service"))
 
     suspend fun sendPurgeAck(
         sessionToken: String,
@@ -319,6 +354,110 @@ class R2MediaFallbackServiceImpl(
         }
     }
 
+    override suspend fun downloadCiphertextResumable(
+        downloadUrl: String,
+        destinationCipherFile: File,
+        rangeStart: Long,
+        stallTimeoutMs: Long,
+        onProgress: ((bytesReceived: Long, totalExpectedBytes: Long) -> Unit)?
+    ): Result<File> = withContext(Dispatchers.IO) {
+        try {
+            val existingBytes = if (destinationCipherFile.exists()) destinationCipherFile.length() else 0L
+            val resumeFrom = if (rangeStart > 0L && existingBytes > 0L) existingBytes else 0L
+            val builder = Request.Builder().url(downloadUrl).get()
+            if (resumeFrom > 0L) builder.addHeader("Range", "bytes=$resumeFrom-")
+
+            Log.i(
+                TAG,
+                "Resuming ciphertext download from byte $resumeFrom (${sanitizeUrlForLog(downloadUrl)})"
+            )
+
+            // Zero-byte stall watchdog: a half-open socket after a VPN toggle is killed in ~5s
+            // instead of showing a fake "Downloading…" spinner.
+            val effectiveStallMs = stallTimeoutMs.coerceIn(1_000L, 60_000L)
+            val stallClient = client.newBuilder()
+                .readTimeout(effectiveStallMs, TimeUnit.MILLISECONDS)
+                .build()
+
+            stallClient.newCall(builder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 401 || response.code == 403) {
+                        return@withContext Result.failure(
+                            HttpStatusException(
+                                code = response.code,
+                                message = "Ephemeral download rejected: HTTP ${response.code}",
+                                url = sanitizeUrlForLog(downloadUrl)
+                            )
+                        )
+                    }
+                    return@withContext Result.failure(
+                        HttpStatusException(response.code, "Ephemeral download failed: HTTP ${response.code}")
+                    )
+                }
+
+                val body = response.body ?: return@withContext Result.failure(IOException("Empty response body"))
+                val rangeCheck = com.nexa.app.core.transfer.DownloadRangePolicy.verify(
+                    requestedOffset = resumeFrom,
+                    httpCode = response.code,
+                    contentRange = response.header("Content-Range")
+                )
+                if (rangeCheck is com.nexa.app.core.transfer.RangeVerification.ServerIgnoredRange) {
+                    // Never truncate the staged .part and restart from 0%.
+                    return@withContext Result.failure(
+                        RangeNotSupportedException(resumeFrom, response.code)
+                    )
+                }
+
+                val append = resumeFrom > 0L && response.code == 206
+                val startingOffset = if (append) resumeFrom else 0L
+                val totalExpected = startingOffset + (body.contentLength().takeIf { it > 0L } ?: 0L)
+
+                body.byteStream().use { input ->
+                    FileOutputStream(destinationCipherFile, append).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var received = startingOffset
+                        var n: Int
+                        while (input.read(buffer).also { n = it } != -1) {
+                            output.write(buffer, 0, n)
+                            received += n
+                            onProgress?.invoke(received, totalExpected.coerceAtLeast(received))
+                        }
+                    }
+                }
+                Result.success(destinationCipherFile)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Exception resuming ciphertext from ${sanitizeUrlForLog(downloadUrl)}", e)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun refreshDownloadUrl(sessionToken: String, objectKey: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val jsonBody = JSONObject().apply {
+                    put("object_key", objectKey)
+                }
+                val request = Request.Builder()
+                    .url("$baseUrl/api/v1/media/refresh-url")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .post(jsonBody.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            HttpStatusException(response.code, "Refresh URL failed: HTTP ${response.code}")
+                        )
+                    }
+                    Result.success(JSONObject(bodyStr).getString("download_url"))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Exception refreshing download URL", e)
+                Result.failure(e)
+            }
+        }
+
     override suspend fun sendPurgeAck(
         sessionToken: String,
         objectKey: String,
@@ -361,6 +500,9 @@ class R2MediaFallbackServiceImpl(
         }
     }
 
+    /** cipherHash -> backend chunked-upload id, so a dropped sender upload resumes at its offset. */
+    private val resumableUploadIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     override suspend fun executeFallbackUpload(
         sessionToken: String,
         nxId: String,
@@ -384,7 +526,42 @@ class R2MediaFallbackServiceImpl(
                 destinationEncryptedFile = tempEncryptedFile
             )
 
-            // 2. Request ephemeral upload ticket from Go backend
+            // 2. Weak-link path: resumable chunked upload, continuing from the server-confirmed byte
+            // (a drop at 45% resumes at 45% instead of re-sending 45% of the ciphertext).
+            val resumableResult = runCatching {
+                ResumableEphemeralUploader(BackendChunkedUploadApi(baseUrl, sessionToken)).upload(
+                    nxId = nxId,
+                    cipherFile = tempEncryptedFile,
+                    cipherHash = encResult.cipherHash,
+                    resumeUploadId = resumableUploadIds[encResult.cipherHash],
+                    onProgress = onProgress,
+                    onSessionStarted = { id -> resumableUploadIds[encResult.cipherHash] = id }
+                )
+            }.getOrNull()
+            if (resumableResult != null && resumableResult.isSuccess) {
+                val done = resumableResult.getOrThrow()
+                resumableUploadIds.remove(encResult.cipherHash)
+                Log.i(TAG, "Resumable chunked upload completed: ${done.objectKey}")
+                return@withContext Result.success(
+                    R2FallbackUploadResult(
+                        objectKey = done.objectKey,
+                        uploadUrl = done.downloadUrl,
+                        cipherHash = encResult.cipherHash,
+                        mediaKey = encResult.mediaKey,
+                        iv = encResult.iv,
+                        sizeBytes = encResult.sizeBytes
+                    )
+                )
+            }
+            val pausedUploadBytes = (resumableResult?.exceptionOrNull() as? TransferInterruptedException)?.resumeOffsetBytes ?: 0L
+            if (pausedUploadBytes > 0L) {
+                // Keep the upload session id: the next attempt resumes from this exact byte.
+                Log.w(TAG, "Upload paused at $pausedUploadBytes bytes; resuming from the same offset next time.")
+                return@withContext Result.failure(resumableResult!!.exceptionOrNull()!!)
+            }
+            Log.w(TAG, "Resumable upload unavailable (${resumableResult?.exceptionOrNull()?.message}); using single-PUT ticket flow")
+
+            // 3. Legacy single-PUT path: request ephemeral upload ticket from Go backend
             val ticketResult = requestUploadTicket(
                 sessionToken = sessionToken,
                 nxId = nxId,
@@ -394,7 +571,7 @@ class R2MediaFallbackServiceImpl(
 
             val ticket = ticketResult.getOrElse { return@withContext Result.failure(it) }
 
-            // 3. Upload encrypted payload to Cloudflare R2 presigned URL
+            // 4. Upload encrypted payload to Cloudflare R2 presigned URL
             val uploadResult = uploadEncryptedBlob(
                 uploadUrl = ticket.uploadUrl,
                 encryptedFile = tempEncryptedFile,

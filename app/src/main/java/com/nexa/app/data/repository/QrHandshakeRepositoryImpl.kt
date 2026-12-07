@@ -125,7 +125,8 @@ class QrHandshakeRepositoryImpl(
                 qrSyncApi.syncQrHandshake(
                     scannerNxId = myNxId,
                     scannedNxId = payload.nxId,
-                    scannedSignature = payload.signatureHex.orEmpty()
+                    scannedSignature = payload.signatureHex.orEmpty(),
+                    authToken = secureStorage.getAuthToken() ?: secureStorage.getSessionToken()
                 )
             }
 

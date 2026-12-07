@@ -675,3 +675,195 @@ func TestHandleSendRequest_IntroMessageLengthLimit(t *testing.T) {
 		t.Fatalf("expected 201 Created or 200 OK for intro message <= 256 chars, got %d", recValid.Code)
 	}
 }
+
+func TestDisplayNamePopulatedAcrossDiscoverRequestAcceptAndList(t *testing.T) {
+	store, _, handler, _ := setupTestEnvironment(t)
+	_, aliceToken := createTestUser(t, store, "NX-29AB731Q", "Alice Verma")
+	_, bobToken := createTestUser(t, store, "NX-6ZVLL4K3", "Riya Sharma")
+
+	// 1. Discover returns registered display_name
+	discReq := httptest.NewRequest(http.MethodGet, "/api/v1/users/discover?nx_id=NX-6ZVLL4K3", nil)
+	discReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	discRec := httptest.NewRecorder()
+	handler.handleDiscover(discRec, discReq)
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on discover, got %d", discRec.Code)
+	}
+	var discProfile PublicProfile
+	if err := json.NewDecoder(discRec.Body).Decode(&discProfile); err != nil {
+		t.Fatalf("decode discover: %v", err)
+	}
+	if discProfile.DisplayName != "Riya Sharma" {
+		t.Fatalf("expected display_name 'Riya Sharma', got %q", discProfile.DisplayName)
+	}
+
+	// 2. Request returns sender/recipient display names
+	reqBody, _ := json.Marshal(map[string]string{
+		"recipient_nx_id": "NX-6ZVLL4K3",
+		"intro_message":   "Hi Riya",
+	})
+	sendReq := httptest.NewRequest(http.MethodPost, "/api/v1/connections/request", bytes.NewReader(reqBody))
+	sendReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	sendRec := httptest.NewRecorder()
+	handler.handleSendRequest(sendRec, sendReq)
+	if sendRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on send request, got %d", sendRec.Code)
+	}
+	var createdReq ConnectionRequest
+	if err := json.NewDecoder(sendRec.Body).Decode(&createdReq); err != nil {
+		t.Fatalf("decode send request: %v", err)
+	}
+	if createdReq.SenderDisplayName != "Alice Verma" || createdReq.RecipientDisplayName != "Riya Sharma" {
+		t.Fatalf("expected Alice Verma -> Riya Sharma on request, got %q -> %q", createdReq.SenderDisplayName, createdReq.RecipientDisplayName)
+	}
+
+	// 3. Accept & GET /api/v1/connections returns non-empty peer display_name
+	accBody, _ := json.Marshal(map[string]string{"request_id": createdReq.ID})
+	accReq := httptest.NewRequest(http.MethodPost, "/api/v1/connections/requests/accept", bytes.NewReader(accBody))
+	accReq.Header.Set("Authorization", "Bearer "+bobToken)
+	accRec := httptest.NewRecorder()
+	handler.handleAcceptRequest(accRec, accReq)
+	if accRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on accept, got %d", accRec.Code)
+	}
+	var acceptedConn Connection
+	if err := json.NewDecoder(accRec.Body).Decode(&acceptedConn); err != nil {
+		t.Fatalf("decode accept: %v", err)
+	}
+	if acceptedConn.UserADisplayName == "" || acceptedConn.UserBDisplayName == "" {
+		t.Fatalf("expected display names populated on accepted connection: %+v", acceptedConn)
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/connections", nil)
+	listReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	listRec := httptest.NewRecorder()
+	handler.handleConnections(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on connections list, got %d", listRec.Code)
+	}
+	var listResp struct {
+		Contacts []PublicProfile `json:"contacts"`
+	}
+	if err := json.NewDecoder(listRec.Body).Decode(&listResp); err != nil {
+		t.Fatalf("decode connections: %v", err)
+	}
+	if len(listResp.Contacts) != 1 || listResp.Contacts[0].DisplayName != "Riya Sharma" {
+		t.Fatalf("expected Riya Sharma in connections, got %+v", listResp.Contacts)
+	}
+}
+
+func TestRealtimeBroadcastPayloadsContainResolvedNames(t *testing.T) {
+	store, _, handler, hub := setupTestEnvironment(t)
+	_, aliceToken := createTestUser(t, store, "NX-29AB731Q", "Alice Verma")
+	_, bobToken := createTestUser(t, store, "NX-6ZVLL4K3", "Riya Sharma")
+
+	// Send with lowercase nx_id to verify canonical uppercase WebSocket target routing
+	reqBody, _ := json.Marshal(map[string]string{
+		"recipient_nx_id": "nx-6zvll4k3",
+		"intro_message":   "Hello from unified request test",
+	})
+	sendReq := httptest.NewRequest(http.MethodPost, "/api/v1/connections/request", bytes.NewReader(reqBody))
+	sendReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	sendRec := httptest.NewRecorder()
+	handler.handleSendRequest(sendRec, sendReq)
+	if sendRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", sendRec.Code)
+	}
+
+	if len(hub.dispatched) != 1 {
+		t.Fatalf("expected 1 WS broadcast after send, got %d", len(hub.dispatched))
+	}
+	sendEvt := hub.dispatched[0]
+	if sendEvt["nx_id"] != "NX-6ZVLL4K3" || sendEvt["type"] != "CONNECTION_REQUEST_RECEIVED" {
+		t.Fatalf("unexpected send WS event: %+v", sendEvt)
+	}
+	pushedReq, ok := sendEvt["payload"].(*ConnectionRequest)
+	if !ok || pushedReq.SenderDisplayName != "Alice Verma" || pushedReq.RecipientDisplayName != "Riya Sharma" {
+		t.Fatalf("expected resolved names in WS send payload, got %+v", sendEvt["payload"])
+	}
+
+	// Accept from Bob and verify CONNECTION_REQUEST_ACCEPTED WS push to Alice with resolved names
+	accBody, _ := json.Marshal(map[string]string{"request_id": pushedReq.ID})
+	accReq := httptest.NewRequest(http.MethodPost, "/api/v1/connections/requests/accept", bytes.NewReader(accBody))
+	accReq.Header.Set("Authorization", "Bearer "+bobToken)
+	accRec := httptest.NewRecorder()
+	handler.handleAcceptRequest(accRec, accReq)
+	if accRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on accept, got %d", accRec.Code)
+	}
+	if len(hub.dispatched) != 2 {
+		t.Fatalf("expected 2 WS broadcasts after accept, got %d", len(hub.dispatched))
+	}
+	accEvt := hub.dispatched[1]
+	if accEvt["nx_id"] != "NX-29AB731Q" || accEvt["type"] != "CONNECTION_REQUEST_ACCEPTED" {
+		t.Fatalf("unexpected accept WS event: %+v", accEvt)
+	}
+	pushedConn, ok := accEvt["payload"].(*Connection)
+	if !ok || pushedConn.UserADisplayName == "" || pushedConn.UserBDisplayName == "" {
+		t.Fatalf("expected resolved names in WS accept payload, got %+v", accEvt["payload"])
+	}
+}
+
+func TestCancelRequestRevokesRecipientNotificationAndAllowsResend(t *testing.T) {
+	store, _, handler, hub := setupTestEnvironment(t)
+	_, aliceToken := createTestUser(t, store, "NX-29AB731Q", "Alice Verma")
+	_, bobToken := createTestUser(t, store, "NX-6ZVLL4K3", "Riya Sharma")
+
+	// 1. Alice sends request
+	reqBody, _ := json.Marshal(map[string]string{
+		"recipient_nx_id": "NX-6ZVLL4K3",
+		"intro_message":   "Hi Riya",
+	})
+	sendReq := httptest.NewRequest(http.MethodPost, "/api/v1/connections/request", bytes.NewReader(reqBody))
+	sendReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	sendRec := httptest.NewRecorder()
+	handler.handleSendRequest(sendRec, sendReq)
+	if sendRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", sendRec.Code)
+	}
+
+	// 2. Alice cancels via DELETE /api/v1/connections/request/{nxId}
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/connections/request/NX-6ZVLL4K3", nil)
+	delReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	delRec := httptest.NewRecorder()
+	handler.handleDeleteRequestByNxID(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE cancel, got %d (%s)", delRec.Code, delRec.Body.String())
+	}
+
+	// Verify PACKET_CONNECTION_CANCELLED broadcast to recipient
+	if len(hub.dispatched) < 2 {
+		t.Fatalf("expected WS cancel broadcast, got %d events", len(hub.dispatched))
+	}
+	cancelEvt := hub.dispatched[len(hub.dispatched)-1]
+	if cancelEvt["nx_id"] != "NX-6ZVLL4K3" || cancelEvt["type"] != "PACKET_CONNECTION_CANCELLED" {
+		t.Fatalf("expected PACKET_CONNECTION_CANCELLED for NX-6ZVLL4K3, got %+v", cancelEvt)
+	}
+
+	// Verify Riya's incoming list no longer contains the cancelled request
+	inReq := httptest.NewRequest(http.MethodGet, "/api/v1/connections/requests/incoming", nil)
+	inReq.Header.Set("Authorization", "Bearer "+bobToken)
+	inRec := httptest.NewRecorder()
+	handler.handleIncomingRequests(inRec, inReq)
+	if inRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on incoming, got %d", inRec.Code)
+	}
+	var inResp struct {
+		Requests []interface{} `json:"requests"`
+	}
+	if err := json.NewDecoder(inRec.Body).Decode(&inResp); err != nil {
+		t.Fatalf("decode incoming: %v", err)
+	}
+	if len(inResp.Requests) != 0 {
+		t.Fatalf("expected 0 incoming requests after cancel, got %d", len(inResp.Requests))
+	}
+
+	// 3. Re-following (+ Follow) after cancel succeeds cleanly
+	reSendReq := httptest.NewRequest(http.MethodPost, "/api/v1/connections/request", bytes.NewReader(reqBody))
+	reSendReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	reSendRec := httptest.NewRecorder()
+	handler.handleSendRequest(reSendRec, reSendReq)
+	if reSendRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on re-follow after cancel, got %d", reSendRec.Code)
+	}
+}

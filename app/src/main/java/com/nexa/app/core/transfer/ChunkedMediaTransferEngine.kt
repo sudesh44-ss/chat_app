@@ -40,7 +40,7 @@ class ChunkedMediaTransferEngine {
         val safeTotal = totalBytes.coerceAtLeast(0L)
         val safeTransferred = if (safeTotal > 0L) transferredBytes.coerceIn(0L, safeTotal) else transferredBytes.coerceAtLeast(0L)
         val computedPct = overridePercent?.coerceIn(0, 100) ?: when (stage) {
-            TransferStage.VERIFIED_COMPLETE -> 100
+            TransferStage.VERIFIED_COMPLETE, TransferStage.QUEUED_OFFLINE -> 100
             TransferStage.QUEUED_IN_FIFO -> 0
             else -> computeProgressPercent(safeTransferred, safeTotal)
         }
@@ -49,7 +49,7 @@ class ChunkedMediaTransferEngine {
             fileName = fileName,
             stage = stage,
             progressPercent = computedPct,
-            scanProgressPercent = if (stage == TransferStage.SANDBOX_SCANNING) computedPct else if (stage == TransferStage.VERIFIED_COMPLETE) 100 else _liveProgress.value[transferId]?.scanProgressPercent ?: 0,
+            scanProgressPercent = if (stage == TransferStage.SANDBOX_SCANNING) computedPct else if (stage == TransferStage.VERIFIED_COMPLETE || stage == TransferStage.QUEUED_OFFLINE) 100 else _liveProgress.value[transferId]?.scanProgressPercent ?: 0,
             transferredBytes = safeTransferred,
             totalBytes = safeTotal,
             isIncoming = isIncoming,

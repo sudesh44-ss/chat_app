@@ -58,7 +58,8 @@ enum class NexaTransportOption {
  *   - Left: 20.dp monochrome stroke icon
  *   - Center: Clean single-line label (Auto, Internet, Mesh, SMS)
  *   - Right: Subtle mint checkmark (✓, #34D399) on active mode
- *   - SMS: Muted (alpha = 0.45f) with inline "(No number)" tag and brief toast if tapped when phone is missing.
+ *   - SMS: Muted (alpha = 0.45f) with inline "(Not shared)" tag and a privacy toast if tapped when
+ *     the peer has not shared a phone number and it is not saved in the local address book.
  */
 @Composable
 fun TransportModeDropdownMenu(
@@ -130,7 +131,7 @@ fun TransportModeDropdownMenu(
                 iconRes = R.drawable.ic_transport_sms,
                 isSelected = isPeerPhoneAvailable && currentMode == TransportRouteMode.SMS,
                 isEnabled = isPeerPhoneAvailable,
-                unavailableTag = if (!isPeerPhoneAvailable) "(No number)" else null,
+                unavailableTag = if (!isPeerPhoneAvailable) "(Not shared)" else null,
                 onClick = {
                     if (isPeerPhoneAvailable) {
                         onModeSelected(TransportRouteMode.SMS)
@@ -138,8 +139,8 @@ fun TransportModeDropdownMenu(
                     } else {
                         Toast.makeText(
                             context,
-                            "Peer phone number is required for SMS routing",
-                            Toast.LENGTH_SHORT
+                            com.nexa.app.core.sms.SmsPhonePrivacyGuard.PHONE_NOT_SHARED_MESSAGE,
+                            Toast.LENGTH_LONG
                         ).show()
                     }
                 }

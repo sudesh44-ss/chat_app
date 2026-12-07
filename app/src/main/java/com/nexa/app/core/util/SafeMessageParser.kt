@@ -300,8 +300,14 @@ object SafeMessageParser {
                     )
                 } else if (type == "VOICE_NOTE" || type == "AUDIO_FILE") {
                     val isAudio = type == "AUDIO_FILE" || json.optBoolean("isAudioFile", false)
+                    val replyId = json.optString("replyToMessageId").takeIf { it.isNotBlank() }
+                    val replySender = json.optString("replyToSender").takeIf { it.isNotBlank() }
+                    val replySnippet = json.optString("replyToSnippet").takeIf { it.isNotBlank() }
                     return DecryptedChatMessage(
                         plainText = decryptedText,
+                        replyToMessageId = replyId,
+                        replyToSenderNxId = replySender,
+                        replyToSnippet = replySnippet,
                         messageType = if (isAudio) com.nexa.app.domain.model.MessageType.AUDIO else com.nexa.app.domain.model.MessageType.VOICE,
                         clientSeq = clientSeq,
                         prevMessageId = prevMessageId,
@@ -316,6 +322,8 @@ object SafeMessageParser {
                     return DecryptedChatMessage(
                         plainText = text,
                         replyToMessageId = json.optString("replyToMessageId").takeIf { it.isNotBlank() },
+                        replyToSenderNxId = json.optString("replyToSender").takeIf { it.isNotBlank() },
+                        replyToSnippet = json.optString("replyToSnippet").takeIf { it.isNotBlank() },
                         messageType = resolvedType,
                         clientSeq = clientSeq,
                         prevMessageId = prevMessageId,
@@ -372,6 +380,8 @@ object SafeMessageParser {
         content: String,
         messageType: com.nexa.app.domain.model.MessageType,
         replyToMessageId: String? = null,
+        replyToSenderNxId: String? = null,
+        replyToSnippet: String? = null,
         clientSeq: Long = 0L,
         prevMessageId: String? = null,
         isForwarded: Boolean = false
@@ -379,9 +389,14 @@ object SafeMessageParser {
         if (messageType == com.nexa.app.domain.model.MessageType.VOICE ||
             messageType == com.nexa.app.domain.model.MessageType.AUDIO
         ) {
-            return if (content.startsWith("{") && (clientSeq > 0L || !prevMessageId.isNullOrBlank() || isForwarded)) {
+            val hasExtra = clientSeq > 0L || !prevMessageId.isNullOrBlank() ||
+                !replyToMessageId.isNullOrBlank() || !replyToSnippet.isNullOrBlank() || isForwarded
+            return if (content.startsWith("{") && hasExtra) {
                 try {
                     val json = org.json.JSONObject(content)
+                    if (!replyToMessageId.isNullOrBlank()) json.put("replyToMessageId", replyToMessageId)
+                    if (!replyToSenderNxId.isNullOrBlank()) json.put("replyToSender", replyToSenderNxId)
+                    if (!replyToSnippet.isNullOrBlank()) json.put("replyToSnippet", replyToSnippet.take(120))
                     if (clientSeq > 0L) json.put("client_seq", clientSeq)
                     if (!prevMessageId.isNullOrBlank()) json.put("prev_message_id", prevMessageId)
                     if (isForwarded) json.put("is_forwarded", true)
@@ -401,6 +416,8 @@ object SafeMessageParser {
             put("messageType", messageType.name)
             put("content", content)
             if (!replyToMessageId.isNullOrBlank()) put("replyToMessageId", replyToMessageId)
+            if (!replyToSenderNxId.isNullOrBlank()) put("replyToSender", replyToSenderNxId)
+            if (!replyToSnippet.isNullOrBlank()) put("replyToSnippet", replyToSnippet.take(120))
             if (clientSeq > 0L) put("client_seq", clientSeq)
             if (!prevMessageId.isNullOrBlank()) put("prev_message_id", prevMessageId)
             if (isForwarded) put("is_forwarded", true)

@@ -37,6 +37,21 @@ data class VoicePlaybackState(
     val trackTitle: String? = null
 )
 
+/** One playable item in the conversation's voice-note queue. */
+data class VoiceTrack(
+    val mediaId: String,
+    val pathOrUri: String,
+    val fallbackDurationMs: Long = 0L,
+    val chatId: String? = null,
+    val participantNxId: String? = null,
+    val peerName: String? = null,
+    val peerAvatarUrl: String? = null,
+    val isGroup: Boolean = false,
+    val isGhostChat: Boolean = false,
+    val isAudioFile: Boolean = false,
+    val trackTitle: String? = null
+)
+
 class VoiceNotePlayerManager private constructor(private val context: Context) {
 
     companion object {
@@ -61,6 +76,39 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
 
     private val _playbackState = MutableStateFlow(VoicePlaybackState())
     val playbackState: StateFlow<VoicePlaybackState> = _playbackState.asStateFlow()
+
+    // WhatsApp-style sequential play: finishing a voice note starts the next one in the chat.
+    private var queue: List<VoiceTrack> = emptyList()
+    private var queueIndex: Int = -1
+
+    /** Chat screens publish the ordered voice notes so playback can continue past the first one. */
+    fun prepareQueue(tracks: List<VoiceTrack>) {
+        queue = tracks
+        queueIndex = queue.indexOfFirst { it.mediaId == _playbackState.value.activeMediaId }
+    }
+
+    private fun playNextInQueue() {
+        val nextIndex = queueIndex + 1
+        if (nextIndex !in queue.indices) return
+        val next = queue[nextIndex]
+        if (next.pathOrUri.isBlank()) return
+        val isRemote = next.pathOrUri.startsWith("content://") || next.pathOrUri.startsWith("android.resource://")
+        if (!isRemote && !File(next.pathOrUri).exists()) return
+        queueIndex = nextIndex
+        startNewPlayback(
+            mediaId = next.mediaId,
+            pathOrUri = next.pathOrUri,
+            fallbackDurationMs = next.fallbackDurationMs,
+            chatId = next.chatId,
+            participantNxId = next.participantNxId,
+            peerName = next.peerName,
+            peerAvatarUrl = next.peerAvatarUrl,
+            isGroup = next.isGroup,
+            isGhostChat = next.isGhostChat,
+            isAudioFile = next.isAudioFile,
+            trackTitle = next.trackTitle
+        )
+    }
 
     fun playOrPause(
         mediaId: String,
@@ -98,6 +146,7 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
         }
 
         // Switching to a different voice note or starting fresh
+        queueIndex = queue.indexOfFirst { it.mediaId == mediaId }
         startNewPlayback(
             mediaId = mediaId,
             pathOrUri = pathOrUri,
@@ -188,6 +237,7 @@ class VoiceNotePlayerManager private constructor(private val context: Context) {
                 )
                 progressJob?.cancel()
                 abandonAudioFocus()
+                playNextInQueue()
             }
 
             startProgressPolling()

@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -26,6 +27,7 @@ type Store struct {
 	devicesByNx   map[string][]string     // nxID -> []deviceID
 	sessions      map[string]*Session     // token -> session
 	deviceEvents  []*DeviceEvent          // append-only audit trail
+	messageReactions map[string]string // messageId:userNxId -> reaction emoji
 }
 
 type storeSnapshot struct {
@@ -717,6 +719,25 @@ func (s *Store) RevokeSessionsForDevice(nxID string, deviceID string, exceptToke
 		return 0, nil
 	}
 	return revoked, s.save()
+}
+
+// UpsertReaction inserts a new reaction or replaces an existing one for the same (message_id, user_nx_id).
+func (s *Store) UpsertReaction(ctx context.Context, reaction MessageReactionEntity) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := reaction.MessageID + ":" + reaction.UserNxID
+	s.messageReactions[key] = reaction.Reaction
+	return s.save()
+}
+
+func (s *Store) DeleteReactionsByMessageAndUser(ctx context.Context, messageID string, userNxID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := messageID + ":" + userNxID
+	delete(s.messageReactions, key)
+	return s.save()
 }
 
 // RegisterUser allocates an NX-ID, creates an account, registers initial device and session.

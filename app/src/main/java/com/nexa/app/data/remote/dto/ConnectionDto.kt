@@ -6,11 +6,15 @@ data class DiscoveredUserDto(
     val avatarUrl: String? = null,
     val bio: String? = null,
     val publicKeyHex: String,
+    val dhKeyHex: String? = null,
     val isConnected: Boolean = false,
     val isPending: Boolean = false,
     val isBlocked: Boolean = false,
     val createdAt: Long = 0L
-)
+) {
+    val effectiveDhKeyHex: String
+        get() = dhKeyHex?.takeIf { it.length == 64 } ?: publicKeyHex
+}
 
 data class ConnectionRequestItemDto(
     val id: String,
@@ -29,9 +33,13 @@ data class ConnectionItemDto(
     val avatarUrl: String? = null,
     val bio: String? = null,
     val publicKeyHex: String,
+    val dhKeyHex: String? = null,
     val isConnected: Boolean = true,
     val createdAt: Long = 0L
-)
+) {
+    val effectiveDhKeyHex: String
+        get() = dhKeyHex?.takeIf { it.length == 64 } ?: publicKeyHex
+}
 
 data class BlockedUserItemDto(
     val nxId: String,

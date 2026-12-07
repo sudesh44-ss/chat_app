@@ -57,7 +57,7 @@ class FileSecurityManager(
 ) {
 
     companion object {
-        const val MAX_FILE_SIZE_BYTES = 500L * 1024 * 1024 // 500 MB max transfer ceiling
+        const val MAX_FILE_SIZE_BYTES = com.nexa.app.core.transfer.TransferLimits.MAX_FILE_BYTES
     }
 
     /**

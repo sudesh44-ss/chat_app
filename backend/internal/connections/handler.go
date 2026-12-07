@@ -55,6 +55,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/connections/requests/accept", h.handleAcceptRequest)
 	mux.HandleFunc("/api/v1/connections/requests/reject", h.handleRejectRequest)
 	mux.HandleFunc("/api/v1/connections/requests/cancel", h.handleCancelRequest)
+	mux.HandleFunc("/api/v1/connections/cancel", h.handleCancelRequest)
+	mux.HandleFunc("/api/v1/connections/request/", h.handleDeleteRequestByNxID)
 	mux.HandleFunc("/api/v1/connections", h.handleConnections)
 	mux.HandleFunc("/api/v1/connections/remove", h.handleRemoveConnection)
 	mux.HandleFunc("/api/v1/users/block", h.handleBlockUser)
@@ -129,6 +131,28 @@ func getClientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+func (h *Handler) ensureProfileName(p *PublicProfile) {
+	if p == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(p.DisplayName)
+	if trimmed == "" || strings.EqualFold(trimmed, p.NxID) {
+		if acc, ok := h.identityRepo.GetAccountByNxID(p.NxID); ok && acc != nil {
+			if accName := strings.TrimSpace(acc.ProfileName); accName != "" {
+				trimmed = accName
+			}
+		}
+	}
+	p.DisplayName = trimmed
+}
+
+func (h *Handler) accountDisplayName(nxID string) string {
+	if acc, ok := h.identityRepo.GetAccountByNxID(nxID); ok && acc != nil {
+		return strings.TrimSpace(acc.ProfileName)
+	}
+	return ""
+}
+
 // GET /api/v1/users/discover?nx_id=NX-XXXXXXXX
 func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -174,6 +198,7 @@ func (h *Handler) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.ensureProfileName(profile)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(profile)
 }
@@ -218,7 +243,7 @@ func (h *Handler) handleSendRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reqBody.RecipientNxID = strings.TrimSpace(reqBody.RecipientNxID)
+	reqBody.RecipientNxID = strings.ToUpper(strings.TrimSpace(reqBody.RecipientNxID))
 	connReq, err := h.repo.SendRequest(r.Context(), session.NxID, reqBody.RecipientNxID, reqBody.IntroMessage, DefaultRequestTTL)
 	if err != nil {
 		switch {
@@ -240,9 +265,12 @@ func (h *Handler) handleSendRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	connReq.SenderDisplayName = h.accountDisplayName(connReq.SenderNxID)
+	connReq.RecipientDisplayName = h.accountDisplayName(connReq.RecipientNxID)
+
 	// Real-time event notification to recipient
 	if h.hub != nil {
-		h.hub.BroadcastEventToNxID(reqBody.RecipientNxID, "CONNECTION_REQUEST_RECEIVED", connReq)
+		h.hub.BroadcastEventToNxID(connReq.RecipientNxID, "CONNECTION_REQUEST_RECEIVED", connReq)
 		if connReq.Status == RequestStatusAccepted {
 			h.hub.BroadcastEventToNxID(session.NxID, "CONNECTION_REQUEST_ACCEPTED", connReq)
 		}
@@ -278,6 +306,9 @@ func (h *Handler) handleIncomingRequests(w http.ResponseWriter, r *http.Request)
 	if requests == nil {
 		requests = []*ConnectionRequestWithProfile{}
 	}
+	for _, req := range requests {
+		h.ensureProfileName(req.Profile)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -310,6 +341,9 @@ func (h *Handler) handleOutgoingRequests(w http.ResponseWriter, r *http.Request)
 
 	if requests == nil {
 		requests = []*ConnectionRequestWithProfile{}
+	}
+	for _, req := range requests {
+		h.ensureProfileName(req.Profile)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -359,6 +393,9 @@ func (h *Handler) handleAcceptRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	conn.UserADisplayName = h.accountDisplayName(conn.UserANxID)
+	conn.UserBDisplayName = h.accountDisplayName(conn.UserBNxID)
+
 	// Real-time event notification to the sender
 	otherUser := conn.UserANxID
 	if otherUser == session.NxID {
@@ -393,6 +430,16 @@ func (h *Handler) handleRejectRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var senderNxID string
+	if incoming, listErr := h.repo.GetIncomingRequests(r.Context(), session.NxID, 200, 0); listErr == nil {
+		for _, item := range incoming {
+			if item.ID == reqBody.RequestID {
+				senderNxID = item.SenderNxID
+				break
+			}
+		}
+	}
+
 	err = h.repo.RejectRequest(r.Context(), session.NxID, reqBody.RequestID)
 	if err != nil {
 		switch {
@@ -408,11 +455,18 @@ func (h *Handler) handleRejectRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.hub != nil && senderNxID != "" {
+		h.hub.BroadcastEventToNxID(senderNxID, "CONNECTION_REQUEST_REJECTED", map[string]string{
+			"request_id":      reqBody.RequestID,
+			"recipient_nx_id": session.NxID,
+		})
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "REJECTED"})
 }
 
-// POST /api/v1/connections/requests/cancel
+// POST /api/v1/connections/requests/cancel & POST /api/v1/connections/cancel
 func (h *Handler) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -426,14 +480,66 @@ func (h *Handler) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var reqBody struct {
-		RequestID string `json:"request_id"`
+		RequestID     string `json:"request_id"`
+		RecipientNxID string `json:"recipient_nx_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	err = h.repo.CancelRequest(r.Context(), session.NxID, reqBody.RequestID)
+	h.cancelOutgoingAndNotify(w, r, session.NxID, reqBody.RequestID, reqBody.RecipientNxID)
+}
+
+// DELETE /api/v1/connections/request/{nxId}
+func (h *Handler) handleDeleteRequestByNxID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	session, _, err := h.authenticate(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	}
+
+	recipientNxID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/connections/request/"))
+	if recipientNxID == "" {
+		http.Error(w, "Missing recipient NX-ID", http.StatusBadRequest)
+		return
+	}
+
+	h.cancelOutgoingAndNotify(w, r, session.NxID, "", recipientNxID)
+}
+
+func (h *Handler) cancelOutgoingAndNotify(
+	w http.ResponseWriter,
+	r *http.Request,
+	senderNxID string,
+	requestID string,
+	recipientNxID string,
+) {
+	targetReqID := strings.TrimSpace(requestID)
+	targetRecipientNxID := strings.ToUpper(strings.TrimSpace(recipientNxID))
+
+	if outgoing, listErr := h.repo.GetOutgoingRequests(r.Context(), senderNxID, 200, 0); listErr == nil {
+		for _, item := range outgoing {
+			if (targetReqID != "" && item.ID == targetReqID) ||
+				(targetReqID == "" && targetRecipientNxID != "" && strings.EqualFold(item.RecipientNxID, targetRecipientNxID)) {
+				targetReqID = item.ID
+				targetRecipientNxID = strings.ToUpper(strings.TrimSpace(item.RecipientNxID))
+				break
+			}
+		}
+	}
+
+	if targetReqID == "" {
+		http.Error(w, ErrRequestNotFound.Error(), http.StatusNotFound)
+		return
+	}
+
+	err := h.repo.CancelRequest(r.Context(), senderNxID, targetReqID)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrRequestNotFound):
@@ -448,8 +554,20 @@ func (h *Handler) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.hub != nil && targetRecipientNxID != "" {
+		h.hub.BroadcastEventToNxID(targetRecipientNxID, "PACKET_CONNECTION_CANCELLED", map[string]string{
+			"request_id":      targetReqID,
+			"sender_nx_id":    senderNxID,
+			"recipient_nx_id": targetRecipientNxID,
+		})
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "CANCELLED"})
+	json.NewEncoder(w).Encode(map[string]string{
+		"status":          "CANCELLED",
+		"request_id":      targetReqID,
+		"recipient_nx_id": targetRecipientNxID,
+	})
 }
 
 // GET /api/v1/connections
@@ -476,6 +594,9 @@ func (h *Handler) handleConnections(w http.ResponseWriter, r *http.Request) {
 
 	if contacts == nil {
 		contacts = []*PublicProfile{}
+	}
+	for _, p := range contacts {
+		h.ensureProfileName(p)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -136,14 +136,14 @@ fun SwipeToReplyContainer(
             val alpha = progress
 
             val badgeBgColor = if (hasTriggeredHaptic) {
-                MaterialTheme.colorScheme.primary
+                Color(0xFF0F766E)
             } else {
-                if (isDark) Color(0x55444444) else Color(0x33AAAAAA)
+                if (isDark) Color(0x88142E2A) else Color(0x330F766E)
             }
             val iconTint = if (hasTriggeredHaptic) {
-                if (isDark) Color.Black else Color.White
+                Color(0xFF34D399)
             } else {
-                if (isDark) Color.White else Color.Black
+                Color(0xFF34D399).copy(alpha = 0.85f)
             }
 
             Box(

@@ -49,7 +49,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
 
     companion object {
         private const val TAG = "OnDeviceMediaSecurityScanner"
-        const val MAX_FILE_SIZE_BYTES = 500L * 1024 * 1024 // 500 MB
+        const val MAX_FILE_SIZE_BYTES = com.nexa.app.core.transfer.TransferLimits.MAX_FILE_BYTES
 
         val BANNED_EXTENSIONS = setOf(
             "exe", "dll", "bat", "cmd", "sh", "bash", "vbs", "vbe", "js", "jse",
@@ -134,11 +134,68 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
             )
         }
 
-        // 3. Compute Cryptographic SHA-256 Digest (5% -> 45% granular chunk progress)
+        // PASS A (0% -> 35%): Banned Extensions + Magic-Byte & Container Integrity
+        if (BANNED_EXTENSIONS.contains(ext)) {
+            return@withContext UnifiedMediaScanReport(
+                status = MediaScanVerdictStatus.MALICIOUS,
+                sha256Hex = "",
+                declaredFileName = declaredFileName,
+                sanitizedFileName = sanitizedName,
+                threatCategory = ThreatCategory.BANNED_EXECUTABLE,
+                reason = "Dangerous executable file extension: .$ext",
+                scanDurationMs = System.currentTimeMillis() - startTime
+            )
+        }
+        emitProgress(15)
+
+        val magicVerdict = try {
+            FileInputStream(file).use { fis ->
+                MagicByteInspector.inspect(fis, ext)
+            }
+        } catch (e: Exception) {
+            return@withContext UnifiedMediaScanReport(
+                status = MediaScanVerdictStatus.ERROR,
+                sha256Hex = "",
+                declaredFileName = declaredFileName,
+                sanitizedFileName = sanitizedName,
+                threatCategory = ThreatCategory.MALFORMED_STRUCTURE,
+                reason = "Magic byte header read failed: ${e.message}",
+                scanDurationMs = System.currentTimeMillis() - startTime
+            )
+        }
+        emitProgress(35)
+
+        when (magicVerdict) {
+            is InspectionVerdict.DangerousBinary -> {
+                return@withContext UnifiedMediaScanReport(
+                    status = MediaScanVerdictStatus.MALICIOUS,
+                    sha256Hex = "",
+                    declaredFileName = declaredFileName,
+                    sanitizedFileName = sanitizedName,
+                    threatCategory = ThreatCategory.BANNED_EXECUTABLE,
+                    reason = "Embedded executable binary detected: ${magicVerdict.detectedType}",
+                    scanDurationMs = System.currentTimeMillis() - startTime
+                )
+            }
+            is InspectionVerdict.Spoofed -> {
+                return@withContext UnifiedMediaScanReport(
+                    status = MediaScanVerdictStatus.SUSPICIOUS,
+                    sha256Hex = "",
+                    declaredFileName = declaredFileName,
+                    sanitizedFileName = sanitizedName,
+                    threatCategory = ThreatCategory.MIME_SPOOFING,
+                    reason = "Extension spoofing detected: Disguised as .${magicVerdict.declaredExt} (${magicVerdict.actualType})",
+                    scanDurationMs = System.currentTimeMillis() - startTime
+                )
+            }
+            is InspectionVerdict.Clean -> Unit
+        }
+
+        // PASS B (35% -> 70%): SHA-256 Digest + Threat Bloom Filter + Malware/Script/Metadata Scan
         val sha256Hex = try {
             computeSha256WithProgress(file) { digestPct ->
-                // Map digestPct (0..100) into scan range 5..45
-                val scaled = 5 + ((digestPct * 40) / 100)
+                // Map digestPct (0..100) into scan range 36..58
+                val scaled = 36 + ((digestPct * 22) / 100)
                 emitProgress(scaled)
             }
         } catch (e: Exception) {
@@ -152,22 +209,8 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
-        emitProgress(45)
+        emitProgress(60)
 
-        // 4. Banned Extension Blacklist Check
-        if (BANNED_EXTENSIONS.contains(ext)) {
-            return@withContext UnifiedMediaScanReport(
-                status = MediaScanVerdictStatus.MALICIOUS,
-                sha256Hex = sha256Hex,
-                declaredFileName = declaredFileName,
-                sanitizedFileName = sanitizedName,
-                threatCategory = ThreatCategory.BANNED_EXECUTABLE,
-                reason = "Dangerous executable file extension: .$ext",
-                scanDurationMs = System.currentTimeMillis() - startTime
-            )
-        }
-
-        // 5. Offline Threat Bloom Filter Match (O(1))
         if (threatBloomFilter.contains(sha256Hex)) {
             return@withContext UnifiedMediaScanReport(
                 status = MediaScanVerdictStatus.MALICIOUS,
@@ -179,53 +222,8 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
-        emitProgress(55)
 
-        // 6. Magic Bytes vs Extension Spoofing Inspection
-        val magicVerdict = try {
-            FileInputStream(file).use { fis ->
-                MagicByteInspector.inspect(fis, ext)
-            }
-        } catch (e: Exception) {
-            return@withContext UnifiedMediaScanReport(
-                status = MediaScanVerdictStatus.ERROR,
-                sha256Hex = sha256Hex,
-                declaredFileName = declaredFileName,
-                sanitizedFileName = sanitizedName,
-                threatCategory = ThreatCategory.MALFORMED_STRUCTURE,
-                reason = "Magic byte header read failed: ${e.message}",
-                scanDurationMs = System.currentTimeMillis() - startTime
-            )
-        }
-        emitProgress(70)
-
-        when (magicVerdict) {
-            is InspectionVerdict.DangerousBinary -> {
-                return@withContext UnifiedMediaScanReport(
-                    status = MediaScanVerdictStatus.MALICIOUS,
-                    sha256Hex = sha256Hex,
-                    declaredFileName = declaredFileName,
-                    sanitizedFileName = sanitizedName,
-                    threatCategory = ThreatCategory.BANNED_EXECUTABLE,
-                    reason = "Embedded executable binary detected: ${magicVerdict.detectedType}",
-                    scanDurationMs = System.currentTimeMillis() - startTime
-                )
-            }
-            is InspectionVerdict.Spoofed -> {
-                return@withContext UnifiedMediaScanReport(
-                    status = MediaScanVerdictStatus.SUSPICIOUS,
-                    sha256Hex = sha256Hex,
-                    declaredFileName = declaredFileName,
-                    sanitizedFileName = sanitizedName,
-                    threatCategory = ThreatCategory.MIME_SPOOFING,
-                    reason = "Extension spoofing detected: Disguised as .${magicVerdict.declaredExt} (${magicVerdict.actualType})",
-                    scanDurationMs = System.currentTimeMillis() - startTime
-                )
-            }
-            is InspectionVerdict.Clean -> Unit
-        }
-
-        // 7. LibYARA Signature / Shellcode / Script Pattern Scan
+        // LibYARA Signature / Shellcode / Script Pattern Scan + Metadata Script Injection Check
         val yaraThreat = yaraNativeBridge.scanFile(file.absolutePath)
         if (yaraThreat != null) {
             return@withContext UnifiedMediaScanReport(
@@ -238,7 +236,21 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                 scanDurationMs = System.currentTimeMillis() - startTime
             )
         }
-        emitProgress(85)
+        if (ext in setOf("jpg", "jpeg", "png", "webp", "gif", "mp4", "m4v", "mov")) {
+            val metadataScript = detectMetadataScriptInjection(file)
+            if (metadataScript != null) {
+                return@withContext UnifiedMediaScanReport(
+                    status = MediaScanVerdictStatus.MALICIOUS,
+                    sha256Hex = sha256Hex,
+                    declaredFileName = declaredFileName,
+                    sanitizedFileName = sanitizedName,
+                    threatCategory = ThreatCategory.YARA_SIGNATURE_MATCH,
+                    reason = "Suspicious script payload in media metadata: $metadataScript",
+                    scanDurationMs = System.currentTimeMillis() - startTime
+                )
+            }
+        }
+        emitProgress(70)
 
         // 8. Type-Specific Deep Content Inspection
         when {
@@ -304,7 +316,7 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
             }
 
             // Video & Audio Containers
-            ext in setOf("mp4", "m4v", "mkv", "webm", "mp3", "flac", "ogg", "opus", "wav") -> {
+            ext in setOf("mp4", "m4v", "mov", "mkv", "webm", "mp3", "flac", "ogg", "opus", "wav") -> {
                 val mediaVerdict = MediaSecurityScanner.scanMediaFile(file, ext)
                 if (mediaVerdict is MediaScanVerdict.Rejected) {
                     return@withContext UnifiedMediaScanReport(
@@ -316,6 +328,35 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
                         reason = mediaVerdict.reason,
                         scanDurationMs = System.currentTimeMillis() - startTime
                     )
+                }
+                if (ext in setOf("mp4", "m4v", "mov")) {
+                    val stegoResult = StegoRiskAnalyzer.analyzeFile(file, ext)
+                    if (stegoResult.riskLevel == StegoRiskLevel.HIGH) {
+                        return@withContext UnifiedMediaScanReport(
+                            status = MediaScanVerdictStatus.SUSPICIOUS,
+                            sha256Hex = sha256Hex,
+                            declaredFileName = declaredFileName,
+                            sanitizedFileName = sanitizedName,
+                            threatCategory = ThreatCategory.STEGANOGRAPHY_EMBEDDED_CONTAINER,
+                            reason = stegoResult.details ?: "High steganography risk: embedded container in video",
+                            trailingBytesCount = stegoResult.trailingBytesCount,
+                            stegoRiskLevel = stegoResult.riskLevel,
+                            scanDurationMs = System.currentTimeMillis() - startTime
+                        )
+                    }
+                    if (stegoResult.trailingBytesCount > 512) {
+                        return@withContext UnifiedMediaScanReport(
+                            status = MediaScanVerdictStatus.SUSPICIOUS,
+                            sha256Hex = sha256Hex,
+                            declaredFileName = declaredFileName,
+                            sanitizedFileName = sanitizedName,
+                            threatCategory = ThreatCategory.STEGANOGRAPHY_TRAILING_DATA,
+                            reason = "Suspicious trailing payload (${stegoResult.trailingBytesCount} bytes past MP4 container end)",
+                            trailingBytesCount = stegoResult.trailingBytesCount,
+                            stegoRiskLevel = stegoResult.riskLevel,
+                            scanDurationMs = System.currentTimeMillis() - startTime
+                        )
+                    }
                 }
             }
 
@@ -372,5 +413,22 @@ class OnDeviceMediaSecurityScanner(private val context: Context? = null) {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun detectMetadataScriptInjection(file: File): String? {
+        return try {
+            val headerSize = minOf(file.length(), 65536L).toInt()
+            if (headerSize <= 0) return null
+            val buf = ByteArray(headerSize)
+            FileInputStream(file).use { fis ->
+                val read = fis.read(buf)
+                if (read <= 0) return null
+                val text = String(buf, 0, read, Charsets.ISO_8859_1).lowercase()
+                val patterns = listOf("<script", "<?php", "javascript:", "onerror=", "onload=")
+                patterns.firstOrNull { text.contains(it) }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 }

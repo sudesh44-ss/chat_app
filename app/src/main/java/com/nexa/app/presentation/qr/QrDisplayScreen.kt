@@ -60,7 +60,7 @@ import androidx.compose.ui.unit.sp
 import com.nexa.app.core.qr.QrPeerPayload
 import com.nexa.app.core.util.WindowBrightnessHelper
 import com.nexa.app.presentation.qr.components.QrCodeCard
-import com.nexa.app.presentation.qr.components.ScannedPeerBottomSheet
+import com.nexa.app.presentation.qr.components.QrScannedProfilePopup
 
 /**
  * Personal Identity QR Code Presentation and Scanner trigger screen.
@@ -277,16 +277,16 @@ fun QrDisplayScreen(
         }
     }
 
-    // Verified Scanned Peer Bottom Sheet
-    uiState.scannedPeer?.let { peer ->
-        ScannedPeerBottomSheet(
-            peer = peer,
-            sheetState = sheetState,
-            onDismiss = { viewModel.clearScannedPeer() },
-            onStartConversation = { verifiedPeer ->
-                viewModel.clearScannedPeer()
-                onStartConversation(verifiedPeer)
-            }
+    // Privacy-Aware Dark-Slate Liquid Glass Profile Preview Popup (never auto-closes on Follow)
+    uiState.scannedProfilePreview?.let { preview ->
+        QrScannedProfilePopup(
+            profile = preview,
+            isLoadingProfile = uiState.isLoadingScannedProfile,
+            isFollowLoading = uiState.isFollowMutating,
+            actionError = uiState.followActionError,
+            onFollowClick = { viewModel.followScannedPeer() },
+            onDone = { viewModel.dismissScannedProfile() },
+            onCancel = { viewModel.dismissScannedProfile() }
         )
     }
 

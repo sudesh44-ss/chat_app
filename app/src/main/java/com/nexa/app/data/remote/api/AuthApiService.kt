@@ -29,6 +29,14 @@ interface AuthApiService {
     suspend fun initiateReverseVerify(request: com.nexa.app.data.remote.dto.InitiateReverseVerifyRequestDto): Result<com.nexa.app.data.remote.dto.InitiateReverseVerifyResponseDto>
     suspend fun getVerificationStatus(nonce: String): Result<com.nexa.app.data.remote.dto.VerificationStatusDto>
     suspend fun resolveUser(target: String, sessionToken: String? = null): Result<com.nexa.app.data.remote.dto.UserResolveDto>
+    suspend fun lookupUser(
+        nxId: String? = null,
+        phone: String? = null,
+        sessionToken: String? = null
+    ): Result<com.nexa.app.data.remote.dto.UserResolveDto> {
+        val target = nxId?.trim()?.takeIf { it.isNotBlank() } ?: phone?.trim().orEmpty()
+        return resolveUser(target, sessionToken)
+    }
     suspend fun updateFcmToken(sessionToken: String, deviceId: String, fcmToken: String): Result<Boolean>
     suspend fun getDevices(sessionToken: String): Result<List<com.nexa.app.data.remote.dto.DeviceInfoDto>>
     suspend fun revokeDevice(sessionToken: String, deviceId: String): Result<Boolean>
@@ -201,6 +209,9 @@ class AuthApiServiceImpl(
                 put("auth_proof_ticket", authTicket)
                 put("auth_type", "PHONE_OTP")
                 put("public_key_hex", request.publicKeyHex)
+                if (!request.dhPublicKeyHex.isNullOrBlank()) {
+                    put("dh_public_key_hex", request.dhPublicKeyHex)
+                }
                 if (!hardwareKeyHex.isNullOrBlank()) {
                     put("device_public_key_hex", hardwareKeyHex)
                 }
@@ -875,10 +886,75 @@ class AuthApiServiceImpl(
             val respJson = JSONObject(body)
             val dto = com.nexa.app.data.remote.dto.UserResolveDto(
                 nxId = respJson.getString("nx_id"),
-                name = respJson.getString("name"),
+                name = respJson.optString("display_name").ifBlank { respJson.optString("name", respJson.getString("nx_id")) },
                 avatarUrl = respJson.optString("avatar_url").takeIf { it.isNotEmpty() },
                 bio = respJson.optString("bio").takeIf { it.isNotEmpty() },
-                isFriend = respJson.optBoolean("is_friend", false)
+                isFriend = respJson.optBoolean("is_friend", false),
+                isSelf = respJson.optBoolean("is_self", false),
+                publicKeyHex = respJson.optString("public_key_hex").takeIf { it.isNotEmpty() },
+                dhKeyHex = respJson.optString("dh_key_hex").takeIf { it.isNotEmpty() }
+            )
+            Result.success(dto)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun lookupUser(
+        nxId: String?,
+        phone: String?,
+        sessionToken: String?
+    ): Result<com.nexa.app.data.remote.dto.UserResolveDto> = withContext(Dispatchers.IO) {
+        try {
+            val params = mutableListOf<String>()
+            val cleanNx = nxId?.trim()?.takeIf { it.isNotBlank() }
+            val cleanPhone = phone?.trim()?.takeIf { it.isNotBlank() }
+            if (cleanNx != null) {
+                params.add("nx_id=${java.net.URLEncoder.encode(cleanNx, "UTF-8")}")
+            }
+            if (cleanPhone != null) {
+                params.add("phone=${java.net.URLEncoder.encode(cleanPhone, "UTF-8")}")
+            }
+            if (params.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Enter an NX-ID or phone number"))
+            }
+
+            val url = "$baseUrl/api/v1/users/lookup?${params.joinToString("&")}"
+            val builder = Request.Builder().url(url).get()
+            if (!sessionToken.isNullOrBlank()) {
+                builder.addHeader("Authorization", "Bearer $sessionToken")
+            }
+
+            val resp = client.newCall(builder.build()).execute()
+            val body = resp.body?.string() ?: ""
+
+            if (resp.code == 404) {
+                val hasConfirmedJson = runCatching { JSONObject(body).has("exists") }.getOrDefault(false)
+                val marker = if (hasConfirmedJson) "USER_NOT_FOUND_CONFIRMED" else "USER_NOT_FOUND"
+                return@withContext Result.failure(NoSuchElementException(marker))
+            }
+            if (!resp.isSuccessful) {
+                return@withContext Result.failure(IOException("User lookup failed (HTTP ${resp.code})"))
+            }
+
+            val respJson = JSONObject(body)
+            if (respJson.has("exists") && !respJson.optBoolean("exists", true)) {
+                return@withContext Result.failure(NoSuchElementException("USER_NOT_FOUND_CONFIRMED"))
+            }
+            val resolvedNxId = respJson.getString("nx_id")
+            val dto = com.nexa.app.data.remote.dto.UserResolveDto(
+                nxId = resolvedNxId,
+                name = respJson.optString("display_name").ifBlank { respJson.optString("name", resolvedNxId) },
+                avatarUrl = respJson.optString("avatar_url").takeIf { it.isNotEmpty() },
+                bio = respJson.optString("bio").takeIf { it.isNotEmpty() },
+                isFriend = respJson.optBoolean("is_friend", false),
+                isSelf = respJson.optBoolean("is_self", false),
+                publicKeyHex = respJson.optString("public_key_hex").takeIf { it.isNotEmpty() },
+                dhKeyHex = respJson.optString("dh_key_hex").takeIf { it.isNotEmpty() },
+                phoneNumber = respJson.optString("phone_number").takeIf { it.isNotEmpty() },
+                isPhoneSharedByPeer = respJson.optBoolean("is_phone_shared", false),
+                photoVisibility = respJson.optString("photo_visibility", "EVERYONE").ifBlank { "EVERYONE" },
+                aboutVisibility = respJson.optString("about_visibility", "EVERYONE").ifBlank { "EVERYONE" }
             )
             Result.success(dto)
         } catch (e: Exception) {

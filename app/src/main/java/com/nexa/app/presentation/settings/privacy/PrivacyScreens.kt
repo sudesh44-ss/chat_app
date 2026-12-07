@@ -46,13 +46,18 @@ import androidx.compose.ui.window.Dialog
 import com.nexa.app.core.proto.PresenceStatus
 import com.nexa.app.data.local.preferences.ChatPrivacyPrefs
 import com.nexa.app.data.local.preferences.ContactInfoVisibility
+import com.nexa.app.data.local.preferences.FollowDiscoveryPolicy
+import com.nexa.app.data.local.preferences.LastSeenPrivacyMode
+import com.nexa.app.data.local.preferences.MessagePrivacyPolicy
 import com.nexa.app.data.local.preferences.OfflinePresenceMode
 import com.nexa.app.data.local.preferences.OnlinePrivacyMode
+import com.nexa.app.data.local.preferences.OnlineVisibilityMode
 import com.nexa.app.data.local.preferences.TransportRouteMode
 import com.nexa.app.data.local.preferences.TypingPrivacyMode
 import com.nexa.app.data.remote.dto.BlockedUserItemDto
 import com.nexa.app.domain.repository.ChatRepository
 import com.nexa.app.domain.repository.ContactRepository
+import com.nexa.app.domain.repository.FollowRepository
 import com.nexa.app.presentation.common.glass.NexaGlassSurface
 import com.nexa.app.presentation.settings.privacy.components.SelectedOnlineAudienceDialog
 import com.nexa.app.presentation.settings.components.SettingsActionRow
@@ -65,6 +70,8 @@ import com.nexa.app.presentation.settings.components.SettingsRadioRow
 import com.nexa.app.presentation.settings.components.SettingsSectionLabel
 import com.nexa.app.presentation.settings.components.SettingsSwitchRow
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * Model representing a selectable option in the Personal Privacy selection dialog.
@@ -161,10 +168,13 @@ fun PersonalPrivacyScreen(
     chatPrivacyPrefs: ChatPrivacyPrefs,
     chatRepository: ChatRepository? = null,
     contactRepository: ContactRepository? = null,
+    followRepository: FollowRepository? = null,
     onNavigateBack: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     var readReceipts by remember { mutableStateOf(chatPrivacyPrefs.readReceiptsEnabled) }
-    var typingMode by remember { mutableStateOf(chatPrivacyPrefs.typingIndicatorMode) }
+    var typingIndicatorsEnabled by remember { mutableStateOf(chatPrivacyPrefs.typingIndicatorsEnabled) }
     var showOnlineStatus by remember { mutableStateOf(chatPrivacyPrefs.showOnlineStatus) }
     var presenceMode by remember { mutableStateOf(chatPrivacyPrefs.onlinePresenceMode) }
     var offlinePresenceMode by remember { mutableStateOf(chatPrivacyPrefs.offlinePresenceMode) }
@@ -172,18 +182,33 @@ fun PersonalPrivacyScreen(
     var route by remember { mutableStateOf(chatPrivacyPrefs.preferredTransportRoute) }
     var contactVisibility by remember { mutableStateOf(chatPrivacyPrefs.contactInfoVisibility) }
     var screenshotNotification by remember { mutableStateOf(chatPrivacyPrefs.screenshotNotificationEnabled) }
+    var followPolicy by remember { mutableStateOf(chatPrivacyPrefs.followDiscoveryPolicy) }
+    var messagePrivacy by remember { mutableStateOf(chatPrivacyPrefs.messagePrivacyPolicy) }
+    var incognitoKeyboard by remember { mutableStateOf(chatPrivacyPrefs.incognitoKeyboardEnabled) }
+    var screenSecurity by remember { mutableStateOf(chatPrivacyPrefs.screenSecurityEnabled) }
+    var onlineVisibility by remember { mutableStateOf(chatPrivacyPrefs.onlineVisibilityMode) }
+    var lastSeenPrivacy by remember { mutableStateOf(chatPrivacyPrefs.lastSeenPrivacyMode) }
     var selectedOnlineContacts by remember { mutableStateOf(chatPrivacyPrefs.selectedOnlineStatusContacts) }
     val contactsList: List<com.nexa.app.data.local.entity.ContactEntity> by (
         contactRepository?.getAllContacts() ?: kotlinx.coroutines.flow.flowOf(emptyList())
     ).collectAsState(initial = emptyList())
 
     // Dialog state
-    var showTypingDialog by remember { mutableStateOf(false) }
     var showPresenceDialog by remember { mutableStateOf(false) }
+    var showLastSeenDialog by remember { mutableStateOf(false) }
+    var showOnlineVisibilityDialog by remember { mutableStateOf(false) }
     var showSelectedPeopleDialog by remember { mutableStateOf(false) }
     var showOfflineDialog by remember { mutableStateOf(false) }
     var showRouteDialog by remember { mutableStateOf(false) }
     var showContactVisibilityDialog by remember { mutableStateOf(false) }
+    var showFollowPolicyDialog by remember { mutableStateOf(false) }
+    var showMessagePrivacyDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(followRepository) {
+        followRepository?.syncMyFollowPolicy()?.onSuccess { synced ->
+            followPolicy = synced
+        }
+    }
 
     SettingsDetailPage(title = "Personal Privacy", onBack = onNavigateBack) {
         SettingsInfoBanner(
@@ -207,13 +232,17 @@ fun PersonalPrivacyScreen(
             )
         }
 
-        // Setting 2: Typing Indicator (Selection Card)
+        // Setting 2: Typing & Recording Indicators (Default-ON Toggle + Bidirectional Reciprocity)
         SettingsCard {
-            SettingsNavRow(
-                title = "Typing Indicator",
-                subtitle = "Show a typing pulse while you compose a message.",
-                value = typingMode.label,
-                onClick = { showTypingDialog = true }
+            SettingsSwitchRow(
+                title = "Typing & Recording Indicators",
+                subtitle = "Show when you are typing or recording a voice note. Turning this off also hides others' typing indicators from you.",
+                checked = typingIndicatorsEnabled,
+                onCheckedChange = { checked ->
+                    typingIndicatorsEnabled = checked
+                    chatPrivacyPrefs.typingIndicatorsEnabled = checked
+                    syncTypingPrivacyRemote(context, checked)
+                }
             )
         }
 
@@ -238,13 +267,46 @@ fun PersonalPrivacyScreen(
                     chatPrivacyPrefs.screenshotNotificationEnabled = checked
                 }
             )
+            SettingsDivider()
+            SettingsSwitchRow(
+                title = "Incognito Keyboard",
+                subtitle = "Request keyboards not to learn or save typed words (IME_FLAG_NO_PERSONALIZED_LEARNING).",
+                checked = incognitoKeyboard,
+                onCheckedChange = { checked ->
+                    incognitoKeyboard = checked
+                    chatPrivacyPrefs.incognitoKeyboardEnabled = checked
+                }
+            )
+            SettingsDivider()
+            SettingsSwitchRow(
+                title = "Screen Security",
+                subtitle = "Hide chat previews in Recent Apps switcher using FLAG_SECURE.",
+                checked = screenSecurity,
+                onCheckedChange = { checked ->
+                    screenSecurity = checked
+                    chatPrivacyPrefs.screenSecurityEnabled = checked
+                }
+            )
         }
 
-        // 2. Online Status Section
-        SettingsSectionLabel("Online Status")
+        // 2. Last Seen & Online Section (Reciprocity Rule)
+        SettingsSectionLabel("Last Seen & Online")
 
-        // Setting 3: Show My Online Status (Toggle Card)
         SettingsCard {
+            SettingsNavRow(
+                title = "Who can see my Last Seen",
+                subtitle = "Choose who sees when you were last active on NEXA",
+                value = lastSeenPrivacy.label,
+                onClick = { showLastSeenDialog = true }
+            )
+            SettingsDivider()
+            SettingsNavRow(
+                title = "Who can see when I'm Online",
+                subtitle = "Controls real-time emerald green dot visibility",
+                value = onlineVisibility.label,
+                onClick = { showOnlineVisibilityDialog = true }
+            )
+            SettingsDivider()
             SettingsSwitchRow(
                 title = "Show My Online Status",
                 subtitle = "Hide your online and offline status indicators from everyone when turned off.",
@@ -252,25 +314,27 @@ fun PersonalPrivacyScreen(
                 onCheckedChange = { checked ->
                     showOnlineStatus = checked
                     chatPrivacyPrefs.showOnlineStatus = checked
-                    val effectiveStatus = if (checked && presenceMode != OnlinePrivacyMode.NOBODY) {
+                    val effectiveStatus = if (checked && chatPrivacyPrefs.isReciprocityAllowedForOnlineAndLastSeen) {
                         PresenceStatus.PRESENCE_ONLINE
                     } else {
                         PresenceStatus.PRESENCE_HIDDEN
                     }
                     chatRepository?.sendPresenceStatus(effectiveStatus)
+                    syncPresencePrivacyRemote(context, chatPrivacyPrefs)
                 }
             )
-        }
-
-        // Setting 4: Who Can See My Online Status (Selection Card)
-        SettingsCard {
+            SettingsDivider()
             SettingsNavRow(
-                title = "Who Can See My Online Status",
-                subtitle = "Choose who can see when you are online",
+                title = "Audience Override (Advanced)",
+                subtitle = "Fine-tune Selected People or Saved Contacts",
                 value = presenceMode.label,
                 onClick = { showPresenceDialog = true }
             )
         }
+
+        SettingsInfoBanner(
+            "If you don't share your Last Seen and Online status, you won't be able to see other people's Last Seen and Online status."
+        )
 
         if (showOnlineStatus && presenceMode == OnlinePrivacyMode.SELECTED_PEOPLE) {
             SettingsCard {
@@ -321,32 +385,27 @@ fun PersonalPrivacyScreen(
                 onClick = { showRouteDialog = true }
             )
         }
-    }
 
-    // Modal Selection Dialog: Typing Indicator
-    if (showTypingDialog) {
-        PersonalPrivacySelectionDialog(
-            title = "Typing Indicator",
-            subtitle = "Show a typing pulse while you compose a message.",
-            options = listOf(
-                PersonalPrivacyOption(
-                    value = TypingPrivacyMode.EVERYONE,
-                    title = "Everyone",
-                    subtitle = "Show a typing pulse while you compose a message"
-                ),
-                PersonalPrivacyOption(
-                    value = TypingPrivacyMode.NOBODY,
-                    title = "Nobody",
-                    subtitle = "Never transmit typing state"
-                )
-            ),
-            selectedOption = typingMode,
-            onOptionSelected = { selected ->
-                typingMode = selected
-                chatPrivacyPrefs.typingIndicatorMode = selected
-            },
-            onDismissRequest = { showTypingDialog = false }
-        )
+        // 5. Follow & Discovery Section
+        SettingsSectionLabel("Follow & Discovery")
+
+        SettingsCard {
+            SettingsNavRow(
+                title = "Who Can Follow Me",
+                subtitle = "Control whether anyone can follow, only contacts, or require your approval.",
+                value = followPolicy.label,
+                onClick = { showFollowPolicyDialog = true }
+            )
+        }
+
+        SettingsCard {
+            SettingsNavRow(
+                title = "Who Can Message Me",
+                subtitle = "Mutual follows bypass connection prompts; one-way followers obey this rule.",
+                value = messagePrivacy.label,
+                onClick = { showMessagePrivacyDialog = true }
+            )
+        }
     }
 
     // Modal Selection Dialog: Who Can See My Online Status
@@ -386,11 +445,83 @@ fun PersonalPrivacyScreen(
                     PresenceStatus.PRESENCE_HIDDEN
                 }
                 chatRepository?.sendPresenceStatus(effectiveStatus)
+                syncPresencePrivacyRemote(context, chatPrivacyPrefs)
                 if (selected == OnlinePrivacyMode.SELECTED_PEOPLE) {
                     showSelectedPeopleDialog = true
                 }
             },
             onDismissRequest = { showPresenceDialog = false }
+        )
+    }
+
+    if (showLastSeenDialog) {
+        PersonalPrivacySelectionDialog(
+            title = "Who can see my Last Seen",
+            subtitle = "If you hide Last Seen from someone, you also won't see theirs (Reciprocity Rule).",
+            options = listOf(
+                PersonalPrivacyOption(
+                    value = LastSeenPrivacyMode.ALL_CONNECTIONS,
+                    title = "All Connections",
+                    subtitle = "Accepted NEXA connections can see your Last Seen"
+                ),
+                PersonalPrivacyOption(
+                    value = LastSeenPrivacyMode.SAVED_CONTACTS,
+                    title = "Saved Contacts",
+                    subtitle = "Only saved contacts can see your Last Seen"
+                ),
+                PersonalPrivacyOption(
+                    value = LastSeenPrivacyMode.NOBODY,
+                    title = "Nobody",
+                    subtitle = "No one can see your Last Seen"
+                )
+            ),
+            selectedOption = lastSeenPrivacy,
+            onOptionSelected = { selected ->
+                lastSeenPrivacy = selected
+                chatPrivacyPrefs.lastSeenPrivacyMode = selected
+                presenceMode = chatPrivacyPrefs.onlinePresenceMode
+                val effectiveStatus = if (chatPrivacyPrefs.isReciprocityAllowedForOnlineAndLastSeen) {
+                    PresenceStatus.PRESENCE_ONLINE
+                } else {
+                    PresenceStatus.PRESENCE_HIDDEN
+                }
+                chatRepository?.sendPresenceStatus(effectiveStatus)
+                syncPresencePrivacyRemote(context, chatPrivacyPrefs)
+            },
+            onDismissRequest = { showLastSeenDialog = false }
+        )
+    }
+
+    if (showOnlineVisibilityDialog) {
+        PersonalPrivacySelectionDialog(
+            title = "Who can see when I'm Online",
+            subtitle = "Controls real-time emerald green dot visibility",
+            options = listOf(
+                PersonalPrivacyOption(
+                    value = OnlineVisibilityMode.ALL_CONNECTIONS,
+                    title = "All Connections",
+                    subtitle = "All accepted connections can see when you are online"
+                ),
+                PersonalPrivacyOption(
+                    value = OnlineVisibilityMode.SAME_AS_LAST_SEEN,
+                    title = "Same as Last Seen",
+                    subtitle = "Matches your Who can see my Last Seen policy"
+                )
+            ),
+            selectedOption = onlineVisibility,
+            onOptionSelected = { selected ->
+                onlineVisibility = selected
+                chatPrivacyPrefs.onlineVisibilityMode = selected
+                presenceMode = chatPrivacyPrefs.onlinePresenceMode
+                val effectiveStatus = if (chatPrivacyPrefs.isReciprocityAllowedForOnlineAndLastSeen) {
+                    PresenceStatus.PRESENCE_ONLINE
+                } else {
+                    PresenceStatus.PRESENCE_HIDDEN
+                }
+                chatRepository?.sendPresenceStatus(effectiveStatus)
+                syncPresencePrivacyRemote(context, chatPrivacyPrefs)
+            },
+            onDismissRequest = { showOnlineVisibilityDialog = false }
         )
     }
 
@@ -408,6 +539,7 @@ fun PersonalPrivacyScreen(
                     PresenceStatus.PRESENCE_HIDDEN
                 }
                 chatRepository?.sendPresenceStatus(effectiveStatus)
+                syncPresencePrivacyRemote(context, chatPrivacyPrefs)
             },
             onDismissRequest = { showSelectedPeopleDialog = false }
         )
@@ -514,6 +646,71 @@ fun PersonalPrivacyScreen(
                 chatPrivacyPrefs.contactInfoVisibility = selected
             },
             onDismissRequest = { showContactVisibilityDialog = false }
+        )
+    }
+
+    // Modal Selection Dialog: Follow & Discovery Policy
+    if (showFollowPolicyDialog) {
+        PersonalPrivacySelectionDialog(
+            title = "Who Can Follow Me",
+            subtitle = "Choose how others can follow your NEXA ID without exposing your phone number",
+            options = listOf(
+                PersonalPrivacyOption(
+                    value = FollowDiscoveryPolicy.EVERYONE,
+                    title = "Everyone",
+                    subtitle = "Anyone with your NX-ID or QR can follow immediately"
+                ),
+                PersonalPrivacyOption(
+                    value = FollowDiscoveryPolicy.REQUIRE_APPROVAL,
+                    title = "Require Approval (Private)",
+                    subtitle = "Followers stay Pending until you accept in Activity & Requests"
+                ),
+                PersonalPrivacyOption(
+                    value = FollowDiscoveryPolicy.CONTACTS_ONLY,
+                    title = "Contacts Only",
+                    subtitle = "Only connected NEXA contacts can follow your profile"
+                )
+            ),
+            selectedOption = followPolicy,
+            onOptionSelected = { selected ->
+                followPolicy = selected
+                chatPrivacyPrefs.followDiscoveryPolicy = selected
+                scope.launch {
+                    followRepository?.updateMyFollowPolicy(selected)
+                }
+            },
+            onDismissRequest = { showFollowPolicyDialog = false }
+        )
+    }
+
+    // Modal Selection Dialog: Who Can Message Me
+    if (showMessagePrivacyDialog) {
+        PersonalPrivacySelectionDialog(
+            title = "Who Can Message Me",
+            subtitle = "Control direct messaging access for followers and strangers",
+            options = listOf(
+                PersonalPrivacyOption(
+                    value = MessagePrivacyPolicy.MUTUAL_AND_CONTACTS,
+                    title = "Contacts & Mutual Follows (Recommended)",
+                    subtitle = "Mutual followers unlock direct E2EE chat; one-way followers send a request first"
+                ),
+                PersonalPrivacyOption(
+                    value = MessagePrivacyPolicy.EVERYONE,
+                    title = "Everyone",
+                    subtitle = "Allow any NEXA user to reach your Pending Requests"
+                ),
+                PersonalPrivacyOption(
+                    value = MessagePrivacyPolicy.CONTACTS_ONLY,
+                    title = "Contacts Only",
+                    subtitle = "Restrict direct messages to accepted contacts only"
+                )
+            ),
+            selectedOption = messagePrivacy,
+            onOptionSelected = { selected ->
+                messagePrivacy = selected
+                chatPrivacyPrefs.messagePrivacyPolicy = selected
+            },
+            onDismissRequest = { showMessagePrivacyDialog = false }
         )
     }
 }
@@ -801,4 +998,75 @@ fun PrivacySafetyScreen(
         contactRepository = contactRepository,
         onNavigateBack = onNavigateBack
     )
+}
+
+/**
+ * Syncs Last Seen & Online privacy rules to the relay backend for bidirectional reciprocity filtering.
+ */
+private fun syncPresencePrivacyRemote(
+    context: android.content.Context,
+    prefs: ChatPrivacyPrefs
+) {
+    val app = context.applicationContext as? com.nexa.app.NexaApplication ?: return
+    val token = runCatching { app.secureStorage.getSessionToken() }.getOrNull()
+    if (token.isNullOrBlank()) return
+
+    val lastSeenWire = if (!prefs.showOnlineStatus || prefs.onlinePresenceMode == OnlinePrivacyMode.NOBODY) {
+        LastSeenPrivacyMode.NOBODY.apiValue
+    } else if (prefs.onlinePresenceMode == OnlinePrivacyMode.MY_CONTACTS && prefs.lastSeenPrivacyMode == LastSeenPrivacyMode.ALL_CONNECTIONS) {
+        LastSeenPrivacyMode.SAVED_CONTACTS.apiValue
+    } else {
+        prefs.lastSeenPrivacyMode.apiValue
+    }
+    val onlineWire = if (!prefs.showOnlineStatus || prefs.onlinePresenceMode == OnlinePrivacyMode.NOBODY) {
+        OnlineVisibilityMode.SAME_AS_LAST_SEEN.apiValue
+    } else {
+        prefs.onlineVisibilityMode.apiValue
+    }
+
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        runCatching {
+            val payload = org.json.JSONObject().apply {
+                put("last_seen_mode", lastSeenWire)
+                put("online_mode", onlineWire)
+                put("excluded_nx_ids", org.json.JSONArray())
+            }.toString()
+            val mediaType = "application/json; charset=utf-8".toMediaType()
+            val body = payload.toRequestBody(mediaType)
+            val request = okhttp3.Request.Builder()
+                .url("${com.nexa.app.core.network.ServerEndpointConfig.httpBaseUrl.trimEnd('/')}/api/v1/users/privacy/presence")
+                .patch(body)
+                .addHeader("Authorization", "Bearer $token")
+                .build()
+            okhttp3.OkHttpClient().newCall(request).execute().use { /* fire-and-forget */ }
+        }
+    }
+}
+
+/**
+ * Syncs Typing & Recording Indicators setting (`PATCH /api/v1/users/privacy/typing`) for relay reciprocity.
+ */
+private fun syncTypingPrivacyRemote(
+    context: android.content.Context,
+    enabled: Boolean
+) {
+    val app = context.applicationContext as? com.nexa.app.NexaApplication ?: return
+    val token = runCatching { app.secureStorage.getSessionToken() }.getOrNull()
+    if (token.isNullOrBlank()) return
+
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        runCatching {
+            val payload = org.json.JSONObject().apply {
+                put("typing_indicators_enabled", enabled)
+            }.toString()
+            val mediaType = "application/json; charset=utf-8".toMediaType()
+            val body = payload.toRequestBody(mediaType)
+            val request = okhttp3.Request.Builder()
+                .url("${com.nexa.app.core.network.ServerEndpointConfig.httpBaseUrl.trimEnd('/')}/api/v1/users/privacy/typing")
+                .patch(body)
+                .addHeader("Authorization", "Bearer $token")
+                .build()
+            okhttp3.OkHttpClient().newCall(request).execute().use { /* fire-and-forget */ }
+        }
+    }
 }

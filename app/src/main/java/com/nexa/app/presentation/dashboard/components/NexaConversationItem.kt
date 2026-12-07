@@ -62,6 +62,8 @@ fun NexaConversationItem(
     isMuted: Boolean = false,
     isPeerOnline: Boolean = false,
     isPeerTyping: Boolean = false,
+    peerTypingLabel: String? = null,
+    isPendingRequest: Boolean = false,
     peerOfflineStatusText: String? = null,
     draftText: String? = null,
     onClick: () -> Unit,
@@ -159,11 +161,11 @@ fun NexaConversationItem(
                 }
 
                 // Online green dot indicator for active direct contacts (gated by connectivity & privacy, with pulsing animation when typing)
-                if (!isGroup) {
+                if (!isGroup && !isPendingRequest) {
                     PresenceAvatarBadge(
                         isGreenDotVisible = isPeerOnline,
                         isTyping = isPeerTyping,
-                        size = 12.dp,
+                        size = 11.dp,
                         cutoutBorderWidth = 2.dp,
                         cutoutColor = MaterialTheme.colorScheme.surface,
                         modifier = Modifier.align(Alignment.BottomEnd)
@@ -215,6 +217,31 @@ fun NexaConversationItem(
                                 modifier = Modifier.size(13.dp)
                             )
                         }
+
+                        if (isPendingRequest && !chat.isGroup) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFFF59E0B).copy(alpha = 0.16f))
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = Color(0xFFF59E0B).copy(alpha = 0.45f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "⏳ Pending",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = Color(0xFFF59E0B),
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.width(8.dp))
@@ -239,8 +266,12 @@ fun NexaConversationItem(
                 ) {
                     val cleanDraft = draftText?.trim().orEmpty()
                     val hasDraft = cleanDraft.isNotEmpty()
+                    val isPlaceholderPreview = chat.lastMessageText.isBlank() ||
+                        chat.lastMessageText == "Conversation started" ||
+                        chat.lastMessageText == "Request sent · Waiting for acceptance" ||
+                        chat.lastMessageText == "⏳ Request Sent · Waiting for acceptance"
                     val previewAnnotatedText: AnnotatedString = when {
-                        isPeerTyping -> AnnotatedString("typing...")
+                        isPeerTyping -> AnnotatedString(peerTypingLabel?.takeIf { it.isNotBlank() } ?: "typing...")
                         hasGhostUnread -> AnnotatedString("👻 New Ghost message")
                         hasDraft -> buildAnnotatedString {
                             withStyle(
@@ -253,6 +284,7 @@ fun NexaConversationItem(
                             }
                             append(cleanDraft.replace('\n', ' '))
                         }
+                        isPendingRequest && !chat.isGroup && isPlaceholderPreview -> AnnotatedString("Request sent · Waiting for acceptance")
                         chat.lastMessageText.isNotBlank() -> AnnotatedString(chat.lastMessageText)
                         !peerOfflineStatusText.isNullOrBlank() -> AnnotatedString(peerOfflineStatusText)
                         else -> AnnotatedString("No messages yet")

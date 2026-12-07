@@ -1,6 +1,7 @@
 package com.nexa.app.data.repository
 
 import com.nexa.app.data.local.dao.ContactDao
+import com.nexa.app.data.local.dao.FollowDao
 import com.nexa.app.data.local.dao.StatusUpdateDao
 import com.nexa.app.data.local.dao.StatusViewDao
 import com.nexa.app.data.local.dao.UserDao
@@ -8,6 +9,7 @@ import com.nexa.app.data.local.entity.ContactEntity
 import com.nexa.app.data.local.entity.ContactStatus
 import com.nexa.app.data.local.entity.StatusUpdateEntity
 import com.nexa.app.data.local.entity.StatusViewEntity
+import com.nexa.app.data.local.entity.UserFollowEntity
 import com.nexa.app.data.local.entity.isActiveAt
 import com.nexa.app.data.local.entity.toDomain
 import com.nexa.app.domain.model.StatusItem
@@ -26,6 +28,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.delay
@@ -41,7 +44,9 @@ class StatusRepositoryImpl(
     private val statusViewDao: StatusViewDao,
     private val userDao: UserDao,
     private val contactDao: ContactDao,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val followDao: FollowDao? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val statusVaultManager: com.nexa.app.core.status.Status24hVaultManager? = null
 ) : StatusRepository {
 
     private val refreshVersion = MutableStateFlow(0L)
@@ -53,28 +58,42 @@ class StatusRepositoryImpl(
     override fun getMutedUserStatusGroupsFlow(): Flow<List<UserStatusGroup>> =
         getStatusGroupsFlow(muted = true)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun activeFollowingFlow(): Flow<List<UserFollowEntity>> {
+        val dao = followDao ?: return flowOf(emptyList())
+        return userDao.getActiveUserFlow().flatMapLatest { activeUser ->
+            val myNxId = activeUser?.nxId.orEmpty()
+            if (myNxId.isBlank()) flowOf(emptyList()) else dao.observeFollowingFor(myNxId)
+        }
+    }
+
     private fun getStatusGroupsFlow(muted: Boolean): Flow<List<UserStatusGroup>> =
         combine(
             activeStatusSnapshots,
             userDao.getActiveUserFlow(),
-            contactDao.getAllContacts()
-        ) { activeEntities, activeUser, contacts ->
+            contactDao.getAllContacts(),
+            activeFollowingFlow()
+        ) { activeEntities, activeUser, contacts, followingEdges ->
             val myNxId = activeUser?.nxId ?: ""
             val contactsById = contacts.associateBy { it.nxId }
+            val followingById = followingEdges.associateBy { it.followingNxId }
             val visibleStatuses = activeEntities.filter { status ->
                 status.userNxId != myNxId &&
-                    isVisibleToCurrentUser(status, myNxId, contactsById) &&
+                    isVisibleToCurrentUser(status, myNxId, contactsById, followingById.keys) &&
                     (contactsById[status.userNxId]?.isStatusMuted == true) == muted
             }
 
             visibleStatuses.groupBy { it.userNxId }
                 .map { (userNxId, entities) ->
                     val contact = contactsById[userNxId]
+                    val followEdge = followingById[userNxId]
                     val statuses = entities.map { it.toDomain() }.sortedBy { it.createdAt }
                     UserStatusGroup(
                         userNxId = userNxId,
-                        displayName = contact?.resolvedIdentity?.primaryDisplayName ?: userNxId,
-                        avatarUrl = contact?.effectiveAvatarUrl,
+                        displayName = contact?.resolvedIdentity?.primaryDisplayName
+                            ?: followEdge?.displayName?.takeIf { it.isNotBlank() }
+                            ?: userNxId,
+                        avatarUrl = contact?.effectiveAvatarUrl ?: followEdge?.avatarUrl,
                         statuses = statuses,
                         latestTimestamp = statuses.maxOfOrNull { it.createdAt } ?: 0L,
                         hasUnviewedStatus = statuses.any { !it.isViewed }
@@ -226,7 +245,15 @@ class StatusRepositoryImpl(
         val rowId = statusViewDao.recordView(
             StatusViewEntity(statusId = statusId, viewerNxId = viewerNxId, viewedAt = System.currentTimeMillis())
         )
-        if (rowId > 0) statusUpdateDao.incrementViewCount(statusId)
+        if (rowId > 0) {
+            statusUpdateDao.incrementViewCount(statusId)
+            runCatching {
+                com.nexa.app.NexaApplication.instance.notificationDispatcher.postStatusAlert(
+                    isInteraction = true,
+                    eventKey = "${statusId}_$viewerNxId"
+                )
+            }
+        }
     }
 
     override suspend fun deleteStatus(statusId: String): Unit = withContext(ioDispatcher) {
@@ -243,11 +270,13 @@ class StatusRepositoryImpl(
                 }
             } catch (_: Exception) {}
         }
+        statusVaultManager?.revokeAndShred(statusId)
         statusUpdateDao.deleteStatus(statusId)
         statusViewDao.deleteViewsForStatus(statusId)
     }
 
     override suspend fun purgeExpiredStatuses(): Int = withContext(ioDispatcher) {
+        statusVaultManager?.purgeExpiredVaultFiles(System.currentTimeMillis())
         statusUpdateDao.deleteExpiredStatuses(System.currentTimeMillis())
     }
 
@@ -281,16 +310,22 @@ class StatusRepositoryImpl(
     private fun isVisibleToCurrentUser(
         status: StatusUpdateEntity,
         myNxId: String,
-        contactsById: Map<String, ContactEntity>
+        contactsById: Map<String, ContactEntity>,
+        followingIds: Set<String> = emptySet()
     ): Boolean {
         if (status.userNxId == myNxId) return true
-        val contact = contactsById[status.userNxId] ?: return status.privacy.equals("PUBLIC", ignoreCase = true)
-        if (contact.status == ContactStatus.BLOCKED) return false
+        val contact = contactsById[status.userNxId]
+        if (contact?.status == ContactStatus.BLOCKED) return false
+        val isContact = contact != null && (
+            contact.status == ContactStatus.MUTUAL_FRIEND ||
+                contact.status == ContactStatus.CONTACT_VERIFIED
+            )
+        val isFollowing = followingIds.contains(status.userNxId)
 
         return when (status.privacy.uppercase()) {
-            "PUBLIC" -> true
-            "CONTACTS" -> contact.status == ContactStatus.MUTUAL_FRIEND ||
-                contact.status == ContactStatus.CONTACT_VERIFIED
+            "PUBLIC" -> isContact || isFollowing || contact == null
+            "FOLLOWERS", "CONTACTS" -> isContact || isFollowing
+            "CONTACTS_ONLY" -> isContact
             "EXCLUDED" -> false
             else -> false
         }

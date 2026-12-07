@@ -86,7 +86,8 @@ class DtnRepositoryImpl(
     override suspend fun createAndCacheEnvelope(
         recipientNxId: String,
         recipientPublicKeyHex: String,
-        plainText: String
+        plainText: String,
+        packetId: String
     ): Result<DtnEnvelope> = withContext(Dispatchers.IO) {
         try {
             val myNxId = secureStorage.getActiveNxId() ?: "NX-ANONYMOUS"
@@ -119,7 +120,7 @@ class DtnRepositoryImpl(
                     ?: throw IllegalStateException("Double Ratchet encryption returned null")
 
                 val wirePacket = NexaWirePacket(
-                    packetId = UUID.randomUUID().toString(),
+                    packetId = packetId,
                     type = PacketType.PACKET_MESSAGE,
                     senderNxId = myNxId,
                     recipientNxId = recipientNxId,
@@ -134,7 +135,7 @@ class DtnRepositoryImpl(
                     put("recipient_nx_id", recipientNxId)
                     put("text", plainText)
                     put("timestamp", System.currentTimeMillis())
-                    put("packet_id", UUID.randomUUID().toString())
+                    put("packet_id", packetId)
                 }.toString()
 
                 val plainBytes = innerJson.toByteArray(StandardCharsets.UTF_8)
@@ -175,7 +176,8 @@ class DtnRepositoryImpl(
             )
             envelopeDao.insertEnvelope(entity)
 
-            // 5. Schedule background opportunistic dump constraint
+            // 5. Immediately broadcast to any currently connected Nearby Mesh peers (plus WorkManager fallback)
+            meshManager.broadcastEnvelope(envelope, com.nexa.app.core.transport.WirePayloadKind.TEXT_MESSAGE)
             DtnSyncWorker.scheduleOpportunisticDump(context)
 
             Log.i(TAG, "Created & vaulted DTN envelope [${envelope.envelopeIdHex.take(8)}...] for recipient $recipientNxId")

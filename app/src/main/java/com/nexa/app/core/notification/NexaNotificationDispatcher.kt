@@ -61,7 +61,8 @@ class NexaNotificationDispatcher(
         senderNxId: String,
         senderDisplayName: String,
         decryptedText: String,
-        messageId: String
+        messageId: String,
+        silent: Boolean = false
     ) {
         if (conversationPreferences?.isMuted(conversationId) == true) return
 
@@ -89,6 +90,9 @@ class NexaNotificationDispatcher(
             settings = settings
         )
 
+        // If the message has the silent flag set, post a silent notification (no sound/vibration)
+        val isSilent = silent || isSuppressedByQuietHours
+
         // Generate intent to open chat
         val contentIntent = createChatPendingIntent(conversationId, senderNxId, senderDisplayName)
 
@@ -108,12 +112,12 @@ class NexaNotificationDispatcher(
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
             .setPriority(
-                if (isSuppressedByQuietHours) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH
+                if (isSilent) NotificationCompat.PRIORITY_LOW else (if (isSuppressedByQuietHours) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
             )
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setGroup(GROUP_KEY_MESSAGES)
 
-        if (isSuppressedByQuietHours) {
+        if (isSilent) {
             baseBuilder.setSilent(true)
         }
 
@@ -133,6 +137,7 @@ class NexaNotificationDispatcher(
             postGroupSummaryNotification(channelId)
             if (!isSuppressedByQuietHours) {
                 soundManager?.playEventSound(SoundCategory.MESSAGE, eventKey = messageId)
+                soundManager?.playVibrationCueIfEnabled()
             }
         } catch (e: SecurityException) {
             // POST_NOTIFICATIONS permission not granted
@@ -150,16 +155,24 @@ class NexaNotificationDispatcher(
         isMention: Boolean = false,
         messageId: String = "",
         myNxId: String? = null,
-        myDisplayName: String? = null
+        myDisplayName: String? = null,
+        silent: Boolean = false
     ) {
-        if (conversationPreferences?.isMuted(groupId) == true) return
-
         val settings = notificationPrefs.getSnapshot()
-        if (!settings.groupsEnabled) return
-
-        // Perform structured mention detection if not explicitly flagged
-        val effectiveMention = isMention || NexaMentionParser.isDirectMention(decryptedText, myNxId, myDisplayName)
-        if (settings.groupMentionsOnly && !effectiveMention) return
+        // Scenario 16: a direct @mention (or a reply notified as a mention) overrides a muted group
+        // with a gentle alert, while ordinary chatter stays silent.
+        val effectiveMention = isMention ||
+            NexaMentionParser.isDirectMention(decryptedText, myNxId, myDisplayName)
+        val isMuted = conversationPreferences?.isMuted(groupId) == true
+        if (!GroupNotificationPolicy.shouldNotify(
+                groupsEnabled = settings.groupsEnabled,
+                isMuted = isMuted,
+                mentionsOnly = settings.groupMentionsOnly,
+                isMention = effectiveMention
+            )
+        ) {
+            return
+        }
 
         // Deduplication
         if (messageId.isNotBlank()) {
@@ -179,6 +192,9 @@ class NexaNotificationDispatcher(
 
         val isSuppressed = QuietHoursEngine.shouldSuppressNotification(isCall = false, settings = settings)
 
+        // If the message has the silent flag set, post a silent notification (no sound/vibration)
+        val isSilent = silent || isSuppressed
+
         val contentIntent = createGroupPendingIntent(groupId, groupName)
         val preview = if (settings.messagePreviewEnabled) {
             if (effectiveMention) "Mentioned you: $decryptedText" else "$senderName: $decryptedText"
@@ -194,11 +210,13 @@ class NexaNotificationDispatcher(
             .setContentText(preview)
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
-            .setPriority(if (isSuppressed) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
+            .setPriority(
+                if (isSilent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT
+            )
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setGroup(GROUP_KEY_MESSAGES)
 
-        if (isSuppressed) {
+        if (isSilent) {
             builder.setSilent(true)
         }
 
@@ -215,8 +233,9 @@ class NexaNotificationDispatcher(
         try {
             notificationManager.notify(notifId, builder.build())
             postGroupSummaryNotification(channelId)
-            if (!isSuppressed) {
+            if (!isSilent) {
                 soundManager?.playEventSound(SoundCategory.GROUP_MESSAGE)
+                soundManager?.playVibrationCueIfEnabled()
             }
         } catch (e: SecurityException) {
             // Permission missing
@@ -312,7 +331,52 @@ class NexaNotificationDispatcher(
 
         try {
             notificationManager.notify(notifId, progressBuilder.build())
+            if (progressPercent == 0) {
+                soundManager?.playEventSound(
+                    SoundCategory.TRANSFER_STARTED,
+                    eventKey = "transfer_started_$transferId"
+                )
+            }
         } catch (e: SecurityException) {}
+    }
+
+    fun postFileTransferFailed(transferId: String, fileName: String) {
+        val settings = notificationPrefs.getSnapshot()
+        if (!settings.fileTransfersEnabled) return
+        val notifId = FILE_TRANSFER_BASE_ID + (transferId.hashCode() and 0x7FFF)
+        val failedBuilder = NotificationCompat.Builder(context, NexaNotificationChannelManager.CHANNEL_FILE_TRANSFER)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Transfer Blocked or Failed")
+            .setContentText(fileName)
+            .setAutoCancel(true)
+            .setOngoing(false)
+        try {
+            notificationManager.notify(notifId, failedBuilder.build())
+            soundManager?.playEventSound(
+                SoundCategory.TRANSFER_FAILED,
+                eventKey = "transfer_failed_$transferId"
+            )
+        } catch (e: SecurityException) {}
+    }
+
+    fun postMeshMessageSound(messageId: String) {
+        val settings = notificationPrefs.getSnapshot()
+        if (QuietHoursEngine.shouldSuppressNotification(isCall = false, settings = settings)) return
+        soundManager?.playEventSound(SoundCategory.MESH_MESSAGE, eventKey = "mesh_msg_$messageId")
+    }
+
+    fun postMeshTransferCompleted(transferId: String) {
+        val settings = notificationPrefs.getSnapshot()
+        if (QuietHoursEngine.shouldSuppressNotification(isCall = false, settings = settings)) return
+        soundManager?.playEventSound(SoundCategory.MESH_TRANSFER_COMPLETED, eventKey = "mesh_xfer_$transferId")
+    }
+
+    fun postStatusAlert(isInteraction: Boolean, eventKey: String) {
+        val settings = notificationPrefs.getSnapshot()
+        if (!settings.statusUpdatesEnabled && !isInteraction) return
+        if (QuietHoursEngine.shouldSuppressNotification(isCall = false, settings = settings)) return
+        val category = if (isInteraction) SoundCategory.STATUS_INTERACTION else SoundCategory.NEW_STATUS
+        soundManager?.playEventSound(category, eventKey = eventKey)
     }
 
     /**
@@ -373,6 +437,17 @@ class NexaNotificationDispatcher(
                 soundManager?.playEventSound(SoundCategory.CONNECTION_REQUEST, eventKey = requesterNxId)
             }
         } catch (e: SecurityException) {}
+    }
+
+    fun cancelConnectionRequestNotification(requesterNxId: String) {
+        val clean = requesterNxId.trim()
+        if (clean.isBlank()) return
+        val primaryId = CONNECTION_REQUEST_BASE_ID + (clean.hashCode() and 0x7FFF)
+        val upperId = CONNECTION_REQUEST_BASE_ID + (clean.uppercase().hashCode() and 0x7FFF)
+        runCatching { notificationManager.cancel(primaryId) }
+        if (upperId != primaryId) {
+            runCatching { notificationManager.cancel(upperId) }
+        }
     }
 
     fun cancelNotification(notificationId: Int) {

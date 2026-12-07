@@ -56,10 +56,16 @@ class TransferViewModel(
                         fileName = event.fileName,
                         fileSizeBytes = event.fileSizeBytes,
                         caption = event.caption,
-                        isOriginalQuality = event.isOriginalQuality
+                        isOriginalQuality = event.isOriginalQuality,
+                        reservedTransferId = event.reservedTransferId
                     )
                     result.onFailure { error ->
-                        _uiState.update { it.copy(errorMessage = error.localizedMessage ?: "Failed to initiate file transfer") }
+                        if (error !is SecurityException) {
+                            val cleanMsg = error.localizedMessage
+                                ?.takeUnless { it.contains("Caller-provided IV", ignoreCase = true) }
+                                ?: "Failed to prepare file transfer"
+                            _uiState.update { it.copy(errorMessage = cleanMsg) }
+                        }
                     }
                 }
             }
@@ -109,7 +115,12 @@ class TransferViewModel(
                         fileSizeBytes = preview.fileSizeBytes
                     )
                     result.onFailure { error ->
-                        _uiState.update { it.copy(errorMessage = error.localizedMessage ?: "Failed to initiate file transfer") }
+                        if (error !is SecurityException) {
+                            val cleanMsg = error.localizedMessage
+                                ?.takeUnless { it.contains("Caller-provided IV", ignoreCase = true) }
+                                ?: "Failed to prepare file transfer"
+                            _uiState.update { it.copy(errorMessage = cleanMsg) }
+                        }
                     }
                 }
             }

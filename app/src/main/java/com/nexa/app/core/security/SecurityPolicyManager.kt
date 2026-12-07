@@ -19,7 +19,7 @@ object SecurityPolicyManager {
         "pdf", "txt", "csv", "log", "zip"
     )
 
-    const val MAX_FILE_SIZE_BYTES = 1024L * 1024 * 1024 // 1 GB
+    const val MAX_FILE_SIZE_BYTES = com.nexa.app.core.transfer.TransferLimits.MAX_FILE_BYTES
     const val MAX_IMAGE_DIMENSION_PX = 8192
     const val MAX_IMAGE_MEGAPIXELS = 33.5
     const val MAX_ARCHIVE_ENTRIES = 1000

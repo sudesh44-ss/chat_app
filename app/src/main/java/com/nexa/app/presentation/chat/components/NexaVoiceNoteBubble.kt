@@ -66,6 +66,7 @@ fun NexaVoiceNoteBubble(
     reactions: List<String> = emptyList(),
     isHighlighted: Boolean = false,
     originalQuotedMessage: Message? = null,
+    originalQuotedTransfer: com.nexa.app.data.local.entity.TransferEntity? = null,
     onQuotedMessageClick: ((String) -> Unit)? = null,
     onFailedClick: ((Message) -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
@@ -200,11 +201,12 @@ fun NexaVoiceNoteBubble(
 
                     // 2. Quoted Message Preview (if reply)
                     if (message.replyToMessageId != null) {
-                        val displayInfo = remember(originalQuotedMessage, message.replyToSenderNxId, message.replyToSnippet) {
+                        val displayInfo = remember(originalQuotedMessage, originalQuotedTransfer, message.replyToSenderNxId, message.replyToSnippet) {
                             QuotedMessageHelper.resolveDisplayInfo(
                                 originalMessage = originalQuotedMessage,
                                 fallbackSenderName = message.replyToSenderNxId,
-                                fallbackSnippet = message.replyToSnippet
+                                fallbackSnippet = message.replyToSnippet,
+                                originalTransfer = originalQuotedTransfer
                             )
                         }
                         QuotedMessageBubbleCard(
@@ -488,7 +490,8 @@ private fun VoiceDeliveryTickIndicator(status: MessageStatus) {
     when (status) {
         MessageStatus.CREATED,
         MessageStatus.PENDING,
-        MessageStatus.QUEUED -> {
+        MessageStatus.QUEUED,
+        MessageStatus.PENDING_ACCEPTANCE -> {
             Icon(
                 painter = painterResource(id = R.drawable.ic_nexa_clock),
                 contentDescription = "Pending",

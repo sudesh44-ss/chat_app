@@ -66,6 +66,16 @@ type Session struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
+// MessageReactionEntity persists a single emoji reaction on a message.
+// Composite primary key: (message_id, user_nx_id) enforces per-user uniqueness.
+type MessageReactionEntity struct {
+	ReactionID  string `json:"reaction_id"`
+	MessageID   string `json:"message_id"`
+	UserNxID    string `json:"user_nx_id"`
+	Reaction    string `json:"reaction"` // emoji e.g. "❤️", "👍"
+	Timestamp   int64  `json:"timestamp"`
+}
+
 // ContactMatch represents a minimal match result for phone contact discovery.
 // Strict Privacy: Never exposes address book names, internal account IDs, or private data.
 type ContactMatch struct {

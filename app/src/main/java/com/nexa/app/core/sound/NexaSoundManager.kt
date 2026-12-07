@@ -29,7 +29,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class NexaSoundManager(
     private val context: Context,
-    private val soundPreferences: SoundPreferences
+    private val soundPreferences: SoundPreferences,
+    private val notificationPrefs: com.nexa.app.data.local.preferences.NotificationPrefs? = null
 ) {
     companion object {
         private const val TAG = "NexaSoundManager"
@@ -40,9 +41,12 @@ class NexaSoundManager(
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val scope = CoroutineScope(Dispatchers.Main)
 
-    // State for UI to observe which category is currently being previewed
+    // State for UI to observe which category or specific tone is currently being previewed
     private val _previewingCategory = MutableStateFlow<SoundCategory?>(null)
     val previewingCategory: StateFlow<SoundCategory?> = _previewingCategory.asStateFlow()
+
+    private val _previewingToneId = MutableStateFlow<String?>(null)
+    val previewingToneId: StateFlow<String?> = _previewingToneId.asStateFlow()
 
     // Active media player instances
     private var previewPlayer: MediaPlayer? = null
@@ -101,6 +105,7 @@ class NexaSoundManager(
         if (config.mode == SoundMode.SILENT) {
             Log.d(TAG, "Category $category is set to SILENT. Skipping preview.")
             _previewingCategory.value = null
+            _previewingToneId.value = null
             onFinished()
             return
         }
@@ -109,15 +114,87 @@ class NexaSoundManager(
         if (soundUri == null) {
             Log.w(TAG, "Could not resolve sound URI for $category")
             _previewingCategory.value = null
+            _previewingToneId.value = null
             onFinished()
             return
         }
 
-        requestAudioFocus(isRingtone = (category == SoundCategory.CALL_RINGTONE))
+        val activeToneId = when {
+            config.mode == SoundMode.DEFAULT && config.rawResName == SoundPreferences.SYSTEM_DEFAULT_SENTINEL ->
+                SoundPreferences.SYSTEM_DEFAULT_SENTINEL
+            config.mode == SoundMode.DEFAULT ->
+                (NexaSoundCatalog.findByResName(config.rawResName)
+                    ?: NexaSoundCatalog.findByResId(config.rawResId)
+                    ?: NexaSoundCatalog.recommendedDefaultTone(category)).id
+            else -> null
+        }
+
+        startPreviewUri(
+            soundUri = soundUri,
+            isRingtone = (category == SoundCategory.CALL_RINGTONE),
+            previewCategory = category,
+            previewToneId = activeToneId,
+            onFinished = onFinished
+        )
+    }
+
+    /**
+     * Previews a specific bundled NEXA tone directly from `R.raw.*`.
+     */
+    @Synchronized
+    fun previewTone(
+        tone: NexaSoundTone,
+        onFinished: () -> Unit = {}
+    ) {
+        stopPreview()
+        val uri = Uri.parse("${android.content.ContentResolver.SCHEME_ANDROID_RESOURCE}://${context.packageName}/${tone.rawResId}")
+        startPreviewUri(
+            soundUri = uri,
+            isRingtone = tone.isLoopingRingtone,
+            previewCategory = null,
+            previewToneId = tone.id,
+            onFinished = onFinished
+        )
+    }
+
+    /**
+     * Previews the system default sound URI for [category].
+     */
+    @Synchronized
+    fun previewSystemDefault(
+        category: SoundCategory,
+        onFinished: () -> Unit = {}
+    ) {
+        stopPreview()
+        val uri = if (category == SoundCategory.CALL_RINGTONE) {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        } else {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        } ?: run {
+            onFinished()
+            return
+        }
+        startPreviewUri(
+            soundUri = uri,
+            isRingtone = (category == SoundCategory.CALL_RINGTONE),
+            previewCategory = category,
+            previewToneId = SoundPreferences.SYSTEM_DEFAULT_SENTINEL,
+            onFinished = onFinished
+        )
+    }
+
+    private fun startPreviewUri(
+        soundUri: Uri,
+        isRingtone: Boolean,
+        previewCategory: SoundCategory?,
+        previewToneId: String?,
+        onFinished: () -> Unit
+    ) {
+        requestAudioFocus(isRingtone = isRingtone)
 
         try {
             val player = MediaPlayer().apply {
-                val usage = if (category == SoundCategory.CALL_RINGTONE) {
+                val usage = if (isRingtone) {
                     AudioAttributes.USAGE_NOTIFICATION_RINGTONE
                 } else {
                     AudioAttributes.USAGE_NOTIFICATION
@@ -131,26 +208,30 @@ class NexaSoundManager(
                 setDataSource(context, soundUri)
                 prepare()
                 setOnCompletionListener {
-                    Log.d(TAG, "Preview completed for $category")
+                    Log.d(TAG, "Preview completed for $previewCategory / $previewToneId")
                     releasePreviewPlayer()
                     _previewingCategory.value = null
+                    _previewingToneId.value = null
                     onFinished()
                 }
                 setOnErrorListener { _, what, extra ->
                     Log.e(TAG, "MediaPlayer preview error: what=$what, extra=$extra")
                     releasePreviewPlayer()
                     _previewingCategory.value = null
+                    _previewingToneId.value = null
                     onFinished()
                     true
                 }
                 start()
             }
             previewPlayer = player
-            _previewingCategory.value = category
+            _previewingCategory.value = previewCategory
+            _previewingToneId.value = previewToneId
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start preview for $category", e)
+            Log.e(TAG, "Failed to start preview for $previewCategory / $previewToneId", e)
             releasePreviewPlayer()
             _previewingCategory.value = null
+            _previewingToneId.value = null
             onFinished()
         }
     }
@@ -162,6 +243,7 @@ class NexaSoundManager(
     fun stopPreview() {
         releasePreviewPlayer()
         _previewingCategory.value = null
+        _previewingToneId.value = null
     }
 
     private fun releasePreviewPlayer() {
@@ -282,16 +364,46 @@ class NexaSoundManager(
             eventDeduplicationMap[eventKey] = now
         }
 
+        val settings = notificationPrefs?.getSnapshot()
+        if (settings != null && com.nexa.app.core.notification.QuietHoursEngine.shouldSuppressNotification(
+                isCall = (category == SoundCategory.CALL_RINGTONE),
+                settings = settings
+            )
+        ) {
+            return
+        }
+
         val config = soundPreferences.getConfig(category)
         if (config.mode == SoundMode.SILENT) {
             return
         }
 
         val soundUri = resolveSoundUri(config) ?: return
+        playOneShotUri(soundUri, category.name)
+    }
 
+    /**
+     * Plays a general notification or vibration audio cue from `res/raw/` (e.g., `vibration_notify`).
+     */
+    fun playVibrationCueIfEnabled() {
+        if (!soundPreferences.isVibrationCueEnabled()) return
+        val settings = notificationPrefs?.getSnapshot()
+        if (settings != null && com.nexa.app.core.notification.QuietHoursEngine.shouldSuppressNotification(
+                isCall = false,
+                settings = settings
+            )
+        ) {
+            return
+        }
+        val tone = NexaSoundCatalog.vibrationCueTone
+        val uri = Uri.parse("${android.content.ContentResolver.SCHEME_ANDROID_RESOURCE}://${context.packageName}/${tone.rawResId}")
+        playOneShotUri(uri, tone.id)
+    }
+
+    private fun playOneShotUri(soundUri: Uri, label: String) {
         scope.launch(Dispatchers.IO) {
             try {
-                val player = MediaPlayer().apply {
+                MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -316,7 +428,7 @@ class NexaSoundManager(
                     start()
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to play event sound for $category: ${e.message}")
+                Log.w(TAG, "Failed to play event sound for $label: ${e.message}")
             }
         }
     }
@@ -327,7 +439,7 @@ class NexaSoundManager(
 
     /**
      * Resolves the actual Uri to play.
-     * Safely falls back to system default sound if a local file was moved, deleted, or unreadable.
+     * Supports bundled `R.raw` tones, local device files, and system default fallback.
      */
     fun resolveSoundUri(config: SoundConfig): Uri? {
         if (config.mode == SoundMode.SILENT) return null
@@ -352,7 +464,19 @@ class NexaSoundManager(
             }
         }
 
-        // Default Sound Fallback
+        // Bundled NEXA R.raw tone resolution (unless explicitly set to System Default)
+        if (config.mode == SoundMode.DEFAULT && config.rawResName != SoundPreferences.SYSTEM_DEFAULT_SENTINEL) {
+            val resId = when {
+                config.rawResId != 0 -> config.rawResId
+                !config.rawResName.isNullOrBlank() -> NexaSoundCatalog.findByResName(config.rawResName)?.rawResId ?: 0
+                else -> NexaSoundCatalog.recommendedDefaultTone(config.category).rawResId
+            }
+            if (resId != 0) {
+                return Uri.parse("${android.content.ContentResolver.SCHEME_ANDROID_RESOURCE}://${context.packageName}/$resId")
+            }
+        }
+
+        // System Default Sound Fallback
         return if (config.category == SoundCategory.CALL_RINGTONE) {
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         } else {

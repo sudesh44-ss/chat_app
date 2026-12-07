@@ -28,8 +28,9 @@ class NexaPushWakeUpReceiver : BroadcastReceiver() {
         val activeNxId = app.secureStorage.getActiveNxId()
 
         if (!activeNxId.isNullOrBlank()) {
-            Log.d(TAG, "Triggering instant WebSocket connection for active NX-ID: $activeNxId")
-            app.webSocketManager.connect(activeNxId)
+            Log.d(TAG, "Triggering instant WebSocket & expedited mailbox sync for active NX-ID: $activeNxId")
+            app.webSocketManager.connect(activeNxId, app.secureStorage.getDeviceId())
+            com.nexa.app.core.sync.NexaMailboxSyncWorker.scheduleExpeditedSync(context)
         } else {
             Log.w(TAG, "Push wake-up received but no active NX-ID is registered")
         }

@@ -29,7 +29,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-class WebSocketManager(
+open class WebSocketManager(
     private val serverBaseUrl: String = "${ServerEndpointConfig.wsBaseUrl}/ws",
     private var identitySigner: ((dataToSign: ByteArray) -> Pair<ByteArray, ByteArray>)? = null
 ) {
@@ -45,14 +45,29 @@ class WebSocketManager(
     private var currentNxId: String? = null
     private var currentDeviceId: String? = null
     private val isManuallyClosed = AtomicBoolean(false)
+    @Volatile
+    private var connectStartedAtMs: Long = 0L
+    @Volatile
+    private var lastServerActivityAtMs: Long = 0L
 
-    private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
+    protected val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
-    private val _incomingPackets = MutableSharedFlow<NexaWirePacket>(extraBufferCapacity = 64)
+    data class RealtimeEvent(
+        val type: String,
+        val payloadJson: String,
+        val timestamp: Long = System.currentTimeMillis()
+    )
+
+    protected val _incomingPackets = MutableSharedFlow<NexaWirePacket>(extraBufferCapacity = 64)
     val incomingPackets: SharedFlow<NexaWirePacket> = _incomingPackets.asSharedFlow()
 
+    protected val _realtimeEvents = MutableSharedFlow<RealtimeEvent>(extraBufferCapacity = 64)
+    val realtimeEvents: SharedFlow<RealtimeEvent> = _realtimeEvents.asSharedFlow()
+
     private var onAuthenticatedListener: (suspend () -> Unit)? = null
+    private val additionalAuthListeners = mutableListOf<suspend () -> Unit>()
+    private val onConnectedListeners = mutableListOf<suspend () -> Unit>()
 
     fun setIdentitySigner(signer: (dataToSign: ByteArray) -> Pair<ByteArray, ByteArray>) {
         this.identitySigner = signer
@@ -62,7 +77,57 @@ class WebSocketManager(
         this.onAuthenticatedListener = listener
     }
 
-    fun connect(nxId: String, deviceId: String? = null) {
+    fun addOnAuthenticatedListener(listener: suspend () -> Unit) {
+        synchronized(additionalAuthListeners) {
+            additionalAuthListeners.add(listener)
+        }
+    }
+
+    fun addOnConnectedListener(listener: suspend () -> Unit) {
+        synchronized(onConnectedListeners) {
+            onConnectedListeners.add(listener)
+        }
+    }
+
+    open fun reconnectIfDisconnected(forceIfStale: Boolean = false) {
+        val id = currentNxId ?: return
+        if (isManuallyClosed.get()) return
+        val now = System.currentTimeMillis()
+        val state = _connectionState.value
+        if (state is ConnectionState.Connected) {
+            if (!forceIfStale || (now - lastServerActivityAtMs) <= 15_000L) {
+                return
+            }
+            val pingOk = sendPacket(
+                NexaWirePacket(
+                    packetId = "ping_${UUID.randomUUID()}",
+                    type = PacketType.PACKET_PING,
+                    senderNxId = id,
+                    timestamp = now
+                )
+            )
+            if (pingOk) return
+        }
+        if (state is ConnectionState.Connecting && !forceIfStale && (now - connectStartedAtMs) < 12_000L) {
+            return
+        }
+        reconnectJob?.cancel()
+        initiateSocketConnection(id, currentDeviceId)
+    }
+
+    /**
+     * IP / interface handover (Wi-Fi <-> 5G, tower switch, VPN toggle): the old socket is pinned to a
+     * dead local IP, so drop it immediately and re-authenticate as the same NX-ID (never by IP).
+     */
+    open fun handleNetworkHandover(reason: String = "network_handover") {
+        val id = currentNxId ?: return
+        if (isManuallyClosed.get()) return
+        Log.i(TAG, "Network handover ($reason): dropping stale socket and re-authenticating NX-ID: $id")
+        reconnectJob?.cancel()
+        initiateSocketConnection(id, currentDeviceId)
+    }
+
+    open fun connect(nxId: String, deviceId: String? = null) {
         if (nxId.isBlank()) {
             Log.w(TAG, "Cannot connect WebSocket with blank nxId")
             return
@@ -87,6 +152,7 @@ class WebSocketManager(
         activeWebSocket = null
 
         _connectionState.value = ConnectionState.Connecting
+        connectStartedAtMs = System.currentTimeMillis()
         try {
             val url = if (!deviceId.isNullOrEmpty()) {
                 "$serverBaseUrl?nx_id=$nxId&device_id=$deviceId"
@@ -97,19 +163,46 @@ class WebSocketManager(
 
             activeWebSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (webSocket !== activeWebSocket) return
+                    lastServerActivityAtMs = System.currentTimeMillis()
                     Log.d(TAG, "WebSocket transport opened for NX-ID: $nxId, awaiting Ed25519 challenge...")
                     // Note: Remains in Connecting state until server sends PACKET_AUTH_SUCCESS
+                    scope.launch {
+                        val snapshot = synchronized(onConnectedListeners) { onConnectedListeners.toList() }
+                        snapshot.forEach { listener ->
+                            try {
+                                listener.invoke()
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Error in onConnectedListener: ${e.message}")
+                            }
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (webSocket !== activeWebSocket) return
+                    lastServerActivityAtMs = System.currentTimeMillis()
+                    handleRealtimeJsonEvent(text)
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (webSocket !== activeWebSocket) return
+                    lastServerActivityAtMs = System.currentTimeMillis()
+                    val raw = bytes.toByteArray()
+                    val firstNonWs = raw.firstOrNull { !it.toInt().toChar().isWhitespace() }
+                    if (firstNonWs == '{'.code.toByte()) {
+                        handleRealtimeJsonEvent(String(raw, Charsets.UTF_8))
+                        return
+                    }
                     try {
-                        val packet = NexaWirePacket.decode(bytes.toByteArray())
+                        val packet = NexaWirePacket.decode(raw)
                         when (packet.type) {
                             PacketType.PACKET_AUTH_CHALLENGE -> {
                                 handleAuthChallenge(webSocket, nxId, packet)
                             }
                             PacketType.PACKET_AUTH_SUCCESS -> {
                                 Log.i(TAG, "Ed25519 authentication ACK confirmed by server for $nxId")
+                                lastServerActivityAtMs = System.currentTimeMillis()
                                 _connectionState.value = ConnectionState.Connected
                                 startHeartbeatPing()
                                 scope.launch {
@@ -117,6 +210,14 @@ class WebSocketManager(
                                         onAuthenticatedListener?.invoke()
                                     } catch (e: Exception) {
                                         Log.w(TAG, "Error in onAuthenticatedListener: ${e.message}")
+                                    }
+                                    val extra = synchronized(additionalAuthListeners) { additionalAuthListeners.toList() }
+                                    extra.forEach { listener ->
+                                        try {
+                                            listener.invoke()
+                                        } catch (e: Exception) {
+                                            Log.w(TAG, "Error in additionalAuthListener: ${e.message}")
+                                        }
                                     }
                                 }
                             }
@@ -140,10 +241,12 @@ class WebSocketManager(
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
+                    if (webSocket !== activeWebSocket) return
                     handleDisconnect(null)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (webSocket !== activeWebSocket) return
                     Log.w(TAG, "WebSocket connection failed: ${t.message}")
                     handleDisconnect(t)
                 }
@@ -151,6 +254,23 @@ class WebSocketManager(
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to initiate WebSocket connection to $serverBaseUrl", e)
             handleDisconnect(e)
+        }
+    }
+
+    private fun handleRealtimeJsonEvent(rawJson: String) {
+        try {
+            val obj = org.json.JSONObject(rawJson)
+            val type = obj.optString("type")
+            if (type.isBlank()) return
+            val payload = obj.optJSONObject("payload")?.toString()
+                ?: obj.optString("payload")
+            val ts = obj.optLong("timestamp", System.currentTimeMillis())
+            Log.d(TAG, "Received real-time server event: $type")
+            scope.launch {
+                _realtimeEvents.emit(RealtimeEvent(type = type, payloadJson = payload, timestamp = ts))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed parsing JSON WebSocket event: ${e.message}")
         }
     }
 
@@ -205,12 +325,18 @@ class WebSocketManager(
         }
     }
 
+    @Volatile
+    var isAppForeground: Boolean = true
+
+    /** Optional hook called every 25s while foregrounded to refresh backend 45s presence TTL. */
+    var presenceHeartbeatFactory: (() -> NexaWirePacket?)? = null
+
     private fun startHeartbeatPing() {
         pingJob?.cancel()
         pingJob = scope.launch {
             try {
                 while (isActive && _connectionState.value == ConnectionState.Connected) {
-                    delay(30_000) // 30-second ping interval
+                    delay(25_000) // 25-second presence + keepalive heartbeat (server TTL = 45s)
                     val pingPacket = NexaWirePacket(
                         packetId = UUID.randomUUID().toString(),
                         type = PacketType.PACKET_PING,
@@ -218,6 +344,9 @@ class WebSocketManager(
                         timestamp = System.currentTimeMillis()
                     )
                     sendPacket(pingPacket)
+                    if (isAppForeground) {
+                        presenceHeartbeatFactory?.invoke()?.let { hb -> sendPacket(hb) }
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Heartbeat ping loop terminated: ${e.message}")
@@ -258,13 +387,17 @@ class WebSocketManager(
     /**
      * Serializes packet into compact binary Protobuf and transmits over WebSocket.
      */
-    fun sendPacket(packet: NexaWirePacket): Boolean {
+    open fun sendPacket(packet: NexaWirePacket): Boolean {
         val socket = activeWebSocket
         if (socket == null || _connectionState.value !is ConnectionState.Connected) {
             return false
         }
         val binaryData = packet.encode().toByteString()
-        return socket.send(binaryData)
+        val ok = socket.send(binaryData)
+        if (!ok) {
+            handleDisconnect(java.io.IOException("WebSocket sendPacket failed"))
+        }
+        return ok
     }
 
     /**
@@ -279,18 +412,34 @@ class WebSocketManager(
     }
 
     /**
-     * Sends transient typing indicator packet (RAM-only, zero disk/ephemeral queue persistence).
+     * Sends transient typing / voice recording indicator packet (RAM-only, zero disk/ephemeral queue persistence).
      */
-    fun sendTyping(recipientNxId: String, conversationId: String, isTyping: Boolean): Boolean {
+    fun sendTyping(
+        recipientNxId: String,
+        conversationId: String,
+        isTyping: Boolean,
+        action: com.nexa.app.core.proto.TypingAction = if (isTyping) {
+            com.nexa.app.core.proto.TypingAction.TYPING
+        } else {
+            com.nexa.app.core.proto.TypingAction.IDLE
+        },
+        isGroup: Boolean = conversationId.startsWith("GRP-", ignoreCase = true) || recipientNxId.startsWith("GRP-", ignoreCase = true),
+        senderDisplayName: String = ""
+    ): Boolean {
+        val resolvedActive = action.isActive
         val packet = NexaWirePacket(
             packetId = "typing_${UUID.randomUUID()}",
             type = PacketType.PACKET_TYPING,
             senderNxId = currentNxId ?: "",
-            recipientNxId = recipientNxId,
+            recipientNxId = if (isGroup) conversationId else recipientNxId,
+            groupId = if (isGroup) conversationId else "",
             timestamp = System.currentTimeMillis(),
             typing = com.nexa.app.core.proto.TypingPayload(
                 conversationId = conversationId,
-                isTyping = isTyping
+                isTyping = resolvedActive,
+                action = action.wireValue,
+                isGroup = isGroup,
+                senderDisplayName = senderDisplayName
             )
         )
         return sendPacket(packet)

@@ -4,6 +4,25 @@ import com.nexa.app.data.local.entity.ContactEntity
 import com.nexa.app.data.local.entity.ContactStatus
 import kotlinx.coroutines.flow.Flow
 
+sealed interface NexaUserLookupResult {
+    data class Found(
+        val nxId: String,
+        val displayName: String,
+        val publicKeyHex: String = "",
+        val avatarUrl: String? = null,
+        val bio: String? = null,
+        val phoneNumber: String? = null,
+        val isPhoneSharedByPeer: Boolean = false,
+        val photoVisibility: String = "EVERYONE",
+        val aboutVisibility: String = "EVERYONE",
+        val isFriend: Boolean = false
+    ) : NexaUserLookupResult
+
+    data object NotFound : NexaUserLookupResult
+    data object SelfAccount : NexaUserLookupResult
+    data class Error(val message: String) : NexaUserLookupResult
+}
+
 /**
  * Domain repository contract managing Contact Discovery, X3DH Handshakes, and Relationship States.
  */
@@ -86,6 +105,8 @@ interface ContactRepository {
         Result.success(Unit)
     suspend fun cancelConnectionRequestById(requestId: String): Result<Unit> =
         Result.success(Unit)
+    suspend fun cancelOutgoingRequest(peerNxId: String, requestId: String? = null): Result<Unit> =
+        Result.success(Unit)
     suspend fun syncConnectionsFromServer(): Result<List<ContactEntity>> =
         Result.success(emptyList())
     suspend fun removeConnection(targetNxId: String): Result<Unit> =
@@ -98,4 +119,15 @@ interface ContactRepository {
         Result.success(emptyList())
     fun getBlockedContactsFlow(): Flow<List<ContactEntity>> = getContactsByStatus(ContactStatus.BLOCKED)
     suspend fun isUserBlocked(targetNxId: String): Boolean = false
+
+    suspend fun lookupUserOnNexa(nxId: String?, phone: String?): NexaUserLookupResult =
+        NexaUserLookupResult.NotFound
+
+    suspend fun refreshPeerPublicKey(nxId: String): String? = null
+
+    /**
+     * Queries backend metadata for any contact/direct-chat record whose stored display name
+     * is blank or equals its raw NX-ID, updating Room via NEXA's 3-tier hierarchy.
+     */
+    suspend fun repairPlaceholderDisplayNames(): Int = 0
 }

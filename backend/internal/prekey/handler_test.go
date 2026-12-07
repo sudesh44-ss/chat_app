@@ -40,6 +40,9 @@ func (m *mockIdentityRepo) GetAccountByPhone(p string) (*identity.UserAccount, b
 func (m *mockIdentityRepo) GetAccountByGoogleID(g string) (*identity.UserAccount, bool) {
 	return nil, false
 }
+func (m *mockIdentityRepo) GetAccountByGoogleIDOrEmail(googleID, email string) (*identity.UserAccount, bool) {
+	return nil, false
+}
 func (m *mockIdentityRepo) GetAccountBySupabaseUID(s string) (*identity.UserAccount, bool) {
 	return nil, false
 }

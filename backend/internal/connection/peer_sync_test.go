@@ -146,21 +146,31 @@ func TestPeerSync_RoutingBetweenConnectedPeers(t *testing.T) {
 
 	hub.RoutePacket(aliceSession, rawBytes)
 
-	// Verify Bob received the PACKET_PEER_SYNC directly
-	select {
-	case bobReceived := <-bobSession.Send:
-		receivedPacket, err := wire.Decode(bobReceived)
-		if err != nil {
-			t.Fatalf("Failed to decode Bob's received packet: %v", err)
+	// Verify Bob received the PACKET_PEER_SYNC directly. Presence sync packets may be queued
+	// first when a session connects, so skip them instead of assuming the queue is empty.
+	var receivedPacket *wire.NexaWirePacket
+	deadline := time.After(500 * time.Millisecond)
+	gotSync := false
+	for !gotSync {
+		select {
+		case bobReceived := <-bobSession.Send:
+			decoded, err := wire.Decode(bobReceived)
+			if err != nil {
+				t.Fatalf("Failed to decode Bob's received packet: %v", err)
+			}
+			if decoded.Type == wire.PacketType_PACKET_PEER_SYNC {
+				receivedPacket = decoded
+				gotSync = true
+			}
+		case <-deadline:
+			t.Fatal("Timeout: Bob did not receive PACKET_PEER_SYNC")
 		}
-		if receivedPacket.Type != wire.PacketType_PACKET_PEER_SYNC {
-			t.Errorf("Expected PACKET_PEER_SYNC, got %v", receivedPacket.Type)
-		}
-		if receivedPacket.PeerSync.Action != wire.PeerSyncAction_SYNC_HELLO {
-			t.Errorf("Expected SYNC_HELLO, got %v", receivedPacket.PeerSync.Action)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("Timeout: Bob did not receive PACKET_PEER_SYNC")
+	}
+	if receivedPacket.PeerSync == nil {
+		t.Fatalf("Expected PEER_SYNC payload, got nil")
+	}
+	if receivedPacket.PeerSync.Action != wire.PeerSyncAction_SYNC_HELLO {
+		t.Errorf("Expected SYNC_HELLO, got %v", receivedPacket.PeerSync.Action)
 	}
 }
 
